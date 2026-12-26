@@ -53,6 +53,7 @@ class _Observer:
     ) -> None:
         self._result = result
         self.catalog_compatible = catalog_compatible
+        self.protocol_max = 3
 
     async def status(self) -> Success[DaemonStatusResult]:
         return Success(self._result)
@@ -79,13 +80,16 @@ def _attached_daemon(
 ) -> Daemon:
     """A detached daemon whose live status answer is ``served``.
 
-    The recorded PID is this test process, so liveness is genuinely true.
+    The recorded PID is this test process, so liveness is genuinely true; the
+    runtime lock a real daemon holds is reported held.
     """
     daemon = Daemon(home=tmp_path, in_process=False)
     discovery = SimpleNamespace(
         endpoint=SimpleNamespace(kind="uds", display=str(tmp_path / "runtime.sock"))
     )
     monkeypatch.setattr(daemon, "_recorded_pid", os.getpid)
+    # A live daemon holds the ownership lock, so its records are not stale.
+    monkeypatch.setattr(daemon, "_cleanup_runtime_records", lambda **_kw: False)
     observer = _Observer(served, catalog_compatible=catalog_compatible)
     monkeypatch.setattr(
         daemon, "_connection_for_pid", lambda _pid: (discovery, observer)

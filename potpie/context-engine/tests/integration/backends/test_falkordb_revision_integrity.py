@@ -18,10 +18,7 @@ from tests.integration.backends.test_falkordb_reliability import (
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.parametrize("corruption", ("missing", "zero", "regressed"))
-def test_modern_receipt_floor_blocks_revision_reads_lookup_bootstrap_and_execution(
-    graph, corruption
-):
+def _two_receipts(graph):
     store, first, second = backend(graph), batch(), batch("second")
     store.mutation.compare_and_apply(
         first,
@@ -35,15 +32,12 @@ def test_modern_receipt_floor_blocks_revision_reads_lookup_bootstrap_and_executi
         expected_version=1,
         provenance_context=context(second, "m2", version=1, query=store.claim_query),
     )
-    if corruption == "missing":
-        graph.query("MATCH (v:PotpieRevision {pot_id:'p'}) DELETE v")
-        expected = 0
-    else:
-        expected = 0 if corruption == "zero" else 1
-        graph.query(
-            "MATCH (v:PotpieRevision {pot_id:'p'}) SET v.version=$version",
-            params={"version": expected},
-        )
+    return store, first, second
+
+
+def test_missing_revision_below_receipts_blocks_every_write_path(graph):
+    store, first, _ = _two_receipts(graph)
+    graph.query("MATCH (v:PotpieRevision {pot_id:'p'}) DELETE v")
     before, third = snapshot(graph), batch("must not commit")
     operations = (
         lambda: store.mutation.current_version("p"),
@@ -57,22 +51,76 @@ def test_modern_receipt_floor_blocks_revision_reads_lookup_bootstrap_and_executi
         lambda: store.mutation.compare_and_apply(
             third,
             expected_pot_id="p",
-            expected_version=expected,
-            provenance_context=context(third, "m3", version=expected),
-        ),
-        lambda: store.mutation.compare_and_apply(
-            first,
-            expected_pot_id="p",
             expected_version=0,
-            provenance_context=context(first),
+            provenance_context=context(third, "m3"),
         ),
         lambda: store.mutation.reset_pot("p", mutation_id="reset-corrupt"),
         lambda: store.snapshot.export_data(pot_id="p"),
     )
     for operation in operations:
-        with pytest.raises(MutationPersistenceError, match="durable execution floor 2"):
+        with pytest.raises(MutationPersistenceError, match="durable execution"):
             operation()
         assert snapshot(graph) == before
+
+
+@pytest.mark.parametrize(("corruption", "version"), (("zero", 0), ("regressed", 1)))
+def test_regressed_revision_is_caught_by_its_receipts_and_whole_pot_checks(
+    graph, corruption, version
+):
+    # Writes check only their own receipt, so a revision below some other
+    # receipt is reported by doctor, repair and export rather than per write.
+    store, _, second = _two_receipts(graph)
+    graph.query(
+        "MATCH (v:PotpieRevision {pot_id:'p'}) SET v.version=$version",
+        params={"version": version},
+    )
+    before = snapshot(graph)
+    with pytest.raises(MutationPersistenceError, match="durable execution floor 2"):
+        store.mutation.lookup_execution(second, expected_pot_id="p", mutation_id="m2")
+    with pytest.raises(MutationPersistenceError, match="durable execution floor 2"):
+        store.snapshot.export_data(pot_id="p")
+    (issue,) = store.analytics.integrity("p")
+    assert "durable execution floor 2" in issue
+    (finding,) = store.analytics.repair("p").findings
+    assert finding.target == "pot_integrity"
+    # Export refuses this pot, so repair must not point to it as the backup.
+    assert "`potpie graph export` refuses this pot" in finding.recommended_next_action
+    assert snapshot(graph) == before
+
+
+def test_versions_reused_after_a_regression_stay_reported_once_writes_catch_up(
+    graph,
+):
+    # Writes check only their own receipt, so after the revision regresses to 1
+    # they reuse version 2. The floor check passes again once the revision is
+    # back at 2, so whole-pot checks must catch the reused version itself.
+    store, _, _ = _two_receipts(graph)
+    graph.query("MATCH (v:PotpieRevision {pot_id:'p'}) SET v.version=1")
+    third = batch("third")
+    store.mutation.compare_and_apply(
+        third,
+        expected_pot_id="p",
+        expected_version=1,
+        provenance_context=context(third, "m3", version=1, query=store.claim_query),
+    )
+    assert store.mutation.current_version("p") == 2
+    with pytest.raises(MutationPersistenceError, match="more than one"):
+        store.snapshot.export_data(pot_id="p")
+    (issue,) = store.analytics.integrity("p")
+    assert issue.startswith("receipts:")
+    assert "revision 2 was produced by more than one execution receipt" in issue
+
+
+def test_no_op_receipts_may_share_a_version(graph):
+    store, empty = backend(graph), MutationBatch()
+    for mutation_id in ("m1", "m2"):
+        store.mutation.compare_and_apply(
+            empty,
+            expected_pot_id="p",
+            expected_version=0,
+            provenance_context=context(empty, mutation_id),
+        )
+    assert store.analytics.integrity("p") == ()
 
 
 def test_modern_empty_receipt_requires_revision_even_when_floor_is_zero(graph):
@@ -84,9 +132,9 @@ def test_modern_empty_receipt_requires_revision_even_when_floor_is_zero(graph):
         provenance_context=context(empty),
     )
     graph.query("MATCH (v:PotpieRevision {pot_id:'p'}) DELETE v")
-    with pytest.raises(MutationPersistenceError, match="durable execution floor 0"):
+    with pytest.raises(MutationPersistenceError, match="durable execution"):
         store.mutation.current_version("p")
-    with pytest.raises(MutationPersistenceError, match="durable execution floor 0"):
+    with pytest.raises(MutationPersistenceError, match="durable execution"):
         _ensure_state(graph, "p")
     assert graph.ro_query(
         "MATCH (v:PotpieRevision {pot_id:'p'}) RETURN count(v)"
@@ -136,28 +184,33 @@ def test_duplicate_nested_json_key_cannot_lower_modern_receipt_revision_floor(gr
         "(v:PotpieRevision {pot_id:'p'}) SET r.payload=$payload,v.version=0",
         params={"payload": damaged},
     )
-    before, second = snapshot(graph), batch("must not commit")
-    operations = (
-        lambda: store.mutation.current_version("p"),
-        lambda: store.mutation.lookup_execution(
-            first, expected_pot_id="p", mutation_id="m1"
-        ),
-        lambda: store.mutation.lookup_execution(
-            second, expected_pot_id="p", mutation_id="m2"
-        ),
-        lambda: _ensure_state(graph, "p"),
-        lambda: store.mutation.compare_and_apply(
-            second,
-            expected_pot_id="p",
-            expected_version=0,
-            provenance_context=context(second, "m2"),
-        ),
+    # Reading that receipt fails closed; whole-pot checks report it too.
+    before = snapshot(graph)
+    with pytest.raises(
+        MutationPersistenceError, match="malformed native execution receipt"
+    ) as raised:
+        store.mutation.lookup_execution(first, expected_pot_id="p", mutation_id="m1")
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert "duplicate storage key: version_after" in str(raised.value.__cause__)
+    (issue,) = store.analytics.integrity("p")
+    assert "malformed native execution receipt" in issue
+    assert snapshot(graph) == before
+
+
+def test_integrity_report_survives_the_missing_revision_it_reports(graph, tmp_path):
+    from potpie_context_engine.adapters.outbound.graph.plan_stores import (
+        LocalSqliteGraphPlanStore,
     )
-    for operation in operations:
-        with pytest.raises(
-            MutationPersistenceError, match="malformed native execution receipt"
-        ) as raised:
-            operation()
-        assert isinstance(raised.value.__cause__, ValueError)
-        assert "duplicate storage key: version_after" in str(raised.value.__cause__)
-        assert snapshot(graph) == before
+    from potpie_context_engine.core.workbench_service import GraphWorkbenchService
+
+    store, _, _ = _two_receipts(graph)
+    graph.query("MATCH (v:PotpieRevision {pot_id:'p'}) DELETE v")
+    workbench = GraphWorkbenchService(
+        backend=store, plan_store=LocalSqliteGraphPlanStore(home=tmp_path)
+    )
+    report = workbench.quality(pot_id="p", report="integrity")
+    assert [finding.kind for finding in report.findings] == ["pot_integrity"]
+    assert "durable execution" in report.findings[0].summary
+    assert report.subgraph_versions == {}
+    with pytest.raises(MutationPersistenceError, match="durable execution"):
+        workbench.quality(pot_id="p", report="stale-facts")

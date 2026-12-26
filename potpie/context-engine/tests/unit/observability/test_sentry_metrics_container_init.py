@@ -6,7 +6,6 @@ from types import ModuleType
 
 import pytest
 
-from potpie_context_engine.adapters.outbound.graph import Neo4jGraphWriter
 from potpie_context_engine.application.services.source_connector_registry import (
     SourceConnectorRegistry,
 )
@@ -35,17 +34,8 @@ class _Settings:
     def is_enabled(self) -> bool:
         return False
 
-    def neo4j_uri(self) -> str | None:
-        return None
-
-    def neo4j_user(self) -> str | None:
-        return None
-
-    def neo4j_password(self) -> str | None:
-        return None
-
     def graph_db_backend(self) -> str:
-        return "neo4j"
+        return "in_memory"
 
     def falkordb_url(self) -> str | None:
         return None
@@ -61,18 +51,6 @@ class _Settings:
 
     def backfill_max_prs_per_run(self) -> int:
         return 25
-
-
-@dataclass(frozen=True)
-class _GraphBackend:
-    settings: _Settings
-    writer: Neo4jGraphWriter
-
-
-@dataclass(frozen=True)
-class _ContextGraph:
-    backend: _GraphBackend
-    backed_includes: frozenset[str] = frozenset()
 
 
 @pytest.fixture(autouse=True)
@@ -150,16 +128,6 @@ def test_standalone_container_delegates_to_ingestion_server_build(
 def _patch_container_graph(monkeypatch: pytest.MonkeyPatch) -> None:
     import potpie_context_engine.core.coherence as coherence
 
-    monkeypatch.setattr(
-        ingestion_server,
-        "Neo4jGraphWriter",
-        lambda settings: Neo4jGraphWriter(settings),
-    )
-    monkeypatch.setattr(
-        ingestion_server,
-        "Neo4jGraphBackend",
-        lambda settings, *, writer: _GraphBackend(settings=settings, writer=writer),
-    )
     monkeypatch.setattr(
         coherence,
         "assert_runtime_coherence",

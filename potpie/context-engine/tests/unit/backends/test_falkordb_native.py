@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -36,7 +37,7 @@ def _client(monkeypatch, executable: str, module: str) -> None:
 def test_overlapping_distributions_fail_before_import_and_preserve_store(
     monkeypatch, tmp_path
 ) -> None:
-    versions = {"falkordblite": "0.10.0", "potpie-falkordblite": "0.10.0.post1"}
+    versions = {"falkordblite": "0.13.1", "potpie-falkordblite": "0.10.0.post1"}
     monkeypatch.setattr(
         falkordb_native.metadata,
         "distribution",
@@ -58,16 +59,15 @@ def test_overlapping_distributions_fail_before_import_and_preserve_store(
     with pytest.raises(GraphSubstrateUnavailable) as error:
         build_falkordb_graph(settings)
 
-    assert "Both falkordblite==0.10.0 and potpie-falkordblite==0.10.0.post1" in str(
+    assert "Both falkordblite==0.13.1 and potpie-falkordblite==0.10.0.post1" in str(
         error.value
     )
     action = error.value.recommended_next_action
-    assert "python -m pip uninstall falkordblite" in action
+    assert "python -m pip uninstall potpie-falkordblite" in action
     assert (
-        "python -m pip install --force-reinstall --no-deps "
-        "potpie-falkordblite==0.10.0.post1" in action
+        "python -m pip install --force-reinstall --no-deps falkordblite==0.13.1"
+        in action
     )
-    assert "same trusted index or --find-links wheel directory" in action
     assert store.read_bytes() == b"existing graph data"
 
 
@@ -193,3 +193,21 @@ def test_server_mode_does_not_inspect_local_binaries(monkeypatch):
         falkordb_url=lambda: "redis://127.0.0.1:6380",
     )
     assert build_falkordb_graph(settings) is result
+
+
+def test_the_backend_imports_without_the_local_extra():
+    # The drivers come only with the ``local`` extra. Importing the backend
+    # must still work without them, so readiness can name the missing extra.
+    script = """
+import importlib.abc, sys
+class Missing(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name.split(".")[0] in ("redis", "falkordb", "redislite"):
+            raise ModuleNotFoundError(name, name=name)
+sys.meta_path.insert(0, Missing())
+import potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend
+"""
+    run = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert run.returncode == 0, run.stderr

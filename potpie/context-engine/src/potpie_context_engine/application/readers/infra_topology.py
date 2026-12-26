@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
     EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
@@ -48,6 +49,7 @@ from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryPort,
     ClaimRow,
 )
+from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.domain.ranking import Candidate, RankingService
 
 
@@ -125,6 +127,8 @@ class InfraTopologyReader:
                     payload=_payload_from_row(row, entity_details=endpoint_details),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
                     scope_overlap=overlap,
                     corroboration_count=claim_corroboration(row),
                     semantic_similarity=claim_semantic_similarity(row),
@@ -180,6 +184,14 @@ class InfraTopologyReader:
         blast-radius (Service ← DEPENDS_ON — caller, or Service → USES →
         DataStore) without paging through irrelevant subgraphs.
         """
+        # The store filters by environment before its limit, so claims from
+        # other environments cannot fill the page. Unqualified claims still
+        # need the check below.
+        environment_in = (
+            (environment_filter,)
+            if environment_filter and not include_unqualified_environment
+            else ()
+        )
         if not anchor_keys:
             rows = self.claim_query.find_claims(
                 ClaimQueryFilter(
@@ -190,6 +202,7 @@ class InfraTopologyReader:
                     source_ref_in=req.source_refs,
                     subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                     fact_query=req.query,
+                    environment_in=environment_in,
                     limit=max(req.max_items * 4, 16),
                 )
             )
@@ -204,15 +217,13 @@ class InfraTopologyReader:
         # Traverse-axis controls: bounded depth and direction-aware walk.
         depth = self._effective_depth(req.depth)
         direction = (req.direction or "both").lower()
-        walk_out = direction in ("out", "both")
-        walk_in = direction in ("in", "both")
 
         seen_rows: dict[str, ClaimRow] = {}
         frontier: set[str] = set(anchor_keys)
         visited_anchors: set[str] = set()
         limit_per_hop = max(req.max_items * 4, 16)
 
-        for _ in range(depth):
+        for hop in range(1, depth + 1):
             if not frontier:
                 break
             current = tuple(sorted(frontier - visited_anchors))
@@ -220,59 +231,57 @@ class InfraTopologyReader:
                 break
             visited_anchors.update(current)
 
-            hop_rows: list[ClaimRow] = []
-            if walk_out:
-                hop_rows.extend(
-                    self.claim_query.find_claims(
-                        ClaimQueryFilter(
-                            pot_id=req.pot_id,
-                            predicate_in=_INFRA_PREDICATES,
-                            subject_key_in=current,
-                            include_invalidated=req.include_invalidated,
-                            as_of=req.as_of,
-                            source_ref_in=req.source_refs,
-                            subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
-                            limit=limit_per_hop,
+            with search_span(
+                "hop", hop=hop, direction=direction, frontier=len(current)
+            ) as span:
+                hop_rows: list[ClaimRow] = []
+                for axis in ("out", "in"):
+                    if direction not in (axis, "both"):
+                        continue
+                    hop_rows.extend(
+                        self.claim_query.find_claims(
+                            ClaimQueryFilter(
+                                pot_id=req.pot_id,
+                                predicate_in=_INFRA_PREDICATES,
+                                subject_key_in=current if axis == "out" else (),
+                                object_key_in=current if axis == "in" else (),
+                                include_invalidated=req.include_invalidated,
+                                as_of=req.as_of,
+                                source_ref_in=req.source_refs,
+                                subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
+                                environment_in=environment_in,
+                                limit=limit_per_hop,
+                            )
                         )
                     )
-                )
-            if walk_in:
-                hop_rows.extend(
-                    self.claim_query.find_claims(
-                        ClaimQueryFilter(
-                            pot_id=req.pot_id,
-                            predicate_in=_INFRA_PREDICATES,
-                            object_key_in=current,
-                            include_invalidated=req.include_invalidated,
-                            as_of=req.as_of,
-                            source_ref_in=req.source_refs,
-                            subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
-                            limit=limit_per_hop,
-                        )
-                    )
-                )
-
-            hop_rows = dedupe_claim_rows(
-                _filter_environment(
+                eligible = _filter_environment(
                     hop_rows,
                     environment_filter=environment_filter,
                     include_unqualified_environment=include_unqualified_environment,
                 )
-            )
-            next_frontier: set[str] = set()
-            for row in hop_rows:
-                key = claim_candidate_key(row)
-                if key in seen_rows:
-                    continue
-                seen_rows[key] = row
-                # Expand frontier to opposite endpoint so the next hop
-                # can pick up downstream edges (e.g. Deployment →
-                # DEPLOYED_TO after Service ← OF_SERVICE → Deployment).
-                if row.subject_key in current:
-                    next_frontier.add(row.object_key)
-                if row.object_key in current:
-                    next_frontier.add(row.subject_key)
-            frontier = next_frontier - visited_anchors
+                before = len(seen_rows)
+                next_frontier: set[str] = set()
+                for row in dedupe_claim_rows(eligible):
+                    key = claim_candidate_key(row)
+                    if key in seen_rows:
+                        continue
+                    seen_rows[key] = row
+                    if row.subject_key in current:
+                        next_frontier.add(row.object_key)
+                    if row.object_key in current:
+                        next_frontier.add(row.subject_key)
+                frontier = next_frontier - visited_anchors
+                if span:
+                    new = len(seen_rows) - before
+                    span.set_attributes(
+                        dict(
+                            rows_from_lookups=len(hop_rows),
+                            rows_after_environment=len(eligible),
+                            new_edges=new,
+                            duplicates=len(eligible) - new,
+                            next_frontier=len(frontier),
+                        )
+                    )
 
         return self._stamp_query_similarity(req, list(seen_rows.values()))
 

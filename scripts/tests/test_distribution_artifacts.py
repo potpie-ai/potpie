@@ -70,6 +70,18 @@ def test_foreign_commit_and_escaped_or_repeated_paths_are_refused(tmp_path, chan
         manifest.load_artifacts(tmp_path, COMMIT)
 
 
+def test_restored_artifacts_load_only_for_commits_with_the_same_sources(
+    tmp_path, monkeypatch
+):
+    trees = {COMMIT: "1" * 40, "b" * 40: "1" * 40, "c" * 40: "2" * 40}
+    monkeypatch.setattr(manifest, "source_tree", lambda commit, path: trees[commit])
+    _wheel(tmp_path)
+    manifest.write_manifest(tmp_path, COMMIT, "potpie/parsing")
+    assert manifest.load_artifacts(tmp_path, "b" * 40)
+    with pytest.raises(ValueError, match="commit mismatch"):
+        manifest.load_artifacts(tmp_path, "c" * 40)
+
+
 def test_native_selection_requires_matching_python_and_platform(tmp_path):
     _wheel(tmp_path, "potpie-parsing", "0.1.0", "cp313-cp313-linux_x86_64")
     _wheel(tmp_path, "potpie-parsing", "0.1.0", "cp314-cp314-linux_x86_64")
@@ -95,6 +107,18 @@ def test_root_install_requires_its_local_engine_pin(tmp_path):
     )
     with pytest.raises(ValueError, match="exact locally built engine"):
         manifest.require_product_pair(root, engine)
+
+
+def test_stable_abi_wheel_matches_supported_cpython_versions(tmp_path):
+    _wheel(tmp_path, "potpie-parsing", "0.1.0", "cp312-abi3-macosx_11_0_arm64")
+    manifest.write_manifest(tmp_path, COMMIT)
+    artifacts = manifest.load_artifacts(tmp_path, COMMIT)
+    for python in ("3.12", "3.13", "3.14"):
+        assert manifest.select_wheel(
+            artifacts, "potpie-parsing", python, "macos-arm64"
+        )["tags"] == ["cp312-abi3-macosx_11_0_arm64"]
+    with pytest.raises(ValueError, match="found 0"):
+        manifest.select_wheel(artifacts, "potpie-parsing", "3.11", "macos-arm64")
 
 
 def test_wheel_filename_cannot_claim_different_metadata(tmp_path):

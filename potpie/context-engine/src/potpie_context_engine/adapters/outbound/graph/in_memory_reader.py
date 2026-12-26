@@ -1,6 +1,6 @@
 """In-memory :class:`ClaimQueryPort` for tests + offline benches.
 
-Production uses the Neo4j adapter against the canonical edge store. This
+Production uses the FalkorDB or Ladybug adapter against the canonical edge store. This
 implementation is *not* a substitute for that — it covers the filter semantics
 defined on :class:`ClaimQueryFilter` so reader tests can drive every code path
 without a live graph.
@@ -25,10 +25,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.search_profile import annotate, profile_claim_lookup
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     claim_matches_post_filter,
+    claim_tie_key,
     embedding_score,
+    newest_first,
 )
 
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
@@ -117,8 +120,13 @@ class InMemoryClaimQueryStore:
 
     @_coherent_read
     def entity_properties_many(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self, *, pot_id: str, entity_keys: Iterable[str], include_retired: bool = False
     ) -> dict[str, dict[str, Any]]:
+        if include_retired:
+            return {
+                key: dict(self.entity_property_index.get((pot_id, key), {}))
+                for key in entity_keys
+            }
         return {
             key: self.entity_properties(pot_id=pot_id, entity_key=key)
             for key in entity_keys
@@ -132,6 +140,7 @@ class InMemoryClaimQueryStore:
     # ------------------------------------------------------------------
     # ClaimQueryPort
     # ------------------------------------------------------------------
+    @profile_claim_lookup
     @_coherent_read
     def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
         query_time = filter_.as_of or datetime.now(timezone.utc)
@@ -158,9 +167,15 @@ class InMemoryClaimQueryStore:
             if _matches_filter(row, filter_, self)
             and claim_matches_post_filter(row, filter_, query_time=query_time)
         ]
-
-        if filter_.fact_query:
-            candidates = self._semantic_rank(candidates, filter_.fact_query)
+        annotate(
+            match_mode=self.match_mode if filter_.fact_query else "filter",
+            rows_after_filter=len(candidates),
+        )
+        candidates = (
+            self._semantic_rank(candidates, filter_.fact_query)
+            if filter_.fact_query
+            else newest_first(candidates)
+        )
 
         if filter_.limit is not None and filter_.limit >= 0:
             candidates = candidates[: filter_.limit]
@@ -191,10 +206,11 @@ class InMemoryClaimQueryStore:
                     for row in candidates
                 ]
             except Exception:  # noqa: BLE001 - fall back to labeled lexical search.
+                annotate(match_mode="lexical", fallback_reason="embedding_error")
                 scored = [(row, embedding_score(row.fact, query)) for row in candidates]
         else:
             scored = [(row, embedding_score(row.fact, query)) for row in candidates]
-        scored.sort(key=lambda pair: pair[1], reverse=True)
+        scored.sort(key=lambda pair: (-pair[1], claim_tie_key(pair[0])))
         return [_stamp_similarity(row, score) for row, score in scored]
 
     def _row_vector(self, row: ClaimRow) -> tuple[float, ...]:
@@ -269,22 +285,15 @@ def _matches_filter(
 
 
 def _row_matches_source_refs(row: ClaimRow, wanted: Iterable[str]) -> bool:
-    wanted_set = {str(ref).strip().lower() for ref in wanted if str(ref).strip()}
+    # Same rule as the Cypher backends: ``source_ref`` or any of ``source_refs``,
+    # ignoring case and surrounding whitespace. Evidence is not searched; those
+    # backends store it as JSON text, and writers copy its refs into
+    # ``source_refs``.
+    wanted_set = {ref.strip().lower() for ref in wanted if ref.strip()}
     if not wanted_set:
         return True
-    refs = []
-    if row.source_ref:
-        refs.append(row.source_ref)
-    refs.extend(row.source_refs)
-    for item in row.evidence:
-        if not isinstance(item, Mapping):
-            continue
-        # The evidence DTO serializes the pointer as ``ref``; accept both that
-        # and the canonical ``source_ref`` so DTO-shaped evidence still matches.
-        ref = item.get("source_ref") or item.get("ref")
-        if isinstance(ref, str):
-            refs.append(ref)
-    return any(ref.strip().lower() in wanted_set for ref in refs if ref)
+    refs = (row.source_ref, *row.source_refs)
+    return any(ref and ref.strip().lower() in wanted_set for ref in refs)
 
 
 __all__ = ["InMemoryClaimQueryStore", "card_for_row"]

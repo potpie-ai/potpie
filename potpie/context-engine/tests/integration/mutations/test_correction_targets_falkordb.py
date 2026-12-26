@@ -9,8 +9,8 @@ from potpie_context_engine.core.workbench_service import GraphWorkbenchService
 from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend import (
     FalkorDBGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 
 from tests.embedded_falkordb import stop_embedded_falkordb
@@ -34,9 +34,10 @@ def test_correction_changes_only_previewed_production_claim(tmp_path: Path, oper
     db = client.FalkorDB(str(tmp_path / "graph.db"))
     try:
         graph = db.select_graph("correction_tests")
-        backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+        backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
         service = GraphWorkbenchService(
-            backend=backend, plan_store=LocalJsonGraphPlanStore(home=tmp_path / "plans")
+            backend=backend,
+            plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "plans"),
         )
         base = {
             "op": "link_entities",

@@ -661,6 +661,25 @@ def test_the_agent_door_adapter_refuses_what_it_cannot_carry() -> None:
 
 
 @pytest.mark.anyio
+async def test_managed_search_allows_a_trace_but_refuses_native_plans(
+    tmp_path: Path,
+) -> None:
+    host = ReferenceHost.build(tmp_path, agent_door=True)
+    connection = connect(
+        url=BASE, token=ALICE_KEY, http_transport=host.httpx_transport()
+    )
+    try:
+        engine = connection.engine(SHOP)
+        traced = await engine.search(SearchRequest(query="billing", profile=True))
+        assert isinstance(traced, Success) and "search_profile" in traced.value.metadata
+        refused = await engine.search(SearchRequest(query="billing", profile_plan=1))
+        assert isinstance(refused, Failure) and refused.error.code == "db_plan_refused"
+    finally:
+        await connection.aclose()
+        await host.close()
+
+
+@pytest.mark.anyio
 async def test_an_agent_door_request_round_trips_to_the_host(tmp_path: Path) -> None:
     host = ReferenceHost.build(tmp_path)
     connection = connect(

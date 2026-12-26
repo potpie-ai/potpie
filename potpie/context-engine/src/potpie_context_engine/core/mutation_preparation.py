@@ -28,6 +28,8 @@ from potpie_context_engine.core.semantic_mutations import (
 
 from .graph_mutations import ProvenanceContext
 from .claim_preparation import prepare_claim_assertions
+from .repository_identity import normalize_repo_ref
+from .repository_visibility import checked_source_id, record_sources, writing
 from .reconciliation_validation import validate_mutation_batch
 from .errors import MutationBatchValidationError
 from .claim_lifecycle import ClaimLifecycleConflict
@@ -54,6 +56,7 @@ from .mutation_state import (
 from .mutation_workflow import MutationWorkflow
 
 
+@writing()
 def propose_mutation(
     self: MutationWorkflow,
     payload: Mapping[str, Any],
@@ -133,7 +136,8 @@ def propose_mutation(
                     current_subgraph_versions=current_versions,
                     detail=issue["message"],
                 )
-                self.plan_store.save(record)
+                # Saved without the key, but with its source.
+                record, _ = _persist_preparation(self, record, "")
                 return _proposal_from_record(
                     record,
                     ok=False,
@@ -142,15 +146,14 @@ def propose_mutation(
 
     try:
         request = SemanticMutationRequest.parse(
-            (
-                {**payload, "operations": [dict(op.raw) for op in resolve_operations()]}
-                if resolve_operations is not None
-                else payload
-            ),
+            payload,
             pot_id=pot_id,
             allow_review_required=approver is not None,
             approved_by=approver,
             provenance_context=provenance_context,
+            operations=(
+                tuple(resolve_operations()) if resolve_operations is not None else None
+            ),
         )
     except SemanticMutationParseError as exc:
         issue = {
@@ -191,6 +194,7 @@ def propose_mutation(
         GraphMutationPlanStatus.invalid.value,
         GraphMutationPlanStatus.conflict.value,
     }:
+        dropped: list[str] = []
         try:
             semantic_plan.prepared_at = now
             self.lowerer(request, semantic_plan)
@@ -201,6 +205,19 @@ def propose_mutation(
                 anchor=now,
                 provenance=semantic_plan.provenance,
             )
+            # Soft ontology repair drops edges whose endpoints don't fit. A plan
+            # that silently writes less than it was asked to would report
+            # claim keys that never land, so it is refused instead.
+            dropped = [
+                f"{item.get('from')} {item.get('entity_uuid')}"
+                for item in semantic_plan.batch.ontology_downgrades
+                if item.get("kind") == "edge_endpoint_mismatch"
+            ]
+            if dropped:
+                raise MutationBatchValidationError(
+                    "ontology would drop edges whose endpoint types do not fit: "
+                    + "; ".join(dropped)
+                )
             prepare_claim_assertions(
                 semantic_plan.batch,
                 pot_id=pot_id,
@@ -209,12 +226,19 @@ def propose_mutation(
                 query=self.backend.claim_query,
                 definition=self.definition,
             )
+            record_sources(
+                semantic_plan.batch,
+                pot_id=pot_id,
+                repository=self.source_repository,
+                source_id=self.source_id,
+                query=self.backend.claim_query,
+            )
         except (ClaimLifecycleConflict, MutationBatchValidationError) as exc:
             status = GraphMutationPlanStatus.invalid.value
             semantic_plan.issues = (
                 *semantic_plan.issues,
                 SemanticMutationValidationIssue(
-                    code="claim_lifecycle_conflict",
+                    code="invalid_endpoints" if dropped else "claim_lifecycle_conflict",
                     message=str(exc),
                 ),
             )
@@ -343,6 +367,20 @@ def propose_mutation(
 def _persist_preparation(
     self: MutationWorkflow, record: GraphMutationPlanRecord, key: str
 ) -> tuple[GraphMutationPlanRecord, bool]:
+    # A plan holds the write's content whether or not it is ever applied,
+    # so it is hidden with the source it came from.
+    if self.source_repository is not None:
+        record = replace(
+            record,
+            source_repository=normalize_repo_ref(
+                self.source_repository(record.pot_id) or ""
+            )
+            or None,
+        )
+    if self.source_id is not None:
+        record = replace(
+            record, source_id=checked_source_id(self.source_id(record.pot_id))
+        )
     if not key:
         self.plan_store.save(record)
         return record, True

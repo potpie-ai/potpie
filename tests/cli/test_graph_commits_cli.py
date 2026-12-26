@@ -29,8 +29,8 @@ from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
 from potpie_context_engine.adapters.outbound.graph.local_rollback_previews import (
     LocalRollbackPreviews,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.core.graph_mutations import EntityUpsert, ProvenanceContext
 from potpie_context_engine.core.reconciliation import MutationBatch
@@ -62,7 +62,7 @@ def _summary(runtime) -> str:
 def runtime(tmp_path):
     runtime = build_graph_runtime(
         EmbeddedGraphBackend(home=tmp_path),
-        LocalJsonGraphPlanStore(home=tmp_path),
+        LocalSqliteGraphPlanStore(home=tmp_path),
         commit_mirror=LocalCommitMirror(tmp_path / "graph_commits.sqlite"),
         preview_store=LocalRollbackPreviews(tmp_path / "rollback_previews.sqlite"),
         commit_host=local_commit_host(tmp_path),

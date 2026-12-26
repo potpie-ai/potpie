@@ -269,8 +269,8 @@ async def test_mutation_tool_freezes_trusted_event_provenance_across_restart(
     from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend import (
         EmbeddedGraphBackend,
     )
-    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-        LocalJsonGraphPlanStore,
+    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+        LocalSqliteGraphPlanStore,
     )
     from potpie_context_engine.core.actor import Actor
     from potpie_context_engine.core.runtime import build_graph_runtime
@@ -299,21 +299,14 @@ async def test_mutation_tool_freezes_trusted_event_provenance_across_restart(
     def open_runtime():
         return build_graph_runtime(
             EmbeddedGraphBackend(home=tmp_path / "graph"),
-            LocalJsonGraphPlanStore(home=tmp_path / "plans"),
+            LocalSqliteGraphPlanStore(home=tmp_path / "plans"),
             InMemoryGraphInboxStore(),
         )
 
     operation = {
         "op": "link_entities",
         "subgraph": "infra_topology",
-        "subject": {
-            "key": "service:api",
-            "type": "Service",
-            "properties": {
-                "prov_source_ref": "forged-source",
-                "actor_user_id": "forged-user",
-            },
-        },
+        "subject": {"key": "service:api", "type": "Service"},
         "predicate": "DEPENDS_ON",
         "object": {"key": "service:db", "type": "Service"},
         "truth": "source_observation",

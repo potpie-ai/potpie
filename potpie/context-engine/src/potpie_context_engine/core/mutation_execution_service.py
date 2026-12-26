@@ -28,6 +28,7 @@ from potpie_context_engine.core.ports.graph.mutation import (
     MutationExecutionState,
 )
 
+from .repository_visibility import writing
 from .mutation_state import (
     _CONFLICT_NEXT_ACTION,
     _apply_if_current,
@@ -60,7 +61,17 @@ from .mutation_execution import MutationPersistenceError
 
 _LOG = logging.getLogger(__name__)
 
+# A row carries one of these only after a commit attempt reserved the plan.
+# That attempt may still write, whatever the row says now.
+_ATTEMPTED_PLAN_STATUSES: frozenset[str] = frozenset(
+    {
+        GraphMutationPlanStatus.committing.value,
+        GraphMutationPlanStatus.error.value,
+    }
+)
 
+
+@writing()
 def commit_mutation(
     self: MutationWorkflow,
     plan_id: str,
@@ -152,6 +163,31 @@ def commit_mutation(
         )
 
     if record.is_expired(now=now):
+        if record.status in _ATTEMPTED_PLAN_STATUSES:
+            # "expired" tells the caller nothing was applied. A row that never
+            # reserved an attempt proves that with its swap. This row must
+            # prove it through the backend, which refuses a moved revision.
+            if not _version_conflict(
+                record.expected_subgraph_versions,
+                _subgraph_versions(self.backend, pot_id),
+            ):
+                return _refuse_unresolved(
+                    self,
+                    record,
+                    detail=(
+                        "plan_expired_unresolved: the plan expired after a "
+                        "commit attempt started, and that attempt may still land"
+                    ),
+                )
+            answer = _answer_unless_absent(
+                self,
+                record,
+                verify=verify,
+                defer_verification=defer_verification,
+                verify_receipt=verify_receipt,
+            )
+            if answer is not None:
+                return answer
         expired = replace(
             record,
             status=GraphMutationPlanStatus.expired.value,
@@ -184,6 +220,18 @@ def commit_mutation(
         current_versions,
     )
     if conflict:
+        # The revision may have moved because this plan's own write landed
+        # after the lookup above. The backend refuses a moved revision, so no
+        # receipt now means this plan can never land.
+        answer = _answer_unless_absent(
+            self,
+            record,
+            verify=verify,
+            defer_verification=defer_verification,
+            verify_receipt=verify_receipt,
+        )
+        if answer is not None:
+            return answer
         landed, landed_count = _commits_landed_since(
             self.plan_store,
             pot_id=pot_id,
@@ -311,6 +359,10 @@ def commit_mutation(
             reconciliation_config=self.reconciliation_config,
         )
         if result is None:
+            if landed := _landed_execution(
+                self, record, verify, defer_verification, verify_receipt
+            ):
+                return landed
             conflict = _version_conflict(
                 record.expected_subgraph_versions, apply_versions
             )
@@ -349,6 +401,10 @@ def commit_mutation(
             plan_id,
             execution_mutation_id,
         )
+        if landed := _landed_execution(
+            self, record, verify, defer_verification, verify_receipt
+        ):
+            return landed
         detail = "backend_exception: backend mutation failed unexpectedly"
         errored = replace(
             record,
@@ -379,6 +435,10 @@ def commit_mutation(
         )
 
     if not result.ok:
+        if landed := _landed_execution(
+            self, record, verify, defer_verification, verify_receipt
+        ):
+            return landed
         errored = replace(
             record,
             status=GraphMutationPlanStatus.error.value,
@@ -406,6 +466,66 @@ def commit_mutation(
         self,
         record,
         result=result,
+        verify=verify,
+        defer_verification=defer_verification,
+        verify_receipt=verify_receipt,
+    )
+
+
+def _answer_unless_absent(
+    self: MutationWorkflow,
+    record: GraphMutationPlanRecord,
+    *,
+    verify: bool,
+    defer_verification: bool,
+    verify_receipt: Callable[..., GraphIngestionVerificationResult],
+) -> GraphMutationCommitResult | None:
+    """Look the plan's mutation up again, after the revision was seen to move.
+
+    None means the backend holds no trace of the mutation. The backend refuses
+    a moved revision, so the mutation can never land after this lookup.
+    """
+    lookup = _lookup_mutation_execution(self.backend, record)
+    if lookup.state == MutationExecutionState.completed.value:
+        return _complete_execution(
+            self,
+            record,
+            result=lookup.result,
+            verify=verify,
+            defer_verification=defer_verification,
+            verify_receipt=verify_receipt,
+        )
+    if lookup.state == MutationExecutionState.in_flight.value:
+        return _concurrent_commit_result(
+            record, detail="the backend mutation is still in flight"
+        )
+    if lookup.state != MutationExecutionState.absent.value:
+        return _fail_unsafe_recovery(self, record, lookup=lookup)
+    return None
+
+
+def _landed_execution(
+    self: MutationWorkflow,
+    record: GraphMutationPlanRecord,
+    verify: bool,
+    defer_verification: bool,
+    verify_receipt: Callable[..., GraphIngestionVerificationResult],
+) -> GraphMutationCommitResult | None:
+    """Finish a committing plan whose receipt is already in the graph.
+
+    A failure seen after reservation (an error raised after the write landed,
+    or a stale worker landing it during takeover) must not be recorded over
+    a completed execution.
+    """
+    if record.status != GraphMutationPlanStatus.committing.value:
+        return None
+    lookup = _lookup_mutation_execution(self.backend, record)
+    if lookup.state != MutationExecutionState.completed.value:
+        return None
+    return _complete_execution(
+        self,
+        record,
+        result=lookup.result,
         verify=verify,
         defer_verification=defer_verification,
         verify_receipt=verify_receipt,
@@ -491,12 +611,26 @@ def _fail_unsafe_recovery(
     """Refuse to execute again when the backend cannot prove it is safe."""
 
     state = str(lookup.state)
-    detail = (
-        "mutation_recovery_unsupported: the backend cannot prove whether "
-        "the reserved mutation executed"
-        if state == MutationExecutionState.unsupported.value
-        else "mutation_recovery_ambiguous: backend execution state is uncertain"
+    return _refuse_unresolved(
+        self,
+        record,
+        detail=(
+            "mutation_recovery_unsupported: the backend cannot prove whether "
+            "the reserved mutation executed"
+            if state == MutationExecutionState.unsupported.value
+            else "mutation_recovery_ambiguous: backend execution state is uncertain"
+        ),
     )
+
+
+def _refuse_unresolved(
+    self: MutationWorkflow,
+    record: GraphMutationPlanRecord,
+    *,
+    detail: str,
+) -> GraphMutationCommitResult:
+    """Refuse without claiming whether the plan's mutation landed."""
+
     current = record
     if record.status == GraphMutationPlanStatus.committing.value:
         errored = replace(
@@ -569,6 +703,7 @@ def commit_status(self, plan_id: str, *, pot_id: str) -> GraphMutationCommitResu
     )
 
 
+@writing()
 def verify_commit(self, plan_id: str, *, pot_id: str, verify_receipt):
     """Recover execution evidence before readback; never execute an absent plan."""
     record = self.plan_store.get(pot_id=pot_id, plan_id=plan_id)

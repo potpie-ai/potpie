@@ -55,6 +55,18 @@ def test_existing_collection_validates_without_mutation(make_transport):
     assert set(request.extensions["timeout"].values()) == {1.5}
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_loopback_connection_budget_does_not_shorten_live_reads(host):
+    def handle(request):
+        budgets = request.extensions["timeout"]
+        assert 0 < budgets["connect"] < 0.5
+        assert budgets["read"] == 5
+        return collection()
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        QdrantHttp(f"http://{host}:6333", client=client).ensure_collection("docs", 3)
+
+
 @pytest.mark.parametrize("create_status", [200, 409])
 def test_missing_collection_creates_and_verifies_even_after_race(
     make_transport, create_status
@@ -235,9 +247,9 @@ def test_query_uses_exact_search_and_preserves_scope_pagination_payload(make_tra
 
     scope = {"must": [{"key": "index_id", "match": {"value": "local"}}]}
     transport = make_transport(handle)
-    hits = transport.query("resources", [1.0, 0.0, 0.0], scope, 2, offset=4)
+    hits = transport.query("resources", [1.0, 0.0, 0.0], {"index_id": "local"}, 2, 4)
     assert hits == [
-        {"id": 123, "score": 1.0, "payload": payload},
+        {"id": "123", "score": 1.0, "payload": payload},
         {"id": "a703461d-4c32-4c47-8387-8dbd2ccfb4cf", "score": 0.4, "payload": {}},
     ]
     request = requests[0]

@@ -193,6 +193,10 @@ class GraphMutationPlanRecord:
     verification_quality_before: Mapping[str, Any] | None = None
     prepared: PreparedMutation | None = None
     execution: ExecutionMetadata | None = None
+    source_repository: str | None = None
+    """The repository the host tied this plan's write to, normalized."""
+    source_id: int | None = None
+    """The source id the host tied this plan's write to."""
 
     def validate_prepared(self) -> None:
         prepared = self.prepared
@@ -264,6 +268,8 @@ class GraphMutationPlanRecord:
             "detail": self.detail,
             "graph_contract_version": self.graph_contract_version,
             "ontology_version": self.ontology_version,
+            "source_repository": self.source_repository,
+            "source_id": self.source_id,
         }
         return out
 
@@ -323,6 +329,8 @@ class GraphMutationPlanRecord:
                 raw.get("graph_contract_version") or GRAPH_CONTRACT_VERSION
             ),
             ontology_version=str(raw.get("ontology_version") or ONTOLOGY_VERSION),
+            source_repository=str(raw.get("source_repository") or "") or None,
+            source_id=raw.get("source_id"),
         )
         record.validate_prepared()
         return record
@@ -570,6 +578,9 @@ def _validate_plan_payload(raw: Mapping[str, Any]) -> None:
         value = raw.get(name)
         if value is not None and (not isinstance(value, str) or not value):
             raise MutationPersistenceError(f"invalid plan {name}")
+    source_id = raw.get("source_id")
+    if source_id is not None and (type(source_id) is not int or source_id <= 0):
+        raise MutationPersistenceError("invalid plan source_id")
 
 
 def mutation_batch_to_dict(batch: MutationBatch) -> dict[str, Any]:

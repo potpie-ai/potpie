@@ -22,6 +22,8 @@ planner; this connector does not write graph claims directly.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Protocol, Sequence
@@ -35,6 +37,7 @@ from potpie_context_engine.domain.source_connector import (
 from potpie_context_engine.core.source_references import SourceReferenceRecord
 from potpie_context_engine.domain.source_resolution import (
     PERMISSION_DENIED,
+    RESOLVER_ERROR,
     SOURCE_UNREACHABLE,
     UNSUPPORTED_SOURCE_POLICY,
     ResolvedSnippet,
@@ -53,7 +56,7 @@ class NotionPageFetcher(Protocol):
     """Connector-internal read surface for Notion pages.
 
     Implementations call the Notion HTTP API (or a recorded fixture for
-    tests) and return a normalized dict with ``title`` and ``content``.
+    tests) and return a dict with ``title`` and either ``blocks`` or ``content``.
     Returning ``None`` signals "not found"; raising is reserved for
     transport / auth errors so the connector can translate to fallback
     codes.
@@ -213,9 +216,42 @@ class NotionConnector(SourceConnectorPort):
             allowance = max(0, budget.max_total_chars - chars_used)
             if allowance <= 0:
                 break
-            text = clamp_text(content, min(budget.max_chars_per_item, allowance))
-            chars_used += len(text)
+            if (blocks := page.get("blocks")) is not None:
+                from potpie_parsing import ParsingError, payload_sections
+
+                try:
+                    sections = await asyncio.to_thread(
+                        payload_sections,
+                        json.dumps(blocks, ensure_ascii=False).encode("utf-8"),
+                        "application/vnd.notion.blocks+json",
+                        min(budget.max_chars_per_item, allowance)
+                        if source_policy == "summary"
+                        else allowance,
+                        budget.max_chars_per_item,
+                    )
+                except (ParsingError, TypeError, ValueError):
+                    result.fallbacks.append(
+                        ResolverFallback(
+                            code=RESOLVER_ERROR,
+                            message="Notion blocks could not be parsed.",
+                            ref=ref.ref,
+                            source_type=ref.source_type,
+                        )
+                    )
+                    continue
+            else:
+                sections = [
+                    (
+                        title,
+                        clamp_text(content, min(budget.max_chars_per_item, allowance)),
+                    )
+                ]
             if source_policy == "summary":
+                text = clamp_text(
+                    "\n\n".join(body for _, body in sections),
+                    min(budget.max_chars_per_item, allowance),
+                )
+                chars_used += len(text)
                 result.summaries.append(
                     ResolvedSummary(
                         ref=ref.ref,
@@ -228,16 +264,18 @@ class NotionConnector(SourceConnectorPort):
                     )
                 )
             else:
-                result.snippets.append(
-                    ResolvedSnippet(
-                        ref=ref.ref,
-                        source_type=ref.source_type,
-                        snippet=text,
-                        location=title,
-                        fetched_at=fetched_at,
-                        source_system="notion",
+                for section, text in sections[: max(0, budget.max_snippets_per_ref)]:
+                    chars_used += len(text)
+                    result.snippets.append(
+                        ResolvedSnippet(
+                            ref=ref.ref,
+                            source_type=ref.source_type,
+                            snippet=text,
+                            location=section,
+                            fetched_at=fetched_at,
+                            source_system="notion",
+                        )
                     )
-                )
         return result
 
 

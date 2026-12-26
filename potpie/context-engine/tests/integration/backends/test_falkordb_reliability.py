@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -125,7 +126,7 @@ def context(plan, mid="m1", *, version=0, request="request-one", query=None):
 
 
 def backend(graph):
-    return FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    return FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
 
 
 def snapshot(graph):
@@ -586,3 +587,274 @@ def test_server_aof_receipt_survives_restart():
     finally:
         graph.delete()
         database.connection.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "owner"),
+    (("record_id", "entity"), ("uuid", "entity"), ("record_id", "claim")),
+)
+def test_new_entity_cannot_take_an_identity_owned_by_an_untouched_record(
+    graph, field, owner
+):
+    # Writes read only the records they touch, yet a new entity must still be
+    # refused an identity that another entity or claim in the pot owns.
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    query = (
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) RETURN e.record_id"
+        if owner == "entity"
+        else "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() RETURN r.record_id"
+    )
+    identity = graph.ro_query(query).result_set[0][0]
+    before = snapshot(graph)
+    plan = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:new", ("Entity", "Service"), {field: identity})
+        ]
+    )
+    with pytest.raises(ValueError, match="physical identity is shared"):
+        store.mutation.apply(
+            plan,
+            expected_pot_id="p",
+            provenance_context=ProvenanceContext(mutation_id="collide"),
+        )
+    assert snapshot(graph) == before
+
+
+@pytest.mark.parametrize("owner", ("entity", "claim"))
+def test_new_entity_cannot_generate_an_identity_owned_by_an_untouched_record(
+    graph, owner
+):
+    # A generated identity is a uuid5 of the pot, mutation and key, so another
+    # record can already hold it as a supplied alias.
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    generated = str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            json.dumps(["potpie:entity", "p", "collide", "service:new"]),
+        )
+    )
+    target = (
+        "MATCH (x:Entity {group_id:'p',entity_key:'service:db'})"
+        if owner == "entity"
+        else "MATCH ()-[x:RELATES_TO {group_id:'p'}]->()"
+    )
+    graph.query(f"{target} SET x.uuid = $id", {"id": generated})
+    before = snapshot(graph)
+    plan = MutationBatch(
+        entity_upserts=[EntityUpsert("service:new", ("Entity", "Service"), {})]
+    )
+    with pytest.raises(ValueError, match="physical identity is shared"):
+        store.mutation.apply(
+            plan,
+            expected_pot_id="p",
+            provenance_context=ProvenanceContext(mutation_id="collide"),
+        )
+    assert snapshot(graph) == before
+
+
+@pytest.mark.parametrize("owner", ("entity", "claim"))
+def test_new_claim_cannot_take_a_uuid_alias_owned_by_an_untouched_record(graph, owner):
+    # The owner keeps a different record_id, so only its uuid alias collides,
+    # and a claim-only batch reads neither the owner nor its scope.
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    plan = MutationBatch(
+        edge_upserts=[
+            EdgeUpsert(
+                "DEPENDS_ON",
+                "service:db",
+                "service:web",
+                {
+                    "claim_key": "reverse",
+                    "source_ref": "config",
+                    "truth": "source_observation",
+                },
+            )
+        ]
+    )
+    prepared = context(plan, "m2", version=1, query=store.claim_query)
+    identity = plan.edge_upserts[0].resolution.record_id
+    graph.query(
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) SET e.uuid=$id"
+        if owner == "entity"
+        else "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() SET r.uuid=$id",
+        params={"id": identity},
+    )
+    before = snapshot(graph)
+    with pytest.raises(ValueError, match="identity"):
+        store.mutation.compare_and_apply(
+            plan,
+            expected_pot_id="p",
+            expected_version=1,
+            provenance_context=prepared,
+        )
+    assert snapshot(graph) == before
+
+
+def test_upsert_refuses_an_existing_key_whose_node_lost_its_entity_label(graph):
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    graph.query(
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) REMOVE e:Entity"
+    )
+    plan = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:db", ("Entity", "Service"), {"description": "x"})
+        ]
+    )
+    with pytest.raises(ValueError, match="missing its Entity label"):
+        store.mutation.apply(
+            plan,
+            expected_pot_id="p",
+            provenance_context=ProvenanceContext(mutation_id="relabel"),
+        )
+    assert graph.ro_query(
+        "MATCH (e {group_id:'p',entity_key:'service:db'}) RETURN count(e)"
+    ).result_set == [[1]]
+    (finding,) = store.analytics.repair("p").findings
+    # Export reads only Entity-labeled nodes, so it cannot back this node up.
+    assert "leaves out entities without" in finding.recommended_next_action
+    exported = store.snapshot.export_data(pot_id="p")
+    assert "service:db" not in {entity["key"] for entity in exported["entities"]}
+
+
+class _CountingEmbedder:
+    name = "counting-embedder"
+    dimensions = 3
+
+    def __init__(self):
+        self.calls = 0
+
+    def embed(self, text):
+        self.calls += 1
+        return (1.0, float(len(text) % 7), float(sum(map(ord, text)) % 13))
+
+    def embed_many(self, texts):
+        return [self.embed(text) for text in texts]
+
+
+def _lose_watch_races(graph, monkeypatch, losses):
+    """Make another writer change the pot inside the first ``losses`` brackets."""
+    from potpie_context_engine.adapters.outbound.graph import falkordb_connection
+
+    monkeypatch.setattr(falkordb_connection, "WATCH_BACKOFF_CAP_SECONDS", 0)
+    original, brackets = falkordb_atomic._compile, []
+
+    def contended(*args, **kwargs):
+        brackets.append(1)
+        if len(brackets) <= losses:
+            graph.query("CREATE (:Noise)")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(falkordb_atomic, "_compile", contended)
+    return brackets
+
+
+def test_write_retries_lost_races_without_reembedding(graph, monkeypatch):
+    brackets = _lose_watch_races(graph, monkeypatch, losses=3)
+    embedder, plan = _CountingEmbedder(), batch()
+    store = FalkorDBGraphBackend(
+        Settings(), graph_provider=lambda _pot: graph, embedder=embedder
+    )
+    result = store.mutation.compare_and_apply(
+        plan, expected_pot_id="p", expected_version=0, provenance_context=context(plan)
+    )
+    assert result.ok and len(brackets) == 4
+    # One claim, one retrieval card: embedded once, not once per attempt.
+    assert embedder.calls == 1
+    assert store.mutation.current_version("p") == 1
+    (claim,) = graph.ro_query(
+        "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() RETURN r.embedding_model"
+    ).result_set
+    assert claim == ["counting-embedder"]
+    # Replaying the committed write returns its receipt without embedding.
+    replay = store.mutation.compare_and_apply(
+        plan, expected_pot_id="p", expected_version=0, provenance_context=context(plan)
+    )
+    assert replay == result and embedder.calls == 1
+
+
+def test_contended_bootstrap_stops_at_one_retry_budget(graph, monkeypatch):
+    from potpie_context_engine.adapters.outbound.graph import falkordb_connection
+    from potpie_context_engine.adapters.outbound.graph.falkordb_connection import (
+        WATCH_ATTEMPTS,
+    )
+    from potpie_context_engine.core.errors import GraphWriteContention
+
+    monkeypatch.setattr(falkordb_connection, "WATCH_BACKOFF_CAP_SECONDS", 0)
+    original, watched_reads = falkordb_atomic.read_revision, []
+
+    def contended(native, pot_id, pipe=None, **kwargs):
+        if pipe is not None:
+            watched_reads.append(1)
+            graph.query("CREATE (:Noise)")
+        return original(native, pot_id, pipe, **kwargs)
+
+    monkeypatch.setattr(falkordb_atomic, "read_revision", contended)
+    plan = batch()
+    with pytest.raises(GraphWriteContention):
+        backend(graph).mutation.compare_and_apply(
+            plan,
+            expected_pot_id="p",
+            expected_version=0,
+            provenance_context=context(plan),
+        )
+    # One mutation bracket plus one bootstrap budget, not one budget per bracket.
+    assert len(watched_reads) == WATCH_ATTEMPTS + 1
+
+
+def test_write_that_never_wins_its_race_fails_typed_and_writes_nothing(
+    graph, monkeypatch
+):
+    from potpie_context_engine.adapters.outbound.graph.falkordb_connection import (
+        WATCH_ATTEMPTS,
+    )
+    from potpie_context_engine.core.errors import GraphWriteContention
+
+    store, plan = backend(graph), batch()
+    seeded = MutationBatch(entity_upserts=[EntityUpsert("service:x", ("Entity",))])
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded, "seed"),
+    )
+    brackets = _lose_watch_races(graph, monkeypatch, losses=10**6)
+    with pytest.raises(GraphWriteContention) as raised:
+        store.mutation.compare_and_apply(
+            plan,
+            expected_pot_id="p",
+            expected_version=1,
+            provenance_context=context(plan, version=1),
+        )
+    assert raised.value.recommended_next_action
+    assert len(brackets) == WATCH_ATTEMPTS
+    assert store.mutation.current_version("p") == 1
+    assert (
+        store.mutation.lookup_execution(
+            plan, expected_pot_id="p", mutation_id="m1"
+        ).state
+        == "absent"
+    )

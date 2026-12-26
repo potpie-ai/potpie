@@ -62,7 +62,7 @@ def backend(request, tmp_path):
         graph = FalkorDB(host="127.0.0.1", port=int(port)).select_graph(
             uuid.uuid4().hex
         )
-        backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+        backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
         request.addfinalizer(graph.delete)
     backend.journal.activate(pot_id="p", rollback_enabled=True)
     return backend
@@ -556,7 +556,7 @@ def test_resource_pause_before_import_and_after_final_delete(
         ),
         "body/0000.txt": "Evidence",
     }
-    original_import = LocalResourceStore.import_dir
+    original_import = LocalResourceStore._import_validated
 
     def paused_import(self, **kwargs):
         assert journal.journal_state("p").resource_guard is not None
@@ -565,7 +565,7 @@ def test_resource_pause_before_import_and_after_final_delete(
         return original_import(self, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(LocalResourceStore, "import_dir", paused_import)
+        patch.setattr(LocalResourceStore, "_import_validated", paused_import)
         result = facade.import_dir(pot_id="p", slug="test", files=content)
     assert result.graph.ok, result.graph
     assert journal.journal_state("p").resource_guard is None
@@ -594,6 +594,34 @@ def test_resource_pause_before_import_and_after_final_delete(
         result = facade.delete(pot_id="p", slug="test")
     assert result.removed
     assert journal.journal_state("p").resource_guard is None
+
+
+def test_invalid_import_leaves_journal_available_for_the_next_document(
+    backend, tmp_path
+):
+    from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
+        LocalResourceStore,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.core.ports.resource_store import ResourceStoreError
+
+    store = LocalResourceStore(home=tmp_path / "resources")
+    facade = ResourceFacade(store=store, journal=backend.journal)
+    with pytest.raises(ResourceStoreError, match="at least one section"):
+        facade.import_dir(
+            pot_id="p", slug="invalid", files={"meta.json": '{"sections":[]}'}
+        )
+    assert backend.journal.journal_state("p").resource_guard is None
+    valid = {
+        "meta.json": '{"sections":[{"slug":"body","chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "A valid resource.",
+    }
+    assert (
+        facade.import_dir(pot_id="p", slug="valid", files=valid).manifest.revision == 1
+    )
+    assert backend.journal.journal_state("p").resource_guard is None
 
 
 def test_falkor_lost_response_preserves_receipt(backend, monkeypatch):
@@ -782,19 +810,6 @@ def test_native_caps_reject_before_any_canonical_change(backend, limits):
     )
 
 
-def test_neo4j_capability_is_explicitly_unavailable():
-    from potpie_context_engine.adapters.outbound.graph.backends.neo4j_backend import (
-        Neo4jGraphBackend,
-    )
-
-    from types import SimpleNamespace
-
-    backend = Neo4jGraphBackend(SimpleNamespace(is_enabled=lambda: False))
-    assert not backend.journal.journal_capability("p").journal_supported
-    with pytest.raises(JournalError, match="deferred"):
-        backend.journal.activate(pot_id="p")
-
-
 def test_identity_migration_rejects_duplicate_ids_without_activation(backend):
     result = backend.mutation.compare_and_apply(
         MutationBatch(
@@ -809,7 +824,7 @@ def test_identity_migration_rejects_duplicate_ids_without_activation(backend):
     assert result.ok
     if backend.profile == "falkordb":
         # Simulate corrupt pre-upgrade data; current writers assign physical IDs.
-        backend.journal.graph.query(
+        backend.graph_provider("p").query(
             "MATCH (e:Entity {group_id:'legacy'}) SET e.record_id='duplicate', e.uuid='duplicate'"
         )
     elif backend.profile == "embedded":
@@ -892,7 +907,7 @@ def test_restore_invalidates_current_vectors_and_keeps_semantic_source_fields(ba
         )
     current = backend.claim_query.find_claims(ClaimQueryFilter(pot_id="p"))[0]
     if backend.profile == "falkordb":
-        assert backend.journal.graph.query(
+        assert backend.graph_provider("p").query(
             "MATCH ()-[r:RELATES_TO]->() RETURN r.fact_embedding"
         ).result_set == [[[0.0, 1.0]]]
     else:
@@ -903,7 +918,7 @@ def test_restore_invalidates_current_vectors_and_keeps_semantic_source_fields(ba
     assert restored.properties["annotation"] == "before"
     assert restored.source_ref == "source"
     if backend.profile == "falkordb":
-        assert backend.journal.graph.query(
+        assert backend.graph_provider("p").query(
             "MATCH ()-[r:RELATES_TO]->() RETURN r.fact_embedding"
         ).result_set == [[None]]
 

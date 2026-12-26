@@ -93,6 +93,8 @@ from .mutation_execution_service import (
     verify_commit as verify_committed_mutation,
 )
 from .mutation_preparation import propose_mutation
+from .ports.claim_query import AllowedSources
+from .repository_visibility import allowed_for_read, plan_hidden
 from .mutation_state import (
     _claim_keys_from_record,
     _dedupe_claim_rows,
@@ -103,6 +105,7 @@ from .mutation_state import (
     _subgraph_versions,
     _unsupported_from_exception,
 )
+from .mutation_execution import MutationPersistenceError
 from .mutation_execution import request_fingerprint as _request_fingerprint  # noqa: F401
 from .mutation_verification import _verify_ingestion_commit as _verify_prepared_commit
 
@@ -125,6 +128,8 @@ _DEFAULT_INBOX_LEASE_SECONDS = 1800
 _MAX_INBOX_LEASE_SECONDS = 86400
 _LOG = logging.getLogger(__name__)
 _QUALITY_SCAN_MAX = 5000
+#: The most plans one history read inspects when it filters by source.
+_MAX_HISTORY_PLAN_SCAN = 1_000
 _DEFAULT_LOW_CONFIDENCE_THRESHOLD = 0.5
 _QUALITY_SUMMARY_REPORTS = (
     "duplicate-candidates",
@@ -166,8 +171,14 @@ class GraphWorkbenchService(GraphCommitSurface):
         lowerer: Callable[[SemanticMutationRequest, Any], Any] | None = None,
         default_plan_ttl_seconds: int | None = None,
         commit_claim_timeout_seconds: int = _DEFAULT_COMMIT_CLAIM_TIMEOUT_SECONDS,
+        source_repository: Callable[[str], str | None] | None = None,
+        source_id: Callable[[str], int | None] | None = None,
+        allowed_sources: Callable[[str], AllowedSources | None] | None = None,
     ) -> None:
         self.backend = backend
+        self.source_repository = source_repository
+        self.source_id = source_id
+        self.allowed_sources = allowed_sources
         self.plan_store = plan_store
         self.inbox_store = inbox_store
         self.definition = definition
@@ -264,10 +275,15 @@ class GraphWorkbenchService(GraphCommitSurface):
         mutation_id: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        until_plan_id: str | None = None,
         limit: int = 50,
         include_claims: bool = True,
     ) -> GraphHistoryResult:
-        """Return read-only plan and claim history for a bounded filter."""
+        """Return read-only plan and claim history for a bounded filter.
+
+        ``until_plan_id`` continues a stopped scan: with ``until``, it skips
+        the plans already read at that time (see ``next_until_plan_id``).
+        """
         request = GraphHistoryRequest(
             pot_id=pot_id,
             entity_key=_clean_str(entity_key),
@@ -279,19 +295,52 @@ class GraphWorkbenchService(GraphCommitSurface):
             until=until,
             limit=max(1, min(int(limit or 50), 500)),
         )
-        records = self.plan_store.list(
-            pot_id=pot_id,
-            plan_id=request.plan_id,
-            mutation_id=request.mutation_id,
-            since=since,
-            until=until,
-            limit=request.limit,
+        allowed = allowed_for_read(self.allowed_sources, pot_id)
+        fetch = request.limit
+        until_plan_id = _clean_str(until_plan_id)
+        # Passed only when set, so a store without the argument still lists.
+        resume = (
+            {"older_than": (until, until_plan_id)}
+            if until is not None and until_plan_id
+            else {}
         )
-        records = tuple(
-            record
-            for record in records
-            if _record_matches_history_filter(record, request)
+        while True:
+            found = self.plan_store.list(
+                pot_id=pot_id,
+                plan_id=request.plan_id,
+                mutation_id=request.mutation_id,
+                since=since,
+                until=until,
+                limit=fetch,
+                **resume,
+            )
+            records = tuple(
+                record
+                for record in found
+                if _record_matches_history_filter(record, request)
+                and not plan_hidden(allowed, record.source_id, record.source_repository)
+            )
+            # Hidden plans do not count toward the limit: read further back,
+            # up to a bound past which the page comes back short.
+            if (
+                allowed is None
+                or len(records) >= request.limit
+                or len(found) < fetch
+                or fetch >= _MAX_HISTORY_PLAN_SCAN
+            ):
+                break
+            fetch = min(fetch * 4, _MAX_HISTORY_PLAN_SCAN)
+        # A short page that stopped at the bound may have more plans behind it:
+        # continue from the last plan read, past others that share its time.
+        last = (
+            found[-1]
+            if allowed is not None
+            and len(records) < request.limit
+            and len(found) >= fetch
+            else None
         )
+        next_until = (last.committed_at or last.created_at) if last else None
+        records = records[: request.limit]
         entries = [_history_entry_from_plan(record) for record in records]
 
         rows, unsupported = (
@@ -306,7 +355,16 @@ class GraphWorkbenchService(GraphCommitSurface):
 
         detail = None
         recommended = None
-        if not entries and unsupported:
+        warnings: tuple[str, ...] = ()
+        if next_until is not None:
+            warnings = (
+                f"history read stopped after {fetch} plans; older plans were not read",
+            )
+            recommended = (
+                "Read older history with until set to next_until and "
+                "until_plan_id set to next_until_plan_id."
+            )
+        elif not entries and unsupported:
             detail = "claim history is unavailable for the active backend"
             recommended = "Use graph status to inspect backend capabilities."
         elif not entries:
@@ -318,10 +376,13 @@ class GraphWorkbenchService(GraphCommitSurface):
             pot_id=pot_id,
             filters=request.filters(),
             entries=tuple(entries),
+            warnings=warnings,
             unsupported=unsupported,
             detail=detail,
             recommended_next_action=recommended,
             subgraph_versions=_subgraph_versions(self.backend, pot_id),
+            next_until=next_until,
+            next_until_plan_id=last.plan_id if last else None,
         )
 
     def quality(
@@ -371,6 +432,14 @@ class GraphWorkbenchService(GraphCommitSurface):
                 "Review findings, then use graph propose/commit for semantic "
                 "fact corrections or graph inbox add for uncertain work."
             )
+        try:
+            versions = _subgraph_versions(self.backend, pot_id)
+        except MutationPersistenceError:
+            # The integrity report diagnoses an unreadable revision; return
+            # its findings instead of failing on the same revision.
+            if clean_report != "integrity":
+                raise
+            versions = {}
         return GraphQualityResult(
             ok=True,
             pot_id=pot_id,
@@ -382,7 +451,7 @@ class GraphWorkbenchService(GraphCommitSurface):
             unsupported=unsupported,
             detail=detail,
             recommended_next_action=recommended,
-            subgraph_versions=_subgraph_versions(self.backend, pot_id),
+            subgraph_versions=versions,
         )
 
     def inbox_add(
@@ -645,16 +714,33 @@ class GraphWorkbenchService(GraphCommitSurface):
         terminal = _terminal_inbox_result(item, action=action)
         if terminal is not None:
             return terminal
+        actor = _required_clean(closed_by, "closed_by")
+        now = datetime.now(timezone.utc)
+        holder = _active_inbox_claim_holder(item, now=now)
+        if holder is not None and holder != actor:
+            return _inbox_claim_conflict_result(item, action=action)
         closed = replace(
             item,
             status=status,
-            closed_by=_required_clean(closed_by, "closed_by"),
-            closed_at=datetime.now(timezone.utc),
+            closed_by=actor,
+            closed_at=now,
             linked_plan_id=linked_plan_id,
             linked_mutation_id=linked_mutation_id,
             rejection_reason=rejection_reason,
         )
-        store.save(closed)
+        # Same atomic swap as a claim: a close that raced another close or a
+        # claim is told it lost instead of overwriting the winner.
+        if not store.compare_and_set(expected=item, replacement=closed):
+            return GraphInboxResult(
+                ok=False,
+                pot_id=pot_id,
+                action=action,
+                item=store.get(pot_id=pot_id, item_id=item.item_id) or item,
+                detail="inbox item changed while it was being closed",
+                recommended_next_action=(
+                    "Re-read the item with graph inbox show --json before closing it."
+                ),
+            )
         return GraphInboxResult(ok=True, pot_id=pot_id, action=action, item=closed)
 
     def _inbox_store(self) -> GraphInboxStorePort:
@@ -955,6 +1041,9 @@ def _history_claim_rows(
     claim_keys = set()
     if request.claim_key:
         claim_keys.add(request.claim_key)
+    if request.plan_id and not records:
+        # The named plan is missing or hidden: no claims are its.
+        return (), ()
     if request.plan_id and not mutation_ids:
         for record in records:
             claim_keys.update(_claim_keys_from_record(record))
@@ -1064,6 +1153,7 @@ def _normalize_quality_report(report: str | None) -> str:
     clean = aliases.get(clean, clean)
     allowed = {
         "summary",
+        "integrity",
         "duplicate-candidates",
         "stale-facts",
         "conflicting-claims",
@@ -1110,6 +1200,8 @@ def _quality_deep_report(
     dict[str, Any],
     tuple[Mapping[str, Any], ...],
 ]:
+    if report == "integrity":
+        return _quality_integrity(backend, pot_id=pot_id)
     if report == "duplicate-candidates":
         return _quality_duplicate_candidates(
             backend,
@@ -1201,9 +1293,12 @@ def _quality_summary_result(
     confidence_threshold = float(
         filters.get("confidence_threshold") or _DEFAULT_LOW_CONFIDENCE_THRESHOLD
     )
+    # The reports read the same claims and the same slice; within one summary
+    # each distinct read runs once.
+    reads = _SharedReads(backend)
     for report in _QUALITY_SUMMARY_REPORTS:
         findings, report_metrics, report_unsupported = _quality_deep_report(
-            backend,
+            reads,
             pot_id=pot_id,
             report=report,
             subgraph=subgraph,
@@ -1262,6 +1357,54 @@ def _quality_summary_result(
     )
 
 
+class _MemoizedCalls:
+    """A port whose named reads return their first answer for equal arguments."""
+
+    def __init__(self, target: Any, names: tuple[str, ...]) -> None:
+        self._target = target
+        self._names = names
+        self._answers: dict[Any, Any] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._target, name)
+        if name not in self._names:
+            return attribute
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                key = (name, args, tuple(sorted(kwargs.items())))
+                hash(key)
+            except TypeError:
+                return attribute(*args, **kwargs)
+            if key not in self._answers:
+                self._answers[key] = attribute(*args, **kwargs)
+            return self._answers[key]
+
+        return call
+
+
+class _SharedReads:
+    """A backend for one request: equal claim and slice reads run once.
+
+    Lives no longer than the request that builds it, so it never serves a read
+    made before a write.
+    """
+
+    def __init__(self, backend: GraphBackend) -> None:
+        self._backend = backend
+        self.claim_query = _MemoizedCalls(backend.claim_query, ("find_claims",))
+        self._inspection: Any = None
+
+    @property
+    def inspection(self) -> Any:
+        if self._inspection is None:
+            self._inspection = _MemoizedCalls(self._backend.inspection, ("slice",))
+        return self._inspection
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._backend, name)
+
+
 def _quality_severity_counts(
     findings: tuple[GraphQualityFinding, ...],
 ) -> dict[str, int]:
@@ -1269,6 +1412,33 @@ def _quality_severity_counts(
     for finding in findings:
         counts[finding.severity] = counts.get(finding.severity, 0) + 1
     return counts
+
+
+def _quality_integrity(
+    backend: GraphBackend, *, pot_id: str
+) -> tuple[
+    tuple[GraphQualityFinding, ...], dict[str, Any], tuple[Mapping[str, Any], ...]
+]:
+    """Whole-pot checks that writes no longer run on every write."""
+    integrity = getattr(backend.analytics, "integrity", None)
+    issues = integrity(pot_id) if callable(integrity) else None
+    if issues is None:
+        unsupported = {
+            "name": "analytics.integrity",
+            "reason": "not_implemented",
+            "detail": "this backend checks its whole pot on every write",
+        }
+        return (), {"issues": 0}, (unsupported,)
+    findings = tuple(
+        GraphQualityFinding(
+            finding_id=f"integrity:{index}",
+            kind="pot_integrity",
+            severity="error",
+            summary=issue,
+        )
+        for index, issue in enumerate(issues)
+    )
+    return findings, {"issues": len(findings)}, ()
 
 
 def _quality_analytics_call(
@@ -1588,8 +1758,19 @@ def _quality_projection_drift(
         projection_edges = {
             (edge.from_key, edge.predicate, edge.to_key) for edge in sl.edges
         }
-        missing = sorted(claim_edges - projection_edges)
+        # A truncated slice leaves edges out for display, not because the
+        # projection lacks them, so only its extra edges are evidence.
+        missing = [] if sl.truncated else sorted(claim_edges - projection_edges)
         extra = sorted(projection_edges - claim_edges)
+        if sl.truncated:
+            unsupported += (
+                {
+                    "name": "inspection.slice",
+                    "reason": "truncated",
+                    "detail": "Missing-edge drift was not checked: the "
+                    "projection reached the backend scan limit.",
+                },
+            )
         if missing or extra:
             findings.append(
                 _quality_finding(
@@ -2320,12 +2501,14 @@ def _active_inbox_claim_holder(item: GraphInboxItem, *, now: datetime) -> str | 
     return item.claimed_by if expires_at > now else None
 
 
-def _inbox_claim_conflict_result(item: GraphInboxItem) -> GraphInboxResult:
+def _inbox_claim_conflict_result(
+    item: GraphInboxItem, *, action: str = "claim"
+) -> GraphInboxResult:
     until = _dt_iso(item.claim_expires_at) or "an unbounded lease"
     return GraphInboxResult(
         ok=False,
         pot_id=item.pot_id,
-        action="claim",
+        action=action,
         item=item,
         detail=(f"inbox item is already claimed by {item.claimed_by!r} until {until}"),
         recommended_next_action=(

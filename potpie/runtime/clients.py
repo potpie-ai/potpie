@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import logging
+import re
+import traceback
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, cast
 from uuid import uuid4
@@ -51,6 +55,7 @@ from potpie.runtime.protocol import (
     ShutdownResult,
     SuccessResponse,
     TransportFailure,
+    REQUEST_TOO_LARGE,
     response_validation_error,
 )
 from potpie.runtime.resource_manager import (
@@ -67,6 +72,7 @@ from potpie_context_engine import (
     Outcome,
     Success,
 )
+from potpie_context_engine.domain.error_redaction import redact_secrets
 from potpie_context_engine.requests import (
     ApplyPreviewRequest,
     CatalogRequest,
@@ -119,6 +125,61 @@ from potpie_context_engine.requests import (
     SubmitEventRequest,
     VerifyCommitRequest,
 )
+
+
+_CONTROL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+class RedactedTracebacks(logging.Filter):
+    """Mask credentials in a record's message and traceback.
+
+    Driver and HTTP client exceptions can carry tokens and credentialed URLs.
+    The traceback moves into the message, redacted with its stack frames
+    intact, so plain and JSON log output both show it without the secrets.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            # Arguments such as a request id come from callers; escaping their
+            # control characters keeps one record on one log line. Redact
+            # first: an escaped tab would hide `Authorization\t: Bearer ...`.
+            record.args = tuple(
+                _CONTROL_CHARS.sub(lambda m: repr(m.group())[1:-1], redact_secrets(arg))
+                if isinstance(arg, str)
+                else arg
+                for arg in record.args
+            )
+        text = record.getMessage()
+        if record.exc_info:
+            text += "\n" + "".join(traceback.format_exception(*record.exc_info))
+        record.msg, record.args = redact_secrets(text.rstrip()), ()
+        record.exc_info, record.exc_text = None, None
+        return True
+
+
+logger = logging.getLogger(__name__)
+logger.addFilter(RedactedTracebacks())
+
+_SERVING: ContextVar[tuple[str, str] | None] = ContextVar(
+    "potpie_serving_request", default=None
+)
+
+
+@contextlib.contextmanager
+def serving(operation: str, request_id: str) -> Iterator[None]:
+    """Name the request being served, so failures logged below can cite it."""
+
+    token = _SERVING.set((operation, request_id))
+    try:
+        yield
+    finally:
+        _SERVING.reset(token)
+
+
+def serving_request() -> tuple[str, str] | None:
+    """The operation and request id being served, when a dispatcher set them."""
+
+    return _SERVING.get()
 
 
 ClientOutcome: TypeAlias = Success[object] | Failure[RuntimeBoundaryError]
@@ -521,11 +582,12 @@ class TypedOperationHandler:
                     )
                 )
             try:
-                return await self._context_free_handler.handle(
-                    request.operation, request.payload
-                )
+                with serving(request.operation.value, request.request_id):
+                    return await self._context_free_handler.handle(
+                        request.operation, request.payload
+                    )
             except Exception:
-                return _handler_failed(request.request_id)
+                return _handler_failed(request)
         try:
             acquisition = await self._resource_manager.acquire(
                 AcquisitionRequest(
@@ -538,7 +600,7 @@ class TypedOperationHandler:
                 )
             )
         except Exception:
-            return _acquisition_failed(request.request_id)
+            return _acquisition_failed(request)
         if isinstance(acquisition, Failure):
             return acquisition
         lease = acquisition.value
@@ -551,12 +613,15 @@ class TypedOperationHandler:
                 ):
                     # Commit access and the acting principal derive from the
                     # scope this request was authorized under.
-                    with authorization_scope(lease.scope):
+                    with (
+                        authorization_scope(lease.scope),
+                        serving(request.operation.value, request.request_id),
+                    ):
                         return await _invoke_engine(
                             lease.engine, request.operation, request.payload
                         )
             except Exception:
-                return _handler_failed(request.request_id)
+                return _handler_failed(request)
         finally:
             await lease.release()
 
@@ -605,7 +670,7 @@ class TypedOperationHandler:
                     return authenticated
                 actor = authenticated.value
         except Exception:
-            return _acquisition_failed(request.request_id)
+            return _acquisition_failed(request)
 
         try:
             with contextlib.ExitStack() as stack:
@@ -624,7 +689,7 @@ class TypedOperationHandler:
                         context=context,
                     )
         except Exception:
-            return _handler_failed(request.request_id)
+            return _handler_failed(request)
         if isinstance(result, (Success, Failure)):
             return result
         return Success(result)
@@ -634,23 +699,39 @@ class TypedOperationHandler:
 TypedEngineOperationHandler = TypedOperationHandler
 
 
-def _handler_failed(request_id: str) -> Failure[DaemonInternalError]:
+def _handler_failed(
+    request: EngineOperationRequest | HostOperationRequest,
+) -> Failure[DaemonInternalError]:
+    """Called from an ``except`` block: logs the active exception."""
+
+    logger.exception(
+        "operation %s failed (request %s)", request.operation, request.request_id
+    )
     return Failure(
         DaemonInternalError(
             code="operation_handler_failed",
             message="the typed operation handler failed",
-            details={"request_id": request_id},
+            details={"request_id": request.request_id},
             recommended_next_action="retry or inspect runtime logs",
         )
     )
 
 
-def _acquisition_failed(request_id: str) -> Failure[DaemonInternalError]:
+def _acquisition_failed(
+    request: EngineOperationRequest | HostOperationRequest,
+) -> Failure[DaemonInternalError]:
+    """Called from an ``except`` block: logs the active exception."""
+
+    logger.exception(
+        "operation %s could not acquire its context (request %s)",
+        request.operation,
+        request.request_id,
+    )
     return Failure(
         DaemonInternalError(
             code="operation_acquisition_failed",
             message="the typed operation could not acquire its context",
-            details={"request_id": request_id},
+            details={"request_id": request.request_id},
             recommended_next_action="retry or inspect runtime logs",
         )
     )
@@ -820,6 +901,24 @@ class DaemonEngineClient(EngineClient):
         )
 
 
+#: Operation catalogs of released daemons that speak an earlier protocol
+#: version, keyed by that version. Such a daemon refuses every request at this
+#: client's version, and it issues a ticket only to a client presenting its own
+#: catalog, so status and shutdown reach it only by presenting that catalog at
+#: its version. The ticket serves nothing but status and shutdown, whose wire
+#: shape protocol 3 kept. Protocol 2 is potpie 2.0.1, which pins its engine.
+#: Its catalog digest covers type schemas that Python renders differently by
+#: minor version, so it has one value per Python it supports.
+_LEGACY_CONTROL_CATALOGS: dict[int, tuple[str, ...]] = {
+    2: (
+        # Python 3.12 and 3.13
+        "7265390c883e2004a1615a7cdc39e1f1dc2895feff0ac5f7d04570d0884c2a50",
+        # Python 3.14
+        "3bdf041b79b8f62765fa344a1409d1d508f8d7bf14c686aa541e6c06186c99db",
+    ),
+}
+
+
 class DaemonControlClient:
     """Finite typed client for live daemon handshake and shutdown control.
 
@@ -827,7 +926,8 @@ class DaemonControlClient:
     means for this client. A daemon whose operation catalog differs still
     answers with a ticket scoped to daemon control; the client keeps it, so
     :meth:`status` and :meth:`shutdown` reach a daemon from another build
-    while every context operation stays refused.
+    while every context operation stays refused. A released daemon on an
+    earlier protocol version is reached the same way, at its own version.
     """
 
     def __init__(
@@ -842,6 +942,7 @@ class DaemonControlClient:
         self._request_id_factory = request_id_factory or (lambda: str(uuid4()))
         self._handshake_result: HandshakeResult | None = None
         self._control_result: HandshakeResult | None = None
+        self._control_protocol_version = PROTOCOL_VERSION
 
     @property
     def handshake_result(self) -> HandshakeResult | None:
@@ -897,11 +998,18 @@ class DaemonControlClient:
         if held is not None:
             return Success(held)
         exchanged = await self._exchange_handshake()
+        if (
+            isinstance(exchanged, Failure)
+            and exchanged.error.code == "protocol_version_incompatible"
+        ):
+            exchanged = await self._exchange_legacy_control_handshake(exchanged)
         if isinstance(exchanged, Failure):
             return exchanged
         result = exchanged.value
         validation_error = _validate_control_handshake_result(
-            result, expected_instance_id=self._expected_instance_id
+            result,
+            expected_instance_id=self._expected_instance_id,
+            protocol_version=self._control_protocol_version,
         )
         if validation_error is not None:
             return Failure(validation_error)
@@ -916,17 +1024,38 @@ class DaemonControlClient:
             self._control_result = result
         return Success(result)
 
+    async def _exchange_legacy_control_handshake(
+        self, refusal: Failure[RuntimeBoundaryError]
+    ) -> Success[HandshakeResult] | Failure[RuntimeBoundaryError]:
+        """Handshake at a released daemon's earlier protocol, for control only."""
+
+        details = refusal.error.details or {}
+        version = details.get("supported_max")
+        for fingerprint in _LEGACY_CONTROL_CATALOGS.get(version, ()):
+            exchanged = await self._exchange_handshake(
+                protocol_version=version, catalog_fingerprint=fingerprint
+            )
+            if isinstance(exchanged, Success):
+                self._control_protocol_version = version
+                return exchanged
+        return refusal
+
     async def _exchange_handshake(
         self,
+        *,
+        protocol_version: int = PROTOCOL_VERSION,
+        catalog_fingerprint: str | None = None,
     ) -> Success[HandshakeResult] | Failure[RuntimeBoundaryError]:
         request = HandshakeRequest(
-            protocol_version=PROTOCOL_VERSION,
+            protocol_version=protocol_version,
             request_id=self._request_id_factory(),
             payload=HandshakePayload(
-                client_protocol_min=PROTOCOL_MIN_VERSION,
+                client_protocol_min=min(protocol_version, PROTOCOL_MIN_VERSION),
                 client_protocol_max=PROTOCOL_MAX_VERSION,
                 expected_instance_id=self._expected_instance_id,
-                client_operation_catalog_fingerprint=(operation_catalog_fingerprint()),
+                client_operation_catalog_fingerprint=(
+                    catalog_fingerprint or operation_catalog_fingerprint()
+                ),
             ),
         )
         response_or_error = await _send_protocol_request(
@@ -963,7 +1092,7 @@ class DaemonControlClient:
                 )
             )
         request = ShutdownRequest(
-            protocol_version=PROTOCOL_VERSION,
+            protocol_version=self._control_protocol_version,
             request_id=self._request_id_factory(),
             payload=ShutdownPayload(reason=reason),
             compatibility_ticket=handshake.compatibility_ticket,
@@ -1002,7 +1131,7 @@ class DaemonControlClient:
                 )
             )
         request = DaemonStatusRequest(
-            protocol_version=PROTOCOL_VERSION,
+            protocol_version=self._control_protocol_version,
             request_id=self._request_id_factory(),
             payload=DaemonStatusPayload(),
             compatibility_ticket=handshake.compatibility_ticket,
@@ -1097,6 +1226,16 @@ async def _send_protocol_request(
     try:
         response = await transport.send(request)
     except TransportFailure as exc:
+        if exc.code == REQUEST_TOO_LARGE and not exc.dispatched:
+            return Failure(
+                ProtocolTransportError(
+                    code=exc.code,
+                    message="The encoded resource import exceeds the HTTP request limit.",
+                    details={"dispatched": False, "outcome_unknown": False},
+                    recommended_next_action="Split the source into smaller documents and retry.",
+                    retry_posture="safe",
+                )
+            )
         outcome_unknown = _outcome_may_be_unknown(safety, dispatched=exc.dispatched)
         return Failure(
             ProtocolTransportError(
@@ -1115,6 +1254,7 @@ async def _send_protocol_request(
             )
         )
     except Exception:
+        logger.exception("daemon transport failed for request %s", request.request_id)
         outcome_unknown = _outcome_may_be_unknown(safety, dispatched=True)
         return Failure(
             ProtocolTransportError(
@@ -1184,6 +1324,7 @@ def _validate_control_handshake_result(
     result: HandshakeResult,
     *,
     expected_instance_id: str | None,
+    protocol_version: int = PROTOCOL_VERSION,
 ) -> ProtocolError | None:
     """Enough for daemon status and shutdown, whatever the catalog.
 
@@ -1192,7 +1333,9 @@ def _validate_control_handshake_result(
     """
 
     identity_error = _validate_handshake_identity(
-        result, expected_instance_id=expected_instance_id
+        result,
+        expected_instance_id=expected_instance_id,
+        protocol_version=protocol_version,
     )
     if identity_error is not None:
         return identity_error
@@ -1220,6 +1363,7 @@ def _validate_handshake_identity(
     result: HandshakeResult,
     *,
     expected_instance_id: str | None,
+    protocol_version: int = PROTOCOL_VERSION,
 ) -> ProtocolError | None:
     if expected_instance_id is not None and result.instance_id != expected_instance_id:
         return ProtocolError(
@@ -1235,12 +1379,12 @@ def _validate_handshake_identity(
             recommended_next_action="wait for daemon readiness",
             retry_posture="safe",
         )
-    if not result.protocol_min <= PROTOCOL_VERSION <= result.protocol_max:
+    if not result.protocol_min <= protocol_version <= result.protocol_max:
         return ProtocolError(
             code="protocol_version_incompatible",
             message="daemon and client protocol versions are incompatible",
             details={
-                "client_version": PROTOCOL_VERSION,
+                "client_version": protocol_version,
                 "daemon_min": result.protocol_min,
                 "daemon_max": result.protocol_max,
             },

@@ -16,13 +16,16 @@ scope queries.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping
 
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
     EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
     claim_candidate_key,
+    claim_corroboration,
     claim_payload,
     claim_semantic_similarity,
     coverage_status_from_count,
@@ -147,7 +150,9 @@ class PriorBugsReader:
                     ),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
-                    corroboration_count=1 + verification_boost,
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
+                    corroboration_count=claim_corroboration(row) + verification_boost,
                     scope_overlap=overlap if anchor_keys else None,
                     semantic_similarity=claim_semantic_similarity(row),
                 )
@@ -338,9 +343,13 @@ def _verification_outcomes(
     rows: Iterable[ClaimRow], *, entity_details: Mapping[str, Mapping[str, Any]]
 ) -> dict[str, dict[str, Any]]:
     outcomes: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        if row.predicate != "VERIFIED":
-            continue
+    # Newest first on every backend: the latest check is the current word on
+    # the fix. Undated checks come last.
+    verified = sorted(
+        (row for row in rows if row.predicate == "VERIFIED"),
+        key=lambda row: (row.valid_at is None, -_instant(row.valid_at)),
+    )
+    for row in verified:
         fix_key = _fix_key_for_row(row)
         if not fix_key:
             continue
@@ -366,6 +375,19 @@ def _verification_outcomes(
         key: {"items": tuple(values[:12]), "omitted": max(0, len(values) - 12)}
         for key, values in outcomes.items()
     }
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _instant(value: datetime | None) -> int:
+    # Whole microseconds: a float timestamp cannot tell apart instants a
+    # microsecond apart far from 1970.
+    if value is None:
+        return 0
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return (value - _EPOCH) // timedelta(microseconds=1)
 
 
 def _bug_scope_overlaps(

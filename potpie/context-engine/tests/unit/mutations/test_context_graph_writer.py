@@ -101,6 +101,10 @@ class _FakeResult:
     async def consume(self) -> None:
         return None
 
+    async def single(self) -> dict:
+        # No node holds a requested key without the Entity label.
+        return {"cnt": 0}
+
 
 class _FakeSession:
     def __init__(self) -> None:
@@ -113,7 +117,8 @@ class _FakeSession:
         return None
 
     async def run(self, query: str, **kwargs):
-        self.calls.append((query, kwargs))
+        if "NOT e:Entity" not in query:
+            self.calls.append((query, kwargs))
         return _FakeResult()
 
 

@@ -65,7 +65,7 @@ def _validate_documents(root: Path, files: Mapping[str, str], *, pot_id: str) ->
         if not name.endswith("/meta.json"):
             continue
         directory = root / Path(name).parent
-        source = read_source_document(directory)
+        source = read_source_document(directory, stored_manifest=True)
         doc = name.split("/", 1)[0]
         manifest = _load_manifest(directory, pot_id=pot_id, doc=doc)
         if manifest is None or manifest.revision < 1:

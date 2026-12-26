@@ -405,7 +405,7 @@ def _resolve_source(source: str) -> str:
     asked about the directory the caller meant. A URL is left exactly as typed.
     """
     text = (source or "").strip()
-    if not text or urlsplit(text).scheme:
+    if not text or (not Path(text).drive and urlsplit(text).scheme):
         return source
     return str(Path(text).expanduser().resolve())
 

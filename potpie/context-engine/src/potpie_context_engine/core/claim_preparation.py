@@ -85,13 +85,10 @@ def prepare_claim_assertions(
     """Freeze candidates within the caller's revision-checked read bracket."""
     if not (batch.edge_upserts or batch.edge_deletes or batch.invalidations):
         return
-    rows = query.find_claims(
-        ClaimQueryFilter(
-            pot_id=pot_id,
-            include_invalidated=True,
-            include_retired=True,
-        )
-    )
+    reader = _ScopedClaimReader(query, pot_id)
+    rows = reader.candidates(batch)
+    # Closures validate the complete history of each selected candidate.
+    rows += reader.histories({(row.subject_key, row.predicate) for row in rows})
     bindings: list[SupersessionBinding] = []
     rows = prepare_claim_closures(
         batch,
@@ -99,6 +96,11 @@ def prepare_claim_assertions(
         anchor=anchor,
         bindings=bindings,
         singleton_predicates=definition.singleton_predicates,
+    )
+    # Closures can add system assertions; read their histories too, keeping
+    # the post-closure rows already staged.
+    rows += reader.histories(
+        {(edge.from_entity_key, edge.edge_type) for edge in batch.edge_upserts}
     )
     prepare_assertions_from_rows(
         batch,
@@ -109,6 +111,95 @@ def prepare_claim_assertions(
         definition=definition,
         bindings=bindings,
     )
+
+
+class _ScopedClaimReader:
+    """Read only the claims a batch names, each record at most once.
+
+    Every read is a superset of the rows its step needs, so preparation over
+    these rows matches preparation over the whole pot.
+    """
+
+    def __init__(self, query: ClaimQueryPort, pot_id: str) -> None:
+        self._query, self._pot_id = query, pot_id
+        self._seen: set[str | None] = set()
+        self._scopes: set[tuple[str | None, str | None]] = set()
+
+    def _find(self, *, whole_pot: bool = False, **axes) -> list[ClaimRow]:
+        # An empty axis means "unrestricted" to the port, so an empty selection
+        # reads nothing unless the whole pot was asked for.
+        if not whole_pot and not any(axes.values()):
+            return []
+        rows = self._query.find_claims(
+            ClaimQueryFilter(
+                pot_id=self._pot_id,
+                include_invalidated=True,
+                include_retired=True,
+                **axes,
+            )
+        )
+        # Rows without an identity are never merged; preparation rejects them.
+        fresh = [
+            row for row in rows if not row.record_id or row.record_id not in self._seen
+        ]
+        self._seen.update(row.record_id for row in fresh if row.record_id)
+        return fresh
+
+    def histories(self, scopes) -> list[ClaimRow]:
+        """Every incarnation for each (subject, predicate), read by predicate."""
+        by_predicate: dict[str, set[str]] = {}
+        for subject, predicate in set(scopes) - self._scopes:
+            if subject and predicate:
+                by_predicate.setdefault(predicate, set()).add(subject)
+        self._scopes.update(scopes)
+        rows: list[ClaimRow] = []
+        for predicate, subjects in sorted(by_predicate.items()):
+            rows += self._find(
+                predicate_in=(predicate,), subject_key_in=tuple(sorted(subjects))
+            )
+        return rows
+
+    def candidates(self, batch: MutationBatch) -> list[ClaimRow]:
+        from .graph_mutations import EdgeDelete
+
+        identities: set[str] = set()
+        for edge in batch.edge_upserts:
+            if edge.resolution is not None:
+                identities.add(edge.resolution.record_id)
+                identities.update(edge.resolution.superseded_record_ids)
+            if edge.metadata_review_record_id is not None:
+                identities.add(edge.metadata_review_record_id)
+        rows = self.histories(
+            {(edge.from_entity_key, edge.edge_type) for edge in batch.edge_upserts}
+        )
+        for op in (*batch.edge_deletes, *batch.invalidations):
+            if op.closures is not None:
+                identities.update(c.target.record_id for c in op.closures)
+            elif isinstance(op, EdgeDelete):
+                rows += self._find(
+                    predicate_in=(op.edge_type,),
+                    subject_key_in=(op.from_entity_key,),
+                    object_key_in=(op.to_entity_key,),
+                )
+            elif op.target_claim_record_ids is not None:
+                identities.update(op.target_claim_record_ids)
+            elif op.target_claim_keys is not None:
+                rows += self._find(claim_key_in=tuple(op.target_claim_keys))
+            elif op.target_edge is not None:
+                predicate, subject, target = op.target_edge
+                rows += self._find(
+                    predicate_in=(predicate,),
+                    subject_key_in=(subject,),
+                    object_key_in=(target,),
+                )
+            elif op.target_entity_key is not None:
+                rows += self._find(subject_key_in=(op.target_entity_key,))
+                rows += self._find(object_key_in=(op.target_entity_key,))
+            else:
+                # An unscoped correction selects across the pot.
+                rows += self._find(whole_pot=True)
+        rows += self._find(record_id_in=tuple(sorted(identities)))
+        return rows
 
 
 def stable_source_ref(

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
@@ -96,6 +97,7 @@ from potpie_context_engine.core.reconciliation_flags import (
     reconciliation_config_from_env,
 )
 from potpie_context_engine.core.record_to_semantic import record_to_semantic_request
+from potpie_context_engine.core.search_profile import capture_search
 from potpie_context_engine.core.semantic_mutation_lowering import lower_semantic_request
 from potpie_context_engine.core.semantic_mutation_validator import (
     validate_semantic_request,
@@ -150,6 +152,9 @@ class DefaultGraphService:
     trunk is one orchestrator and ``resources`` is one of its include families
     — routing it anywhere else would mean a second read path and a second
     envelope shape for the same ``--include`` flag."""
+    code_index: Any = None
+    """Backs the ``code`` include family (a ``CodeIndexPort``); ``None`` degrades
+    it, labeled. Which checkouts it may read comes with each request."""
 
     _orchestrator: ReadOrchestrator = field(init=False)
     _mutation_workbench: GraphWorkbenchService = field(init=False)
@@ -162,6 +167,7 @@ class DefaultGraphService:
             reader_registry=self.definition.readers,
             resource_index=self.resource_index,
             resource_store=self.resource_store,
+            code_index=self.code_index,
         )
         self._orchestrator.builder.view_by_include = self.definition.view_by_include
         if self.validator is None:
@@ -211,6 +217,7 @@ class DefaultGraphService:
             max_items=request.max_items,
             freshness_preference=request.freshness_preference,
             include_invalidated=request.include_invalidated,
+            code_roots=tuple(request.code_roots),
             metadata={
                 "mode": request.mode,
                 "source_policy": request.source_policy,
@@ -219,16 +226,36 @@ class DefaultGraphService:
         )
 
     def search(self, request: SearchRequest) -> AgentEnvelope:
-        return self._orchestrator.resolve(
-            pot_id=request.pot_id,
-            # Unset (and unrecognized) normalizes to ``unknown``, which is the
-            # intent whose defaults are tuned for a bare lookup.
-            intent=normalize_context_intent(request.intent),
-            query=request.query,
-            scope=dict(request.scope),
-            include=list(request.include) or None,
-            max_items=request.max_items,
-            metadata={"mode": request.mode, "search": True, **dict(request.metadata)},
+        tracing = request.profile or request.profile_plan is not None
+        with (
+            capture_search(request.profile_plan)
+            if tracing
+            else nullcontext() as profile
+        ):
+            envelope = self._orchestrator.resolve(
+                pot_id=request.pot_id,
+                intent=normalize_context_intent(request.intent),
+                query=request.query,
+                scope=dict(request.scope),
+                include=list(request.include) or None,
+                max_items=request.max_items,
+                code_roots=tuple(request.code_roots),
+                metadata={
+                    "mode": request.mode,
+                    "search": True,
+                    **dict(request.metadata),
+                },
+            )
+        if profile is None:
+            return envelope
+        # The evidence budget is applied before attaching diagnostics: asking
+        # why an answer was slow must not change that answer.
+        return dataclasses.replace(
+            envelope,
+            metadata={
+                **envelope.metadata,
+                "search_profile": profile.finish(self.backend.profile),
+            },
         )
 
     # --- writes -------------------------------------------------------------
@@ -240,13 +267,38 @@ class DefaultGraphService:
             raise ValueError(
                 f"unsupported context record type {record_type!r}; use one of: {allowed}"
             )
-        source_id = build_context_record_source_id(
+        identity = dict(
             record_type=record_type,
             summary=request.summary,
             scope=dict(request.scope),
             source_refs=list(request.source_refs),
-            idempotency_key=request.idempotency_key,
         )
+        details = dict(request.details)
+        source_id = build_context_record_source_id(
+            **identity, idempotency_key=request.idempotency_key, details=details
+        )
+        legacy = None
+        # Automatic keys used to omit details. When this record carries the
+        # automatic key (directly or passed through by ingestion), an identical
+        # record saved under the older key is the same record.
+        if details and source_id == build_context_record_source_id(
+            **identity, idempotency_key=None, details=details
+        ):
+            legacy_id = build_context_record_source_id(**identity, idempotency_key=None)
+            legacy = (
+                legacy_id,
+                record_to_semantic_request(
+                    # Ingestion forwarded the automatic key as the request
+                    # key, and the lowering hashes that key into the claims.
+                    dataclasses.replace(
+                        request,
+                        idempotency_key=legacy_id if request.idempotency_key else None,
+                    ),
+                    record_type=record_type,
+                    source_id=legacy_id,
+                    definition=self.definition,
+                ),
+            )
         sem_request = record_to_semantic_request(
             request,
             record_type=record_type,
@@ -264,6 +316,7 @@ class DefaultGraphService:
             workbench=self.record_workbench
             if request.idempotency_key
             else self._mutation_workbench,
+            legacy=legacy,
         )
 
     # --- Graph Surface Lite -------------------------------------------------
@@ -634,7 +687,8 @@ class DefaultGraphService:
             rows = cq.find_claims(ClaimQueryFilter(**common_filter))
         rows = [row for row in rows if _matches_search_filters(row, request)]
         if request.environment:
-            rows = [r for r in rows if _row_env(r) == request.environment.lower()]
+            wanted = request.environment.strip().lower()
+            rows = [r for r in rows if _row_env(r) == wanted]
 
         # Aggregate per entity: best score + supporting claims.
         agg: dict[str, dict] = {}
@@ -870,7 +924,6 @@ def _quality_from_counts(counts: Mapping[str, Any]) -> dict[str, Any]:
     claim_count = int(counts.get("claims", 0))
     return {
         "status": "ok" if claim_count else "empty",
-        "open_conflicts": 0,
         "claim_count": claim_count,
     }
 
@@ -1592,7 +1645,11 @@ def _canonical_search_filters(
 def _matches_search_filters(row: ClaimRow, request: GraphEntitySearchRequest) -> bool:
     if request.subgraph and row.subgraph != request.subgraph:
         return False
-    if request.truth and row.truth != request.truth:
+    # Stored values may carry stray whitespace or case, as the store's
+    # filter allows.
+    if request.truth and (row.truth or "").strip().lower() != (
+        request.truth.strip().lower()
+    ):
         return False
     if request.source_family and _row_source_family(row) != request.source_family:
         return False
@@ -1724,7 +1781,8 @@ def _row_matches_source_ref(row: ClaimRow, source_ref: str) -> bool:
 
 def _row_env(row: ClaimRow) -> str | None:
     env = row.environment
-    return env.lower() if isinstance(env, str) else None
+    # Stored values may carry stray whitespace, as the store's filter allows.
+    return env.strip().lower() if isinstance(env, str) else None
 
 
 def _row_source_family(row: ClaimRow) -> str | None:

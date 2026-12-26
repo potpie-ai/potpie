@@ -27,9 +27,7 @@ EXPECTED_CATALOG = {
     "potpie-infra-architecture": "5",
     "potpie-project-preferences": "3",
     "potpie-repo-baseline": "3",
-    "potpie-resource-markdown": "1",
-    "potpie-resource-pdf": "1",
-    "potpie-resource-spreadsheet": "1",
+    "potpie-resource-document": "1",
     "potpie-source-ingestion": "5",
 }
 

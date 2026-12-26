@@ -1228,7 +1228,7 @@ class PydanticDeepReconciliationAgent:
 
             Async so the apply path stays on the agent's event loop —
             avoids the sync→asyncio.run→thread-pool bridge that
-            cross-bound Neo4j connections to a dead loop (see
+            cross-bound async graph connections to a dead loop (see
             apply_reconciliation_plan_async)."""
             _apply_calls["n"] += 1
             if _apply_calls["n"] > _apply_cap:

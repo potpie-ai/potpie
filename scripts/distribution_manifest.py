@@ -9,6 +9,7 @@ from itertools import product
 import json
 from pathlib import Path
 import re
+import subprocess
 import tarfile
 from zipfile import ZipFile
 
@@ -88,7 +89,20 @@ def _commit(value: str) -> str:
     return value
 
 
-def write_manifest(directory: Path, commit: str) -> Path:
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def source_tree(commit: str, path: str) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", f"{_commit(commit)}:{path}"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def write_manifest(directory: Path, commit: str, source: str | None = None) -> Path:
     directory = directory.resolve()
     distributions = []
     for path in sorted(directory.rglob("*")):
@@ -99,12 +113,11 @@ def write_manifest(directory: Path, commit: str) -> Path:
     if not distributions:
         raise ValueError(f"No distributions found: {directory}")
     output = directory / "manifest.json"
+    manifest = {"schema": 1, "commit": _commit(commit), "distributions": distributions}
+    if source is not None:
+        manifest["source"] = {"path": source, "tree": source_tree(commit, source)}
     output.write_text(
-        json.dumps(
-            {"schema": 1, "commit": _commit(commit), "distributions": distributions},
-            indent=2,
-        )
-        + "\n",
+        json.dumps(manifest, indent=2) + "\n",
         encoding="utf-8",
     )
     return output
@@ -118,7 +131,7 @@ def load_artifacts(directory: Path, commit: str) -> list[dict]:
     artifacts = []
     for path in manifests:
         manifest = json.loads(path.read_text(encoding="utf-8"))
-        if manifest.get("schema") != 1 or manifest.get("commit") != expected_commit:
+        if manifest.get("schema") != 1 or not _same_sources(manifest, expected_commit):
             raise ValueError(f"Distribution manifest schema/commit mismatch: {path}")
         records = manifest.get("distributions")
         if not isinstance(records, list) or not records:
@@ -142,6 +155,18 @@ def load_artifacts(directory: Path, commit: str) -> list[dict]:
     return artifacts
 
 
+def _same_sources(manifest: dict, commit: str) -> bool:
+    if manifest.get("commit") == commit:
+        return True
+    source = manifest.get("source")
+    if not isinstance(source, dict):
+        return False
+    try:
+        return source.get("tree") == source_tree(commit, source["path"])
+    except (KeyError, subprocess.CalledProcessError):
+        return False
+
+
 def select_wheel(artifacts: list[dict], package: str, python: str, target: str) -> dict:
     """Select the wheel for an explicit tested interpreter/platform tuple."""
     interpreter = "cp" + python.replace(".", "")
@@ -149,9 +174,16 @@ def select_wheel(artifacts: list[dict], package: str, python: str, target: str) 
 
     def compatible(tag: str) -> bool:
         implementation, abi, platform = tag.split("-")
-        if implementation not in {"py3", interpreter}:
-            return False
-        if abi not in {"none", interpreter}:
+        if abi == "abi3":
+            if not implementation.startswith("cp") or not implementation[2:].isdigit():
+                return False
+            minimum = implementation[2:]
+            if minimum[0] != interpreter[2] or int(minimum[1:]) > int(interpreter[3:]):
+                return False
+        elif implementation not in {"py3", interpreter} or abi not in {
+            "none",
+            interpreter,
+        }:
             return False
         if platform == "any":
             return True
@@ -196,9 +228,13 @@ def main() -> None:
     parser.add_argument("action", choices=("create", "verify"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--commit", required=True)
+    parser.add_argument(
+        "--source",
+        help="repository path whose Git tree identifies these artifacts across commits",
+    )
     args = parser.parse_args()
     if args.action == "create":
-        print(write_manifest(args.directory, args.commit))
+        print(write_manifest(args.directory, args.commit, args.source))
     else:
         print(
             f"Verified {len(load_artifacts(args.directory, args.commit))} distributions"

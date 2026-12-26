@@ -17,8 +17,12 @@ from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend imp
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
+)
+from potpie_context_engine.adapters.outbound.resources import local_resource_store
+from potpie_context_engine.adapters.outbound.resources.index import (
+    SqliteFtsResourceIndex,
 )
 from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
     LocalResourceStore,
@@ -58,7 +62,7 @@ class _Host:
         if reopen:
             if isinstance(self.backend, EmbeddedGraphBackend):
                 self.backend = EmbeddedGraphBackend(home=self.home)
-                self.plans = LocalJsonGraphPlanStore(home=self.home)
+                self.plans = LocalSqliteGraphPlanStore(home=self.home)
             if isinstance(self.store, LocalResourceStore):
                 self.store = LocalResourceStore(home=self.home)
         self.runtime = build_graph_runtime(
@@ -100,7 +104,7 @@ def host(tmp_path, request, graph_kind):
     plans = (
         InMemoryGraphPlanStore()
         if graph_kind == "memory"
-        else LocalJsonGraphPlanStore(home=tmp_path)
+        else LocalSqliteGraphPlanStore(home=tmp_path)
     )
     store = (
         InMemoryResourceStore()
@@ -241,6 +245,63 @@ def test_crash_after_resource_publication_still_reconciles_old_live_section(
     )
 
 
+@pytest.mark.parametrize("legacy_partial_publish", [False, True])
+def test_counter_write_failure_and_retry_keep_store_and_search_consistent(
+    tmp_path, monkeypatch, legacy_partial_publish
+):
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    host = _Host(tmp_path, None, None, store, facade=facade)
+    _import(host, _source(host, "warehousebolt"))
+    replacement = _source(host, "warehousepin")
+    pot_root = store._pot_root(POT)
+
+    def fail_counter(*_args):
+        raise OSError("revision counter write failed")
+
+    swap = local_resource_store._swap_into_place
+
+    def publish_before_counter_failure(**kwargs):
+        # Recreate the on-disk state left by the old publication order.
+        swap(**kwargs)
+        local_resource_store._write_revision_counter(pot_root, DOC, 1)
+        fail_counter()
+
+    with monkeypatch.context() as patch:
+        if legacy_partial_publish:
+            patch.setattr(
+                local_resource_store, "_swap_into_place", publish_before_counter_failure
+            )
+        else:
+            patch.setattr(local_resource_store, "_write_revision_counter", fail_counter)
+        with pytest.raises(OSError, match="revision counter write failed"):
+            _import(host, replacement)
+
+    if legacy_partial_publish:
+        _assert_bytes(host, "warehousepin", revision=2)
+
+        def reject_swap(**_kwargs):
+            pytest.fail("retry should reuse the already published revision")
+
+        monkeypatch.setattr(local_resource_store, "_swap_into_place", reject_swap)
+    else:
+        _assert_bytes(host, "warehousebolt", revision=1)
+    assert index.search(pot_id=POT, query="warehousebolt").hits[0].revision == 1
+    assert not index.search(pot_id=POT, query="warehousepin").hits
+    assert local_resource_store._read_revision_counter(pot_root, DOC) == 1
+
+    recovered = _import(host, replacement)
+    assert recovered.manifest.revision == 2
+    assert local_resource_store._read_revision_counter(pot_root, DOC) == 2
+    assert index.search(pot_id=POT, query="warehousepin").hits[0].revision == 2
+    assert not index.search(pot_id=POT, query="warehousebolt").hits
+    original = store.get(
+        pot_id=POT, resource_id=f"potpie://res/{DOC}/warehousebolt/0000@rev1"
+    )
+    assert original.text == "warehousebolt revision 1"
+
+
 def test_reimport_after_delete_gets_a_distinct_delete_identity(host):
     source = _source(host, "one")
     first = _import(host, source)
@@ -302,6 +363,7 @@ def test_response_loss_recovers_receipt_without_reselecting_dependencies(
     replacement_source = _source(host, "two")
     mutation_type = type(host.backend.mutation)
     apply = mutation_type.compare_and_apply
+    lookup = mutation_type.lookup_execution
     receipts = []
 
     def lose_response(self, *args, **kwargs):
@@ -309,8 +371,15 @@ def test_response_loss_recovers_receipt_without_reselecting_dependencies(
         receipts.append(result)
         raise ConnectionError("graph committed but response was lost")
 
+    def unreachable_after_commit(self, *args, **kwargs):
+        # The connection stays down, so the commit cannot be confirmed yet.
+        if receipts:
+            raise ConnectionError("graph is unreachable")
+        return lookup(self, *args, **kwargs)
+
     with monkeypatch.context() as patch:
         patch.setattr(mutation_type, "compare_and_apply", lose_response)
+        patch.setattr(mutation_type, "lookup_execution", unreachable_after_commit)
         interrupted = (
             _import(host, replacement_source)
             if action == "replace"

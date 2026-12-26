@@ -2,8 +2,8 @@
 
 Every backend profile must satisfy the same capability contract. The
 ``in_memory`` and ``embedded`` profiles implement all six capabilities (the POC
-substrates); the ``embedded`` snapshot/persistence path is exercised too. The
-``neo4j`` and ``embedded`` profiles that leave projections unbuilt must fail
+substrates); the ``embedded`` snapshot/persistence path is exercised too. Profiles
+that leave projections unbuilt must fail
 *closed* with ``CapabilityNotImplemented`` — never a bare ``NotImplementedError``
 or a silent wrong answer.
 
@@ -13,6 +13,7 @@ hook points at; new backends drop into ``FULL_PROFILES`` / ``PARTIAL_PROFILES``.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -21,8 +22,8 @@ from potpie_context_engine.adapters.outbound.graph.backends import build_backend
 from potpie_context_engine.adapters.outbound.graph.inbox_stores.local_json import (
     LocalJsonGraphInboxStore,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.core.context_events import EventRef
 from potpie_context_engine.core.errors import CapabilityNotImplemented
@@ -30,6 +31,7 @@ from potpie_context_engine.core.graph_mutations import EdgeUpsert, EntityUpsert
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
 from potpie_context_engine.core.reconciliation import MutationBatch
+from potpie_context_engine.core.runtime import build_graph_runtime_with_sources
 from potpie_context_engine.core.workbench_service import (
     GraphWorkbenchService,
 )
@@ -41,14 +43,14 @@ FULL_PROFILES = ["in_memory", "embedded", "ladybug"]
 
 # Profiles with the canonical source-of-truth ports wired and projections
 # deliberately fail-closed until implemented.
-PARTIAL_PROFILES = ["neo4j", "falkordb", "falkordb_lite"]
+PARTIAL_PROFILES = ["falkordb", "falkordb_lite"]
 
 # Every profile a conformance run can actually stand up here: the two POC
 # substrates plus embedded FalkorDB, which needs no server. Semantic conformance
 # — as opposed to capability conformance — belongs on this list, because a
 # capability that answers is not the same as a capability that answers
 # *correctly*. ``falkordb_lite`` earns its place: it executes the same
-# ``cypher.py`` the ``neo4j`` and server-mode ``falkordb`` profiles do, so a
+# ``cypher.py`` the server-mode ``falkordb`` profile does, so a
 # behavioural bug in the shared writer fails here rather than only in
 # environments CI cannot reach.
 RUNNABLE_PROFILES = FULL_PROFILES + ["falkordb_lite"]
@@ -153,8 +155,8 @@ def test_mutation_then_claim_query_round_trip(profile, tmp_path, monkeypatch):
 @pytest.mark.parametrize("profile", FULL_PROFILES)
 async def test_apply_async_round_trips(profile, tmp_path, monkeypatch):
     # Every backend exposes the async write door; for the sync POC substrates it
-    # is parity with apply(), and it is the only safe door for async stores
-    # (Neo4j) called from inside an event loop (FastAPI/Celery).
+    # is parity with apply(), and it is the safe door for callers inside an
+    # event loop (FastAPI/Celery).
     backend = _build(profile, tmp_path, monkeypatch)
     result = await backend.mutation.apply_async(_plan(), expected_pot_id=POT)
     assert result.ok
@@ -169,7 +171,7 @@ def test_workbench_commands_conform_on_runnable_backends(
     backend = _build(profile, tmp_path / "backend", monkeypatch)
     workbench = GraphWorkbenchService(
         backend=backend,
-        plan_store=LocalJsonGraphPlanStore(home=tmp_path / "workbench"),
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
         inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
     )
 
@@ -203,20 +205,6 @@ def test_workbench_commands_conform_on_runnable_backends(
     assert quality.metrics["counts"]["claims"] == 1
 
 
-async def test_neo4j_sync_apply_refuses_inside_event_loop():
-    # The Neo4j store is async; its sync apply() bridges with asyncio.run, which
-    # would corrupt the driver if run on the caller's loop. Inside a loop it must
-    # refuse (pointing callers at apply_async) rather than bind to a dead loop —
-    # and must not even construct the writer (so no driver is required here).
-    from potpie_context_engine.adapters.outbound.graph.backends.neo4j_backend import (
-        _Neo4jMutation,
-    )
-
-    mutation = _Neo4jMutation(settings=object())
-    with pytest.raises(RuntimeError, match="event loop"):
-        mutation.apply(_plan(), expected_pot_id=POT)
-
-
 @pytest.mark.parametrize("profile", FULL_PROFILES)
 def test_capabilities_match_behavior(profile, tmp_path, monkeypatch):
     backend = _build(profile, tmp_path, monkeypatch)
@@ -237,11 +225,52 @@ def test_capabilities_match_behavior(profile, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("profile", FULL_PROFILES)
+def test_semantic_search_keeps_every_filter(profile, tmp_path, monkeypatch):
+    backend = _build(profile, tmp_path, monkeypatch)
+    backend.mutation.apply(_plan(), expected_pot_id=POT)
+    assert backend.semantic.search(pot_id=POT, query="logging", k=5)
+    for filter_ in (
+        ClaimQueryFilter(pot_id=POT, exact_text_in=("no-such-text",)),
+        ClaimQueryFilter(pot_id=POT, claim_key_in=("no-such-claim",)),
+        ClaimQueryFilter(pot_id=POT, environment_in=("production",)),
+    ):
+        assert (
+            backend.semantic.search(pot_id=POT, query="logging", k=5, filter_=filter_)
+            == []
+        )
+
+
+@pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
 def test_reset_clears_pot(profile, tmp_path, monkeypatch):
     backend = _build(profile, tmp_path, monkeypatch)
     backend.mutation.apply(_plan(), expected_pot_id=POT)
-    backend.mutation.reset_pot(POT)
+    # hard_reset_pot purges the pot's resources only when ``ok`` is true.
+    assert backend.mutation.reset_pot(POT)["ok"] is True
     assert backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT)) == []
+
+
+@pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
+def test_source_ref_filter_ignores_case(profile, tmp_path, monkeypatch):
+    backend = _build(profile, tmp_path / "backend", monkeypatch)
+    workbench = GraphWorkbenchService(
+        backend=backend,
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
+        inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
+    )
+    proposal = workbench.propose(_semantic_payload(), pot_id=POT)
+    assert workbench.commit(proposal.plan_id, pot_id=POT).ok is True
+
+    def matches(*refs: str) -> int:
+        return len(
+            backend.claim_query.find_claims(
+                ClaimQueryFilter(pot_id=POT, source_ref_in=refs)
+            )
+        )
+
+    assert matches("repo:manifest") == 1
+    assert matches("REPO:Manifest ") == 1
+    assert matches("repo:manifes") == 0
+    assert matches("repo:other") == 0
 
 
 def test_embedded_persists_across_instances(tmp_path):
@@ -271,17 +300,29 @@ def test_snapshot_export_import_round_trip(tmp_path):
 
 def test_embedded_unbuilt_profile_fails_closed():
     """A profile that has not built a capability must raise
-    CapabilityNotImplemented — proven via the neo4j projections, which are
-    derivable stubs (no live driver needed to construct the stub)."""
+    CapabilityNotImplemented, proven via a derivable projection stub (no live
+    driver needed to construct it)."""
     from potpie_context_engine.adapters.outbound.graph.backends._unimplemented import (
+        UnimplementedMutation,
         UnimplementedSemantic,
     )
 
-    stub = UnimplementedSemantic("neo4j")
+    stub = UnimplementedSemantic("falkordb")
     with pytest.raises(CapabilityNotImplemented) as exc:
         stub.search(pot_id=POT, query="x")
-    assert exc.value.capability == "graph.neo4j.semantic.search"
+    assert exc.value.capability == "graph.falkordb.semantic.search"
     assert exc.value.recommended_next_action
+
+    with pytest.raises(CapabilityNotImplemented) as exc:
+        asyncio.run(
+            UnimplementedMutation("neo4j").apply_async(_plan(), expected_pot_id=POT)
+        )
+    assert exc.value.capability == "graph.neo4j.mutation.apply_async"
+
+
+def test_removed_neo4j_profile_points_to_the_upgrade_steps():
+    with pytest.raises(ValueError, match="ADR-0013"):
+        build_backend("neo4j")
 
 
 @pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
@@ -307,7 +348,7 @@ def test_retracted_claim_can_be_reasserted(profile, tmp_path, monkeypatch):
     backend = _build(profile, tmp_path / "backend", monkeypatch)
     workbench = GraphWorkbenchService(
         backend=backend,
-        plan_store=LocalJsonGraphPlanStore(home=tmp_path / "workbench"),
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
         inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
     )
 
@@ -362,7 +403,7 @@ def test_reasserted_claim_carries_no_stale_invalidation_metadata(
     backend = _build(profile, tmp_path / "backend", monkeypatch)
     workbench = GraphWorkbenchService(
         backend=backend,
-        plan_store=LocalJsonGraphPlanStore(home=tmp_path / "workbench"),
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
         inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
     )
     for payload in (_semantic_payload(), _retract_payload(), _semantic_payload()):
@@ -403,7 +444,6 @@ def test_partial_backend_profiles_fail_closed_for_unbuilt_projections(
     backend = _build(profile, tmp_path, monkeypatch)
     assert isinstance(backend, GraphBackend)
     expected = {
-        "neo4j": {"mutation", "claim_query", "semantic", "analytics", "snapshot"},
         # FalkorDB profiles implement structural inspection (graph explorer /
         # ``potpie graph inspect``) over the canonical RELATES_TO edges.
         "falkordb": {
@@ -431,3 +471,52 @@ def test_partial_backend_profiles_fail_closed_for_unbuilt_projections(
     else:
         with pytest.raises(CapabilityNotImplemented):
             backend.inspection.neighborhood(pot_id=POT, entity_key="pref:logging")
+
+
+@pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
+def test_a_write_keeps_a_retired_entitys_sources(profile, tmp_path, monkeypatch):
+    backend = _build(profile, tmp_path / "backend", monkeypatch)
+    host = {"source_id": 1}
+    runtime = build_graph_runtime_with_sources(
+        backend,
+        LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
+        LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
+        source_id=lambda pot_id: host["source_id"],
+    )
+
+    proposal = runtime.propose(_semantic_payload(), pot_id=POT)
+    assert runtime.commit(proposal.plan_id, pot_id=POT).ok
+
+    def set_retired(retired: bool) -> None:
+        batch = MutationBatch(
+            event_ref=EventRef(
+                event_id=f"retire-{retired}", source_system="agent", pot_id=POT
+            ),
+            entity_upserts=[
+                EntityUpsert("service:api", ("Service",), {"retired": retired})
+            ],
+        )
+        assert backend.mutation.apply(batch, expected_pot_id=POT).ok
+
+    set_retired(True)
+    host["source_id"] = 2
+    proposal = runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "upsert_entity",
+                    "subgraph": "infra_topology",
+                    "subject": {"key": "service:api", "type": "Service"},
+                }
+            ]
+        },
+        pot_id=POT,
+    )
+    assert proposal.ok, proposal.detail
+    assert runtime.commit(proposal.plan_id, pot_id=POT).ok
+
+    set_retired(False)
+    stored = backend.claim_query.entity_properties_many(
+        pot_id=POT, entity_keys=["service:api"]
+    )
+    assert stored["service:api"]["prov_sources"] == [1, 2]

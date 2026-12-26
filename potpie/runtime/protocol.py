@@ -13,6 +13,11 @@ from potpie.runtime.operations import (
     EngineOperation,
     operation_catalog_fingerprint,
 )
+from potpie.runtime.protocol_version import (
+    PROTOCOL_MAX_VERSION,
+    PROTOCOL_MIN_VERSION,
+    PROTOCOL_VERSION,
+)
 from potpie.runtime.resource_manager import (
     AuthenticationError,
     AuthorizationError,
@@ -26,9 +31,8 @@ from potpie_context_engine.outcomes import RetryPosture
 from potpie_context_engine.requests import EngineRequest
 
 
-PROTOCOL_VERSION = 3
-PROTOCOL_MIN_VERSION = PROTOCOL_VERSION
-PROTOCOL_MAX_VERSION = PROTOCOL_VERSION
+DEFAULT_MAX_REQUEST_BYTES = 64 * 1024 * 1024
+REQUEST_TOO_LARGE = "request_too_large"
 
 
 @dataclass(frozen=True, slots=True)

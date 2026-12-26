@@ -4,12 +4,13 @@ import atexit
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Final, Mapping, Protocol, TypeAlias
-
-import httpx
+from typing import TYPE_CHECKING, Final, Mapping, Protocol, TypeAlias
 
 from .context import current_telemetry_context
 from .settings import ProductAnalyticsSettings
+
+if TYPE_CHECKING:
+    import httpx
 
 AnalyticsValue: TypeAlias = str | int | float | bool | None | tuple[str, ...]
 AnalyticsProperties: TypeAlias = Mapping[str, AnalyticsValue]
@@ -117,7 +118,19 @@ def _batch_url(host: str) -> str:
     return f"{host.rstrip('/')}/batch/"
 
 
+def __getattr__(name: str) -> object:
+    # ``httpx`` is loaded when a batch is posted, which only the detached
+    # flusher does. A command that spools an event never pays for it.
+    if name == "httpx":
+        import httpx
+
+        return httpx
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _timeout() -> httpx.Timeout:
+    import httpx
+
     return httpx.Timeout(connect=1.0, read=2.0, write=1.0, pool=1.0)
 
 
@@ -135,6 +148,8 @@ def _http() -> httpx.Client:
     global _http_client
     with _http_client_lock:
         if _http_client is None:
+            import httpx
+
             _http_client = httpx.Client(timeout=_timeout(), follow_redirects=True)
         return _http_client
 

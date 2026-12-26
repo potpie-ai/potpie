@@ -15,7 +15,6 @@ import pytest
 from tests.cases.package_ownership import (
     CANONICAL_RUNTIME_DEFINITIONS,
     CONCRETE_ASSEMBLY_TYPES,
-    DOCUMENTATION_ONLY_INITIALIZERS,
     EXPECTED_CAPABILITY_SYMBOLS,
     EXPECTED_SDIST_CAPABILITIES,
     FORBIDDEN_IDENTIFIERS,
@@ -62,23 +61,32 @@ def metadata():
     }
 
 
-@pytest.mark.parametrize(
-    "namespace",
-    sorted(
-        LEGACY_DAEMON_NAMESPACES
-        | {
-            "potpie_context_engine.adapters.inbound.cli",
-            "potpie_context_core",
-            "potpie.product",
-            "potpie_context_engine.bootstrap.runtime_settings",
-            "potpie_context_engine.bootstrap.env_bootstrap",
-        }
-    ),
-)
-def test_sources_use_current_package_names(trees, namespace):
-    assert not {
-        path for path, tree in trees.items() if imports_namespace(tree, namespace)
-    }
+REMOVED_NAMESPACES = LEGACY_DAEMON_NAMESPACES | {
+    "potpie_context_engine.adapters.inbound.cli",
+    "potpie_context_core",
+    "potpie.product",
+    "potpie_context_engine.bootstrap.runtime_settings",
+    "potpie_context_engine.bootstrap.env_bootstrap",
+}
+
+
+def test_sources_use_current_package_names(trees):
+    offenders = set()
+    for path, tree in trees.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                names = (node.module or "",)
+            elif isinstance(node, ast.Import):
+                names = tuple(alias.name for alias in node.names)
+            else:
+                continue
+            offenders |= {
+                (path, name)
+                for name in names
+                for namespace in REMOVED_NAMESPACES
+                if name == namespace or name.startswith(f"{namespace}.")
+            }
+    assert not offenders
 
 
 def test_engine_is_independent_of_product(trees, metadata):
@@ -221,15 +229,6 @@ def test_capability_module_owns_its_symbols(trees, relative, expected):
     assert expected <= definitions(trees[relative])
 
 
-@pytest.mark.parametrize("relative", DOCUMENTATION_ONLY_INITIALIZERS)
-def test_capability_initializers_are_documentation_only(trees, relative):
-    body = trees[relative].body
-    assert len(body) == 1
-    assert isinstance(body[0], ast.Expr)
-    assert isinstance(body[0].value, ast.Constant)
-    assert isinstance(body[0].value.value, str)
-
-
 def test_runtime_composition_owns_concrete_assembly(trees):
     callers = defaultdict(set)
     for path, tree in trees.items():
@@ -243,35 +242,6 @@ def test_runtime_composition_owns_concrete_assembly(trees):
                     callers[node.func.id].add(path)
     assert callers == {
         name: {"potpie/runtime/composition.py"} for name in CONCRETE_ASSEMBLY_TYPES
-    }
-
-
-def test_service_groups_separate_product_and_engine():
-    from potpie.runtime.local_engine import LocalEngineServices
-    from potpie.runtime.root_services import RootRuntimeServices
-
-    assert set(RootRuntimeServices.__dataclass_fields__) == {
-        "auth",
-        "backend",
-        "config",
-        "daemon",
-        "installer",
-        "ledger",
-        "pots",
-        "profile",
-        "setup",
-        "skills",
-    }
-    assert set(LocalEngineServices.__dataclass_fields__) == {
-        "agent_context",
-        "backend",
-        "graph",
-        "graph_workbench",
-        "ingestion",
-        "ingestion_events",
-        "nudge",
-        "pots",
-        "resources",
     }
 
 

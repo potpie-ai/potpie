@@ -14,6 +14,14 @@ class GraphMutationVersionConflict(ContextEngineError):
         self.current = current
 
 
+class StoredRecordIntegrityError(ContextEngineError, ValueError):
+    """A record already in the graph is malformed, so the request cannot apply.
+
+    The caller's input is fine; the stored data needs repair. Still a
+    ``ValueError`` so existing ``except ValueError`` callers keep catching it.
+    """
+
+
 class ContextEngineDisabled(ContextEngineError):
     """Feature flag off or graph clients unavailable."""
 
@@ -52,12 +60,30 @@ class PotTeardownFailed(ContextEngineDisabled):
         self.recommended_next_action = recommended_next_action
 
 
+class GraphWriteContention(ContextEngineDisabled):
+    """A guarded graph read kept losing to concurrent writers and gave up.
+
+    Nothing was written. The store is healthy but busy, so the caller can
+    safely retry; a mutation that committed meanwhile is recognized by its
+    receipt and is not applied twice.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        recommended_next_action: str | None = "retry the operation",
+    ):
+        super().__init__(message)
+        self.recommended_next_action = recommended_next_action
+
+
 class AlreadyIngested(ContextEngineError):
     """Source was already recorded in the ingestion ledger."""
 
 
 class UpstreamError(ContextEngineError):
-    """External dependency failed (GitHub, Neo4j, Postgres)."""
+    """External dependency failed (GitHub, the graph store, Postgres)."""
 
 
 class BridgeError(ContextEngineError):

@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - all
+          - parsing
           - context-engine
           - potpie
 
@@ -28,11 +29,14 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       release_scope: ${{ steps.validate.outputs.release_scope }}
+      parsing_version: ${{ steps.validate.outputs.parsing_version }}
       context_engine_version: ${{ steps.validate.outputs.context_engine_version }}
       potpie_version: ${{ steps.validate.outputs.potpie_version }}
+      parsing_tag: ${{ steps.validate.outputs.parsing_tag }}
       context_engine_tag: ${{ steps.validate.outputs.context_engine_tag }}
       potpie_tag: ${{ steps.validate.outputs.potpie_tag }}
       metadata_path: ${{ steps.validate.outputs.metadata_path }}
+      parsing_preexisting: ${{ steps.validate.outputs.parsing_preexisting }}
       context_engine_preexisting: ${{ steps.validate.outputs.context_engine_preexisting }}
     steps:
       - name: Checkout
@@ -68,6 +72,7 @@ jobs:
 
   build:
     name: Build release distributions
+    if: inputs.release_scope != 'parsing'
     needs: preflight
     runs-on: ubuntu-latest
     env:
@@ -172,9 +177,20 @@ jobs:
 
   smoke-install:
     name: Smoke install (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        needs.preflight.result == 'success' &&
+        needs.build.result == 'success' &&
+        (needs.preflight.outputs.release_scope != 'all' ||
+         needs.preflight.outputs.parsing_preexisting == 'true' ||
+         needs.assemble_parser.result == 'success')
+      }}
     needs:
       - preflight
       - build
+      - assemble_parser
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -183,6 +199,8 @@ jobs:
         python-version: ["3.12", "3.13", "3.14"]
     env:
       RELEASE_SCOPE: ${{ needs.preflight.outputs.release_scope }}
+      PARSING_VERSION: ${{ needs.preflight.outputs.parsing_version }}
+      PARSING_PREEXISTING: ${{ needs.preflight.outputs.parsing_preexisting }}
       CONTEXT_ENGINE_VERSION: ${{ needs.preflight.outputs.context_engine_version }}
       POTPIE_VERSION: ${{ needs.preflight.outputs.potpie_version }}
     steps:
@@ -197,6 +215,13 @@ jobs:
           name: release-distributions
           path: dist
 
+      - name: Download parser release bundle
+        if: ${{ needs.preflight.outputs.release_scope == 'all' && needs.preflight.outputs.parsing_preexisting != 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: parser-release-bundle
+          path: parser-bundle
+
       - name: Install and verify local artifacts
         shell: bash
         run: |
@@ -210,6 +235,15 @@ jobs:
           find_links=()
           local_specs=()
           install_targets=()
+          pip_extra_args=()
+
+          if [[ "$RELEASE_SCOPE" == "all" && "$PARSING_PREEXISTING" != "true" ]]; then
+            test -d parser-bundle/dist/parsing
+            find_links+=(--find-links parser-bundle/dist/parsing)
+            local_specs+=("potpie-parsing==${PARSING_VERSION}")
+            install_targets+=("potpie-parsing==${PARSING_VERSION}")
+            pip_extra_args+=(--only-binary potpie-parsing)
+          fi
 
           if [[ "$RELEASE_SCOPE" == "all" || "$RELEASE_SCOPE" == "context-engine" ]]; then
             engine_wheel="$(find dist/context-engine -maxdepth 1 -name '*.whl' -print -quit)"
@@ -233,9 +267,10 @@ jobs:
             install_targets+=("$potpie_wheel")
           fi
 
-          "$release_python" -m pip install "${find_links[@]}" "${install_targets[@]}"
+          "$release_python" -m pip install "${pip_extra_args[@]}" "${find_links[@]}" "${install_targets[@]}"
           "$release_python" -m pip install \
             --no-index \
+            "${pip_extra_args[@]}" \
             "${find_links[@]}" \
             --no-deps \
             --force-reinstall \
@@ -250,6 +285,8 @@ jobs:
           expected = {
               "potpie-context-engine": os.environ["CONTEXT_ENGINE_VERSION"],
           }
+          if scope == "all" and os.environ.get("PARSING_PREEXISTING") != "true":
+              expected["potpie-parsing"] = os.environ["PARSING_VERSION"]
           if scope in {"all", "potpie"}:
               expected["potpie"] = os.environ["POTPIE_VERSION"]
           for package, version in expected.items():
@@ -259,7 +296,7 @@ jobs:
               print(f"verified {package}=={actual}")
           PY
 
-          "$release_python" -c "import potpie_context_engine"
+          "$release_python" -c "import potpie_context_engine, potpie_parsing"
 
       - name: Run root CLI smoke journey
         if: ${{ needs.preflight.outputs.release_scope == 'all' || needs.preflight.outputs.release_scope == 'potpie' }}
@@ -351,13 +388,20 @@ jobs:
     name: Publish potpie-context-engine to PyPI
     if: >-
       ${{
-        (needs.preflight.outputs.release_scope == 'all' ||
-         needs.preflight.outputs.release_scope == 'context-engine') &&
-        needs.preflight.outputs.context_engine_preexisting != 'true'
+        always() &&
+        !cancelled() &&
+        needs.preflight.result == 'success' &&
+        needs.assemble.result == 'success' &&
+        needs.preflight.outputs.context_engine_preexisting != 'true' &&
+        (needs.preflight.outputs.release_scope == 'context-engine' ||
+         (needs.preflight.outputs.release_scope == 'all' &&
+          (needs.preflight.outputs.parsing_preexisting == 'true' ||
+           needs.verify_parser.result == 'success')))
       }}
     needs:
       - preflight
       - assemble
+      - verify_parser
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -386,12 +430,15 @@ jobs:
         needs.assemble.result == 'success' &&
         (needs.preflight.outputs.release_scope == 'potpie' ||
          (needs.preflight.outputs.release_scope == 'all' &&
+          (needs.preflight.outputs.parsing_preexisting == 'true' ||
+           needs.verify_parser.result == 'success') &&
           (needs.preflight.outputs.context_engine_preexisting == 'true' ||
            needs.publish_context_engine.result == 'success')))
       }}
     needs:
       - preflight
       - assemble
+      - verify_parser
       - publish_context_engine
     runs-on: ubuntu-latest
     environment:
@@ -424,6 +471,8 @@ jobs:
          (needs.preflight.outputs.release_scope == 'potpie' &&
           needs.publish_potpie.result == 'success') ||
          (needs.preflight.outputs.release_scope == 'all' &&
+          (needs.preflight.outputs.parsing_preexisting == 'true' ||
+           needs.verify_parser.result == 'success') &&
           (needs.preflight.outputs.context_engine_preexisting == 'true' ||
            needs.publish_context_engine.result == 'success') &&
           needs.publish_potpie.result == 'success'))
@@ -431,11 +480,14 @@ jobs:
     needs:
       - preflight
       - assemble
+      - verify_parser
       - publish_context_engine
       - publish_potpie
     runs-on: ubuntu-latest
     env:
       RELEASE_SCOPE: ${{ needs.preflight.outputs.release_scope }}
+      PARSING_VERSION: ${{ needs.preflight.outputs.parsing_version }}
+      PARSING_PREEXISTING: ${{ needs.preflight.outputs.parsing_preexisting }}
       CONTEXT_ENGINE_VERSION: ${{ needs.preflight.outputs.context_engine_version }}
       POTPIE_VERSION: ${{ needs.preflight.outputs.potpie_version }}
     steps:
@@ -456,10 +508,18 @@ jobs:
           path: release-bundle
 
       - name: Verify PyPI filenames and SHA256 hashes
-        run: >-
-          python scripts/verify_pypi_release.py
-          --metadata release-bundle/release-metadata/release-metadata.json
-          --dist-dir release-bundle/dist
+        run: |
+          package_args=()
+          if [[ "$RELEASE_SCOPE" == "all" || "$RELEASE_SCOPE" == "context-engine" ]]; then
+            package_args+=(--package potpie-context-engine)
+          fi
+          if [[ "$RELEASE_SCOPE" == "all" || "$RELEASE_SCOPE" == "potpie" ]]; then
+            package_args+=(--package potpie)
+          fi
+          python scripts/verify_pypi_release.py \
+            --metadata release-bundle/release-metadata/release-metadata.json \
+            --dist-dir release-bundle/dist \
+            "${package_args[@]}"
 
       - name: Smoke install from PyPI
         run: |
@@ -475,15 +535,29 @@ jobs:
 
           "$pypi_python" -m pip install --no-cache-dir "$install_spec"
           "$pypi_python" -m pip check
-          "$pypi_python" -c "import potpie_context_engine"
+          "$pypi_python" -c "import potpie_context_engine, potpie_parsing"
+          if [[ "$RELEASE_SCOPE" == "all" && "$PARSING_PREEXISTING" != "true" ]]; then
+            "$pypi_python" -c "import importlib.metadata as m; actual = m.version('potpie-parsing'); assert actual == '${PARSING_VERSION}', actual"
+          fi
           if [[ "$RELEASE_SCOPE" != "context-engine" ]]; then
             PATH="$pypi_bin:$PATH" potpie --help >/dev/null
           fi
 
   create_release_tags:
     name: Create verified release tags
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        needs.preflight.result == 'success' &&
+        ((needs.preflight.outputs.release_scope == 'parsing' &&
+          needs.verify_parser.result == 'success') ||
+         (needs.preflight.outputs.release_scope != 'parsing' &&
+          needs.verify_pypi.result == 'success'))
+      }}
     needs:
       - preflight
+      - verify_parser
       - verify_pypi
     runs-on: ubuntu-latest
     permissions:
@@ -492,6 +566,8 @@ jobs:
       RELEASE_SCOPE: ${{ needs.preflight.outputs.release_scope }}
       RELEASE_SHA: ${{ github.sha }}
       REPOSITORY_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      PARSING_TAG: ${{ needs.preflight.outputs.parsing_tag }}
+      PARSING_PREEXISTING: ${{ needs.preflight.outputs.parsing_preexisting }}
       CONTEXT_ENGINE_TAG: ${{ needs.preflight.outputs.context_engine_tag }}
       POTPIE_TAG: ${{ needs.preflight.outputs.potpie_tag }}
     steps:
@@ -507,7 +583,14 @@ jobs:
         run: |
           case "$RELEASE_SCOPE" in
             all)
-              tags=("$CONTEXT_ENGINE_TAG" "$POTPIE_TAG")
+              tags=()
+              if [[ "$PARSING_PREEXISTING" != "true" ]]; then
+                tags+=("$PARSING_TAG")
+              fi
+              tags+=("$CONTEXT_ENGINE_TAG" "$POTPIE_TAG")
+              ;;
+            parsing)
+              tags=("$PARSING_TAG")
               ;;
             context-engine)
               tags=("$CONTEXT_ENGINE_TAG")
@@ -554,3 +637,203 @@ jobs:
               echo "- \`$tag\` at \`$RELEASE_SHA\`"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+
+  build_parser:
+    if: >-
+      ${{
+        inputs.release_scope == 'parsing' ||
+        (inputs.release_scope == 'all' &&
+         needs.preflight.outputs.parsing_preexisting != 'true')
+      }}
+    needs: preflight
+    uses: ./.github/workflows/build_potpie_parsing.yml
+
+  smoke_parser:
+    name: Parser install (${{ matrix.platform.target }}, Python ${{ matrix.python }})
+    needs: build_parser
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - {runner: ubuntu-latest, target: linux-x86_64}
+          - {runner: ubuntu-24.04-arm, target: linux-aarch64}
+          - {runner: macos-15-intel, target: macos-x86_64}
+          - {runner: macos-latest, target: macos-arm64}
+          - {runner: windows-latest, target: windows-amd64}
+          - {runner: windows-11-arm, target: windows-arm64, architecture: arm64}
+        # The abi3 wheel covers 3.12+; test the oldest and newest supported Pythons.
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.platform.target == 'windows-arm64' && matrix.python == '3.12' && '3.12.10' || matrix.python }}
+          architecture: ${{ matrix.platform.architecture }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-parsing-${{ matrix.platform.target }}
+          path: artifacts
+      - name: Verify an offline installation and parse
+        shell: bash
+        run: |
+          python -m venv .parser-smoke
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            parser_python="$PWD/.parser-smoke/Scripts/python.exe"
+          else
+            parser_python="$PWD/.parser-smoke/bin/python"
+          fi
+          "$parser_python" -m pip install --no-index --only-binary :all: --find-links artifacts/parsing potpie-parsing
+          "$parser_python" -m pip check
+          "$parser_python" -m pip install 'pytest>=9,<10'
+          "$parser_python" -I -m pytest --import-mode=importlib potpie/parsing/tests/test_documents.py
+
+  smoke_parser_sdist:
+    name: Build and install the parser source distribution
+    needs: build_parser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-parsing-linux-x86_64
+          path: artifacts
+      - shell: bash
+        run: |
+          python -m venv .parser-sdist
+          .parser-sdist/bin/python -m pip install artifacts/parsing/*.tar.gz 'pytest>=9,<10'
+          .parser-sdist/bin/python -m pip check
+          .parser-sdist/bin/python -I -m pytest --import-mode=importlib potpie/parsing/tests/test_documents.py
+
+  assemble_parser:
+    needs: [smoke_parser, smoke_parser_sdist, preflight]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: dist-parsing-*
+          path: artifacts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-metadata
+          path: metadata
+      - name: Verify the release artifact set
+        run: |
+          mkdir -p dist/parsing
+          cp artifacts/*/parsing/*.whl dist/parsing/
+          cp artifacts/dist-parsing-linux-x86_64/parsing/*.tar.gz dist/parsing/
+          python -m pip install --requirement .github/requirements/python-release.txt
+          python -m twine check dist/parsing/*
+          python - <<'PY'
+          from pathlib import Path
+          from scripts.validate_python_release import parser_wheel_gaps
+          from scripts.verify_pypi_release import release_plan
+
+          release, = release_plan(
+              Path("metadata/release-metadata.json"),
+              Path("dist"),
+              ["potpie-parsing"],
+          )
+          gaps = parser_wheel_gaps(release.version, [
+              {"filename": name, "packagetype": "bdist_wheel"}
+              for name in release.artifacts if name.endswith(".whl")
+          ])
+          if gaps:
+              raise SystemExit(f"Missing parser wheels for {', '.join(gaps)}")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: parser-release-bundle
+          path: |
+            dist/
+            metadata/
+          if-no-files-found: error
+
+  publish_parser:
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        needs.preflight.result == 'success' &&
+        needs.assemble_parser.result == 'success' &&
+        (needs.preflight.outputs.release_scope == 'parsing' ||
+         (needs.preflight.outputs.release_scope == 'all' &&
+          needs.assemble.result == 'success'))
+      }}
+    needs:
+      - preflight
+      - assemble_parser
+      - assemble
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/potpie-parsing/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: parser-release-bundle
+          path: bundle
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        with:
+          packages-dir: bundle/dist/parsing/
+
+  verify_parser:
+    needs:
+      - preflight
+      - publish_parser
+    runs-on: ubuntu-latest
+    env:
+      PARSING_VERSION: ${{ needs.preflight.outputs.parsing_version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: parser-release-bundle
+          path: bundle
+      - name: Verify PyPI filenames and SHA256 hashes
+        run: >-
+          python scripts/verify_pypi_release.py
+          --metadata bundle/metadata/release-metadata.json
+          --dist-dir bundle/dist
+          --package potpie-parsing
+      - name: Smoke install potpie-parsing from PyPI
+        run: |
+          python -m venv .parser-pypi-smoke
+          parser_python="$PWD/.parser-pypi-smoke/bin/python"
+          for attempt in $(seq 1 12); do
+            if "$parser_python" -m pip install \
+              --no-cache-dir \
+              --only-binary :all: \
+              "potpie-parsing==${PARSING_VERSION}"; then
+              break
+            fi
+            if [[ "$attempt" -eq 12 ]]; then
+              exit 1
+            fi
+            sleep 10
+          done
+          "$parser_python" -m pip check
+          "$parser_python" -c "import importlib.metadata as m, potpie_parsing; actual = m.version('potpie-parsing'); assert actual == '${PARSING_VERSION}', actual"

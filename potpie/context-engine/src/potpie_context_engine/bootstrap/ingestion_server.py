@@ -22,18 +22,12 @@ from potpie_context_engine.adapters.outbound.connectors._bench_stubs import (
     register_bench_stubs,
 )
 from potpie_context_engine.adapters.outbound.connectors.notion import NotionConnector
-from potpie_context_engine.adapters.outbound.graph import (
-    Neo4jGraphWriter as _Neo4jGraphWriter,
-)
-from potpie_context_engine.adapters.outbound.graph.backends.neo4j_backend import (
-    Neo4jGraphBackend as _Neo4jGraphBackend,
-)
 from potpie_context_engine.adapters.outbound.graph.backends import build_backend
 from potpie_context_engine.adapters.outbound.graph.inbox_stores import (
     LocalJsonGraphInboxStore,
 )
 from potpie_context_engine.adapters.outbound.graph.plan_stores import (
-    LocalJsonGraphPlanStore,
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.adapters.outbound.reconciliation.context_graph_tools import (
     ContextGraphReconciliationTools,
@@ -65,6 +59,7 @@ from potpie_context_engine.adapters.outbound.postgres.reconciliation_ledger impo
 )
 from potpie_context_engine.adapters.outbound.settings_env import (
     EnvContextEngineSettings,
+    context_engine_graph_db_backend,
 )
 from potpie_context_engine.application.services.source_connector_registry import (
     SourceConnectorRegistry,
@@ -109,9 +104,6 @@ from potpie_context_engine.core.ports.graph_service import GraphService
 from potpie_context_engine.core.runtime import build_graph_runtime
 from potpie_context_engine.domain.ports.telemetry import TelemetryPort
 from potpie_context_engine.core.source_references import SourceReferenceRecord
-
-Neo4jGraphWriter = _Neo4jGraphWriter
-Neo4jGraphBackend = _Neo4jGraphBackend
 
 
 @dataclass
@@ -276,12 +268,17 @@ def build_ingestion_server(
             telemetry_sink, observability_sink
         )
     stream_publisher = event_stream_publisher or _default_event_stream_publisher()
-    backend_kind = (s.graph_db_backend() or "neo4j").strip().lower().replace("-", "_")
+    backend_kind = (
+        (s.graph_db_backend() or context_engine_graph_db_backend())
+        .strip()
+        .lower()
+        .replace("-", "_")
+    )
     registry = connectors or SourceConnectorRegistry()
     backend = build_backend(backend_kind, settings=s)
     graph_runtime = build_graph_runtime(
         backend,
-        LocalJsonGraphPlanStore(),
+        LocalSqliteGraphPlanStore(),
         LocalJsonGraphInboxStore(),
         reconciliation_config=reconciliation,
     )

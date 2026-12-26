@@ -135,19 +135,6 @@ export const api = {
 
   pots: () => jget<PotsResponse>("/pots"),
 
-  usePot: async (ref: string, host?: Origin) => {
-    const res = await request("/pots/use", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(host ? { ref, host } : { ref }),
-    });
-    if (!res.ok) {
-      const b = await res.json().catch(() => ({}));
-      throw new Error(errorDetail(b?.detail, `switch failed (${res.status})`));
-    }
-    return res.json();
-  },
-
   status: (pot?: string, host?: Origin) =>
     jget<StatusResponse>(`/status${qs({ pot, host })}`),
 

@@ -4,11 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from typing import Any
 
+from potpie_context_engine.application.search_identity import (
+    mentioned_identities,
+    payload_identity_matches,
+)
+from potpie_context_engine.core.repository_identity import github_scope_name
 from potpie_context_engine.core.ports.claim_query import ClaimRow
+from potpie_context_engine.core.ports.resource_store import RESOURCE_URI_PREFIX
+from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.core.source_references import evidence_review_fields
 from potpie_context_engine.domain.ranking import (
     Candidate,
@@ -46,6 +53,8 @@ class ReadRequest:
     # these; other readers ignore them.
     depth: int | None = None
     direction: str | None = None  # "out" | "in" | "both"
+    # Local checkouts the ``code`` family may read, chosen by the host.
+    code_roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +103,22 @@ def rank_candidates(
     *, service: RankingService, candidates: Iterable[Candidate], req: ReadRequest
 ) -> list[RankedItem]:
     ctx = make_task_context(req)
-    ranked = service.rank(candidates, ctx)
+    with search_span("rank"):
+        ranked = service.rank(candidates, ctx)
+    named = mentioned_identities(req.query)
+    if named:
+        # Keep records the query names (ENG-123 in a sentence) ahead of the
+        # cut below; sorting is stable, so everything else keeps its order.
+        ranked.sort(
+            key=lambda item: (
+                not any(
+                    payload_identity_matches(
+                        identity, item.candidate.payload, item.candidate.candidate_key
+                    )
+                    for identity in named
+                )
+            )
+        )
     if req.max_items > 0:
         ranked = ranked[: req.max_items]
     return ranked
@@ -117,6 +141,23 @@ def dedupe_claim_rows(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
     return out
 
 
+def _source_identity(ref: str) -> str:
+    ref = ref.strip()
+    if ref.startswith(RESOURCE_URI_PREFIX):
+        return RESOURCE_URI_PREFIX + ref[len(RESOURCE_URI_PREFIX) :].split("/", 1)[0]
+    return ref
+
+
+def claim_ended_at(row: ClaimRow) -> datetime | None:
+    """When the claim stopped being current: invalidated or expired, earliest."""
+    ends = [end for end in (row.invalid_at, row.valid_until) if end is not None]
+    if not ends:
+        return None
+    return min(
+        ends, key=lambda end: end if end.tzinfo else end.replace(tzinfo=timezone.utc)
+    )
+
+
 def _claim_row_dedupe_key(row: ClaimRow) -> tuple[Any, ...]:
     if row.claim_key:
         return ("claim", row.claim_key)
@@ -133,10 +174,19 @@ def _claim_row_dedupe_key(row: ClaimRow) -> tuple[Any, ...]:
 
 
 def claim_corroboration(row: ClaimRow) -> int:
+    """How many distinct sources back this claim (at least one).
+
+    Chunks of one imported document (``potpie://res/<doc>/...``) count as one
+    source: they are parts of the same document, not independent witnesses.
+    """
+    refs = {
+        _source_identity(ref)
+        for ref in (*row.source_refs, row.source_ref)
+        if isinstance(ref, str) and ref.strip()
+    }
     count = row.properties.get("corroboration_count")
-    if isinstance(count, int) and count > 0:
-        return count
-    return 1
+    stored = count if isinstance(count, int) and not isinstance(count, bool) else 0
+    return max(len(refs), stored, 1)
 
 
 def claim_semantic_similarity(row: ClaimRow) -> float | None:
@@ -281,6 +331,16 @@ def graph_read_scope(scope: Mapping[str, Any]) -> dict[str, str]:
 def scope_ref_matches(row: ClaimRow, scope: Mapping[str, str], key: str) -> bool:
     """Whether either endpoint of a claim row matches one requested scope key."""
     if key == "repo":
+        # URL-style scopes from older clients still identify a canonical GitHub PR exactly.
+        github = github_scope_name(scope["repo"])
+        if github and any(
+            re.fullmatch(
+                r"activity:github:pr:" + re.escape(github) + r":[0-9]+",
+                endpoint.lower(),
+            )
+            for endpoint in _endpoints(row)
+        ):
+            return True
         return any(
             _repo_key_matches(endpoint, scope["repo"]) for endpoint in _endpoints(row)
         )
@@ -520,6 +580,7 @@ __all__ = [
     "ReadResponse",
     "claim_candidate_key",
     "claim_corroboration",
+    "claim_ended_at",
     "claim_environment",
     "claim_payload",
     "claim_semantic_similarity",

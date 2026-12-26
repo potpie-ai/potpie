@@ -7,8 +7,8 @@ import pytest
 from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend import (
     EmbeddedGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.api import build_graph_runtime
 from potpie_context_engine.core.ports.agent_context import RecordRequest
@@ -21,7 +21,7 @@ def test_record_retry_recovers_original_preparation_and_execution(
     graph_home = tmp_path / "graph"
     plan_path = tmp_path / "plans.json"
     backend = EmbeddedGraphBackend(home=graph_home)
-    plans = LocalJsonGraphPlanStore(plan_path)
+    plans = LocalSqliteGraphPlanStore(plan_path)
     runtime = build_graph_runtime(backend, plans)
     request = RecordRequest(
         pot_id="p",
@@ -39,14 +39,15 @@ def test_record_retry_recovers_original_preparation_and_execution(
         raise OSError("lost persistence acknowledgement")
 
     monkeypatch.setattr(EmbeddedGraphBackend, "_persist", fail_once)
-    failed = runtime.record(request)
-    assert not failed.accepted
-    prepared = plans.get(pot_id="p", plan_id=failed.metadata["plan_id"])
+    first = runtime.record(request)
+    # A write that landed before the error is reported as recorded.
+    assert first.accepted is persisted
+    prepared = plans.get(pot_id="p", plan_id=first.metadata["plan_id"])
     assert prepared.prepared is not None
 
     # Reopen both stores so a cached result cannot hide a durability failure.
     reopened = EmbeddedGraphBackend(home=graph_home)
-    reopened_plans = LocalJsonGraphPlanStore(plan_path)
+    reopened_plans = LocalSqliteGraphPlanStore(plan_path)
     recovered_runtime = build_graph_runtime(reopened, reopened_plans)
     before = reopened.mutation.lookup_execution(
         prepared.lowered_batch,

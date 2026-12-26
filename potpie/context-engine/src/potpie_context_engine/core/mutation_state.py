@@ -109,6 +109,10 @@ def _apply_if_current(
 def _plan_for_idempotency_key(
     store: GraphPlanStorePort, *, pot_id: str, idempotency_key: str
 ) -> GraphMutationPlanRecord | None:
+    # Keyed stores answer directly; others are scanned.
+    get_reservation = getattr(store, "get_reservation", None)
+    if callable(get_reservation):
+        return get_reservation(pot_id=pot_id, idempotency_key=idempotency_key)
     for record in store.list(pot_id=pot_id):
         if (
             record.reserves_idempotency

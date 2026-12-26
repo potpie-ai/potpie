@@ -3,8 +3,7 @@
 ``potpie setup`` is one orchestration (``SetupOrchestrator``) over bespoke
 per-component methods. These value objects are the currency between them: a
 ``SetupPlan`` flows in, each step yields a ``StepResult``, and the run produces a
-``SetupReport``. See docs/context-graph/architecture.md "Component Lifecycle &
-Setup".
+``SetupReport``.
 
 The orchestrator splits **hard deps** (must succeed) from **soft steps**
 (best-effort): an unbuilt step raises ``CapabilityNotImplemented`` and is recorded
@@ -14,6 +13,7 @@ their step independently.
 
 from __future__ import annotations
 
+import platform
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Mapping
@@ -29,8 +29,13 @@ _OK_STATES = frozenset({DONE, SKIPPED, PLANNED})
 
 
 def default_setup_backend() -> str:
-    """Default CLI setup backend."""
-    return "ladybug" if sys.platform == "win32" else "falkordb_lite"
+    """Default CLI setup backend.
+
+    FalkorDB publishes no Windows or Intel macOS graph module, so those
+    platforms default to Ladybug.
+    """
+    intel_mac = sys.platform == "darwin" and platform.machine() == "x86_64"
+    return "ladybug" if sys.platform == "win32" or intel_mac else "falkordb_lite"
 
 
 @dataclass(frozen=True, slots=True)

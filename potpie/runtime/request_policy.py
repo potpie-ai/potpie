@@ -16,9 +16,10 @@ engine request:
   the actor.
 * A version-1 snapshot export ``destination`` or import ``source`` names a
   path on the host, and is refused; version 2 moves the snapshot as data.
+* A native search plan can expose DB-wide operator cardinalities before pot
+  filters. Managed hosts refuse it; ordinary search profiling stays available.
 
-Refusals are typed ``AuthorizationError``\\ s: ``caller_assertion_mismatch``
-and ``host_path_refused``, each with ``{operation, field}`` details.
+Refusals are typed ``AuthorizationError``\\ s with ``{operation, field}`` details.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from potpie_context_engine.requests import (
     InboxMarkAppliedRequest,
     InboxMarkRejectedRequest,
     ProposeRequest,
+    SearchRequest,
 )
 
 CALLER_ASSERTION_MISMATCH = "caller_assertion_mismatch"
@@ -70,13 +72,23 @@ class RequestPolicy(Protocol):
 
 
 class RemoteRequestPolicy:
-    """The caller-assertion and host-path rules of a managed host."""
+    """Enforce the trusted boundary of a managed host before dispatch."""
 
     def apply(
         self, request: EngineOperationRequest, *, actor: AuthenticatedActor
     ) -> PolicyOutcome:
         payload = request.payload
         operation = request.operation.value
+
+        if isinstance(payload, SearchRequest) and payload.profile_plan is not None:
+            return Failure(
+                AuthorizationError(
+                    code="db_plan_refused",
+                    message="Native DB plans are local diagnostics, not pot-scoped results.",
+                    details={"operation": operation, "field": "profile_plan"},
+                    recommended_next_action="Use --profile alone here or --profile-plan on a local pot.",
+                )
+            )
 
         path_field = _host_path_field(payload)
         if path_field is not None:

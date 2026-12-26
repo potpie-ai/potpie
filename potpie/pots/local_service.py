@@ -30,6 +30,7 @@ from potpie_context_engine.core.errors import (
     PotArchived,
     PotNameConflict,
     PotNotFound,
+    SourceNotFound,
 )
 from potpie_context_engine.core.lifecycle import DONE, StepResult
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
@@ -114,6 +115,17 @@ class LocalPotManagementService:
             )
         return pot
 
+    def _pot_id(self, ref: str) -> str:
+        """The id of the pot ``ref`` names, archived or not.
+
+        Sources are filed by pot id, so a lookup by name must be turned into
+        the id first, or it reads an empty list instead of the pot's sources.
+        """
+        row = self.store.find(ref=ref, include_archived=True)
+        if row is None:
+            raise PotNotFound(f"No pot matching '{ref}'.")
+        return row["pot_id"]
+
     def _require_name_free(self, name: str, *, allow_pot_id: str) -> None:
         """Refuse a rename onto a name another live pot already answers to."""
         owner = self.store.names_in_use().get(name)
@@ -146,27 +158,58 @@ class LocalPotManagementService:
     ) -> SourceInfo:
         # A source registered into an archived pot is a row nothing will ever
         # route to, reported as a successful binding.
-        self._require_live(pot_id, verb="take new sources")
+        target = self._require_live(pot_id, verb="take new sources")
+        # Stored under the id: sources are keyed and indexed by pot id, so a
+        # row filed under a pot's name is one no lookup ever finds.
         return _source(
             self.store.add_source(
-                pot_id=pot_id, kind=kind, location=location, name=name
+                pot_id=target.pot_id, kind=kind, location=location, name=name
             )
         )
 
     def list_sources(self, *, pot_id: str) -> list[SourceInfo]:
+        pot_id = self._pot_id(pot_id)
         return [_source(r) for r in self.store.list_sources(pot_id=pot_id)]
 
     def list_repo_sources(self) -> list[PotRepoSource]:
         return [_repo_source(r) for r in self.store.list_repo_sources()]
 
     def source_status(self, *, pot_id: str, source_id: str) -> SourceInfo:
+        pot_id = self._pot_id(pot_id)
         for row in self.store.list_sources(pot_id=pot_id):
             if row.get("source_id") == source_id:
                 return _source(row)
-        raise PotNotFound(f"No source '{source_id}' in pot '{pot_id}'.")
+        raise SourceNotFound(
+            f"No source '{source_id}' in pot '{pot_id}'.",
+            recommended_next_action=(
+                f"list the pot's sources with 'potpie source list --pot local:{pot_id}'"
+            ),
+        )
 
     def remove_source(self, *, pot_id: str, source_id: str) -> None:
+        pot_id = self._pot_id(pot_id)
         self.store.remove_source(pot_id=pot_id, source_id=source_id)
+
+    # --- per-pot settings ---------------------------------------------------
+    def pot_settings(self, *, pot_id: str) -> dict[str, str]:
+        return self.store.pot_settings(pot_id=pot_id)
+
+    def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
+        target = self._require_live(pot_id, verb="take settings")
+        try:
+            self.store.set_pot_setting(pot_id=target.pot_id, key=key, value=value)
+        except KeyError:
+            # Archived between the check above and the store's write lock.
+            self._require_live(pot_id, verb="take settings")
+            raise
+
+    def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
+        target = self._require_live(pot_id, verb="change settings")
+        try:
+            return self.store.unset_pot_setting(pot_id=target.pot_id, key=key)
+        except KeyError:
+            self._require_live(pot_id, verb="change settings")
+            raise
 
     # --- repo-local routing defaults ----------------------------------------
     def repo_default(self, *, repo: str) -> str | None:

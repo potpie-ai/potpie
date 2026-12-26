@@ -13,7 +13,11 @@ from potpie_context_engine.core.graph_contract import (
     GRAPH_CONTRACT_VERSION,
     ONTOLOGY_VERSION,
 )
-from potpie_context_engine.core.semantic_mutations import SemanticMutationRequest
+from potpie_context_engine.core.semantic_mutations import (
+    SemanticMutation,
+    SemanticMutationParseError,
+    SemanticMutationRequest,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -75,11 +79,141 @@ def test_invalid_endpoints_rejected() -> None:
     assert any(i.code == "invalid_endpoints" for i in plan.errors)
 
 
+def test_invalid_endpoints_inferred_from_key_prefixes_rejected() -> None:
+    # Without declared types the lowerer still types both ends Repository from
+    # their keys, and DEFINED_IN only allows Service->Repository.
+    plan = validate_semantic_request(
+        _req(
+            _link(
+                subject={"key": "repo:alpha"},
+                predicate="DEFINED_IN",
+                object={"key": "repo:beta"},
+            )
+        )
+    )
+    assert not plan.ok
+    assert any(i.code == "invalid_endpoints" for i in plan.errors)
+    untyped_valid = validate_semantic_request(
+        _req(
+            _link(
+                subject={"key": "service:alpha"},
+                predicate="DEFINED_IN",
+                object={"key": "repo:beta"},
+            )
+        )
+    )
+    assert untyped_valid.ok
+    # A padded prefix must type the same way here as in the lowerer.
+    padded = validate_semantic_request(
+        _req(
+            _link(
+                subject={"key": "repo :alpha"},
+                predicate="DEFINED_IN",
+                object={"key": "repo:beta"},
+            )
+        )
+    )
+    assert any(i.code == "invalid_endpoints" for i in padded.errors)
+    padded_valid = _req(
+        _link(
+            subject={"key": "service :alpha"},
+            predicate="DEFINED_IN",
+            object={"key": "repo:beta"},
+        )
+    )
+    plan = validate_semantic_request(padded_valid)
+    assert plan.ok
+    lower_semantic_request(padded_valid, plan)
+    labels = {e.entity_key: e.labels for e in plan.batch.entity_upserts}
+    assert "Service" in labels["service :alpha"]
+
+
 def test_key_prefix_mismatch_rejected() -> None:
     plan = validate_semantic_request(
         _req(_link(subject={"key": "repo:wrong", "type": "Service"}))
     )
     assert any(i.code == "key_prefix_mismatch" for i in plan.errors)
+
+
+@pytest.mark.parametrize(
+    "properties",
+    [
+        {"entity_key": "service:ledger-api"},
+        {"group_id": "other-pot"},
+        {"uuid": "u-1", "record_id": "r-1"},
+        {"retired": True},
+        {"lifecycle_state": "deprecated"},
+        {"created_at": 0},
+        {"prov_source_event": "forged"},
+        {"provenance_source_event": "forged"},
+        {"actor_user_id": "forged"},
+    ],
+)
+def test_entity_refs_cannot_write_engine_owned_properties(properties) -> None:
+    subject = {
+        "key": "service:payments-api",
+        "type": "Service",
+        "properties": {"language": "python", **properties},
+    }
+    upsert = validate_semantic_request(
+        _req({"op": "upsert_entity", "subject": subject})
+    )
+    linked = validate_semantic_request(_req(_link(object=subject)))
+
+    for plan in (upsert, linked):
+        assert plan.decision == "rejected"
+        assert [i.code for i in plan.errors] == ["reserved_entity_property"]
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        {"key": "decision:use-postgres", "type": "Decision"},
+        {"key": "decision:use-postgres"},
+        {"key": "policy:retention", "type": "Policy"},
+    ],
+)
+def test_lifecycle_status_cannot_be_written_through_properties(subject) -> None:
+    subject = {**subject, "properties": {"status": "superseded"}}
+    plan = validate_semantic_request(_req({"op": "upsert_entity", "subject": subject}))
+    assert plan.decision == "rejected"
+    assert [i.code for i in plan.errors] == ["reserved_entity_property"]
+
+
+def test_entity_refs_keep_ordinary_properties() -> None:
+    subject = {
+        "key": "service:payments-api",
+        "type": "Service",
+        "properties": {
+            "language": "python",
+            "status": "degraded",
+            "status_page": "https://status",
+        },
+    }
+    plan = validate_semantic_request(_req({"op": "upsert_entity", "subject": subject}))
+    assert plan.decision == "apply"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"_preserve_claim_record_id": "record:victim"},
+        {"_claim_discriminator": "resource-section:doc:intro"},
+        {"_expected_claim_snapshot": "not-a-mapping"},
+    ],
+)
+def test_json_operations_cannot_carry_engine_directives(extra) -> None:
+    with pytest.raises(SemanticMutationParseError, match="reserved"):
+        _req(_link(extra={"note": "kept", **extra}))
+
+
+def test_trusted_operations_carry_engine_directives_outside_extra() -> None:
+    op = SemanticMutation.parse(
+        _link(extra={"note": "kept", "_claim_discriminator": "resource:a"}),
+        trusted=True,
+    )
+    assert op.extra == {"note": "kept"}
+    assert op.internal == {"_claim_discriminator": "resource:a"}
 
 
 def test_durable_claim_without_evidence_rejected() -> None:

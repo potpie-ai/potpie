@@ -12,8 +12,8 @@ from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend im
 from potpie_context_engine.adapters.outbound.graph.inbox_stores.local_json import (
     LocalJsonGraphInboxStore,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.core.runtime import GraphRuntime, build_graph_runtime
 from tests.graph_cli_support import _Graph, _Host
@@ -26,8 +26,8 @@ class GraphWorkbenchFixture:
     runtime: GraphRuntime
 
     @property
-    def plans(self) -> LocalJsonGraphPlanStore:
-        return LocalJsonGraphPlanStore(home=self.home)
+    def plans(self) -> LocalSqliteGraphPlanStore:
+        return LocalSqliteGraphPlanStore(home=self.home)
 
     @property
     def inbox(self) -> LocalJsonGraphInboxStore:
@@ -40,7 +40,7 @@ def _graph_workbench_runtime(tmp_path):
     backend = InMemoryGraphBackend()
     runtime = build_graph_runtime(
         backend,
-        LocalJsonGraphPlanStore(home=home),
+        LocalSqliteGraphPlanStore(home=home),
         LocalJsonGraphInboxStore(home=home),
     )
     previous_runtime = _common._state["runtime"]

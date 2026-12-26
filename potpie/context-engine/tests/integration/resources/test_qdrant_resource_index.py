@@ -1,4 +1,4 @@
-"""Run against an explicit Qdrant service; required by native-platform CI.
+"""Run against embedded Qdrant Edge and a Qdrant service; CI requires both.
 
 Each test has its own SQLite namespace and collection. Only that collection is
 removed at teardown, so the configured service can safely contain other data.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import shutil
 import threading
 
 import httpx
@@ -35,22 +36,36 @@ class Embedder:
         return [self.embed(text) for text in texts]
 
 
-@pytest.fixture
-def index(tmp_path):
-    instance = QdrantHybridResourceIndex(home=tmp_path, embedder=Embedder())
+SERVICE_URL = os.getenv("CONTEXT_ENGINE_QDRANT_URL") or "http://127.0.0.1:6333"
+
+
+@pytest.fixture(params=["embedded", "service"])
+def index(request, tmp_path):
+    url = SERVICE_URL if request.param == "service" else None
+    instance = QdrantHybridResourceIndex(
+        home=tmp_path, embedder=Embedder(), qdrant_url=url
+    )
     if not instance.capabilities().semantic:
         detail = instance.status().detail
         instance.close()
         if os.getenv("POTPIE_REQUIRE_QDRANT") == "1":
-            pytest.fail(f"Required Qdrant test service is unavailable: {detail}")
-        pytest.skip("Qdrant test service is unavailable")
+            pytest.fail(f"Required Qdrant {request.param} is unavailable: {detail}")
+        pytest.skip(f"Qdrant {request.param} is unavailable")
     yield instance
-    collection = instance.collection
     instance.close()
-    headers = {"api-key": instance.qdrant_api_key} if instance.qdrant_api_key else {}
+    drop_collection(instance)
+
+
+def drop_collection(index):
+    """Lose the remote collection the way an operator or a wiped volume would."""
+    if index.qdrant_url is None:
+        index.close()
+        shutil.rmtree(index.home / "index" / "qdrant" / index.collection)
+        return
+    headers = {"api-key": index.qdrant_api_key} if index.qdrant_api_key else {}
     with httpx.Client(timeout=5, trust_env=False, headers=headers) as client:
         response = client.delete(
-            f"{instance.qdrant_url.rstrip('/')}/collections/{collection}"
+            f"{index.qdrant_url.rstrip('/')}/collections/{index.collection}"
         )
         assert response.status_code in {200, 404}
 
@@ -86,12 +101,7 @@ def test_real_qdrant_collection_loss_republishes_without_embedding(index):
     add_document(index)
     index.drain()
     assert index.embedder.batches == 1
-    headers = {"api-key": index.qdrant_api_key} if index.qdrant_api_key else {}
-    with httpx.Client(timeout=5, trust_env=False, headers=headers) as client:
-        response = client.delete(
-            f"{index.qdrant_url.rstrip('/')}/collections/{index.collection}"
-        )
-        assert response.status_code == 200
+    drop_collection(index)
     report = index.drain()
     assert report.remaining == 0 and report.embedded == 0
     assert index.embedder.batches == 1
@@ -100,7 +110,9 @@ def test_real_qdrant_collection_loss_republishes_without_embedding(index):
 
 def test_real_qdrant_concurrent_writers_and_cleanup_without_embedder(index):
     add_document(index)
-    other = QdrantHybridResourceIndex(home=index.home, embedder=Embedder())
+    other = QdrantHybridResourceIndex(
+        home=index.home, embedder=Embedder(), qdrant_url=index.qdrant_url
+    )
     errors = []
 
     def drain(writer):
@@ -123,7 +135,9 @@ def test_real_qdrant_concurrent_writers_and_cleanup_without_embedder(index):
         assert index.search(pot_id="p", query="quota").semantic_candidates == 3
     finally:
         other.close()
-    cleanup = QdrantHybridResourceIndex(home=index.home, embedder=None)
+    cleanup = QdrantHybridResourceIndex(
+        home=index.home, embedder=None, qdrant_url=index.qdrant_url
+    )
     try:
         assert cleanup.drain_when_unavailable
         cleanup.drop_document(pot_id="p", slug="guide")

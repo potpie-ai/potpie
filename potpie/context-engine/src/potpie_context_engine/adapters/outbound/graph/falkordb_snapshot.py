@@ -17,7 +17,7 @@ from potpie_context_engine.adapters.outbound.graph.native_snapshot import (
     write_payload,
 )
 
-from .falkordb_connection import transaction_client
+from .falkordb_connection import transaction_client, watch_attempts
 
 _SNAPSHOT = (
     "OPTIONAL MATCH (e:Entity {group_id:$pot}) WHERE coalesce(e.retired,false)=false "
@@ -49,18 +49,18 @@ class FalkorDBSnapshot:
         self._graph_provider = graph_provider
         self._mutation = mutation
 
-    def _graph(self) -> Any:
-        return self._graph_provider()
+    def _graph(self, pot_id: str) -> Any:
+        return self._graph_provider(pot_id)
 
     def export_data(self, *, pot_id: str) -> dict[str, Any]:
-        graph = self._graph()
-        while True:
+        graph = self._graph(pot_id)
+        for _ in watch_attempts("snapshot export"):
             pipe = transaction_client(graph).pipeline()
             try:
                 pipe.watch(graph.name)
                 from .falkordb_revision import read_revision
 
-                read_revision(graph, pot_id, pipe)
+                read_revision(graph, pot_id, pipe, complete=True)
                 entities, claims = _snapshot_rows(graph, pipe, pot_id)
                 pipe.multi()
                 pipe.execute()

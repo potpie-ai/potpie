@@ -81,6 +81,7 @@ class InMemoryGraphPlanStore:
         since: datetime | None = None,
         until: datetime | None = None,
         limit: int | None = None,
+        older_than: tuple[datetime, str] | None = None,
     ) -> tuple[GraphMutationPlanRecord, ...]:
         with self._lock:
             records = [
@@ -91,8 +92,9 @@ class InMemoryGraphPlanStore:
                 and (mutation_id is None or record.mutation_id == mutation_id)
                 and (since is None or record.created_at >= since)
                 and (until is None or record.created_at <= until)
+                and (older_than is None or _position(record) < older_than)
             ]
-        records.sort(key=lambda record: record.created_at, reverse=True)
+        records.sort(key=_position, reverse=True)
         return deepcopy(tuple(records[:limit] if limit is not None else records))
 
     async def save_async(self, record: GraphMutationPlanRecord) -> None:
@@ -116,3 +118,8 @@ class InMemoryGraphPlanStore:
 
     async def list_async(self, **kwargs):
         return self.list(**kwargs)
+
+
+def _position(record: GraphMutationPlanRecord) -> tuple[datetime, str]:
+    """Where a plan lists: commit time, or creation time, then plan ID."""
+    return (record.committed_at or record.created_at, record.plan_id)

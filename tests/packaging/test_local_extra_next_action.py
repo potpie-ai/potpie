@@ -15,17 +15,24 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
 from potpie_context_engine.core.errors import CapabilityNotImplemented
 
 
-def test_windows_is_not_told_to_install_an_extra_that_skips_it() -> None:
-    text = _local_extra_next_action("Windows")
+@pytest.mark.parametrize(
+    ("system", "machine"), [("Windows", "AMD64"), ("Darwin", "x86_64")]
+)
+def test_platforms_without_falkordblite_are_not_told_to_install_the_extra(
+    system: str, machine: str
+) -> None:
+    text = _local_extra_next_action(system, machine)
 
     assert "pip install" not in text
+    assert "CONTEXT_ENGINE_BACKEND=ladybug" in text
     assert "CONTEXT_ENGINE_BACKEND=embedded" in text
-    assert "Windows" in text
 
 
-@pytest.mark.parametrize("system", ["Darwin", "Linux"])
-def test_elsewhere_the_extra_is_the_repair(system: str) -> None:
-    text = _local_extra_next_action(system)
+@pytest.mark.parametrize(
+    ("system", "machine"), [("Darwin", "arm64"), ("Linux", "x86_64")]
+)
+def test_elsewhere_the_extra_is_the_repair(system: str, machine: str) -> None:
+    text = _local_extra_next_action(system, machine)
 
     assert "pip install 'potpie-context-engine[local]'" in text
     assert "CONTEXT_ENGINE_BACKEND=embedded" in text

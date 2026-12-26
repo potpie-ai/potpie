@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, cast
@@ -13,7 +14,7 @@ from potpie.pots.resolution import (
     is_archived,
     repo_source_index,
 )
-from potpie.runtime.clients import ClientOutcome
+from potpie.runtime.clients import ClientOutcome, RedactedTracebacks, serving_request
 from potpie.runtime.commit_access import (
     commit_access_for,
     commit_grant,
@@ -53,7 +54,12 @@ from potpie_context_engine.core.graph_journal import JournalError
 from potpie_context_engine.core.errors import (
     CapabilityNotImplemented,
     ContextEngineDisabled,
+    GraphMutationVersionConflict,
+    MutationBatchValidationError,
+    PotArchived,
+    PotNameConflict,
     PotNotFound,
+    StoredRecordIntegrityError,
 )
 from potpie_context_engine.core.ports.agent_context import (
     RecordRequest as AgentRecordRequest,
@@ -241,7 +247,19 @@ class LocalCliAuthorizer:
         context: ContextIdentity,
     ):
         if operation != EngineOperation.RESET_CONTEXT:
-            archived = await asyncio.to_thread(self._archived_pot, context.value)
+            try:
+                archived = await asyncio.to_thread(self._archived_pot, context.value)
+            except Exception as exc:  # noqa: BLE001 - any catalog failure refuses.
+                # Without the catalog the pot may be archived; admitting the
+                # operation would let a retired pot take writes.
+                return Failure(
+                    AuthorizationError(
+                        code="pot_catalog_unreadable",
+                        message=f"Could not read the pot catalog: {exc}",
+                        # Refused before running, so a retry after repair is safe.
+                        retry_posture="safe",
+                    )
+                )
             if archived is not None:
                 return Failure(
                     AuthorizationError(
@@ -264,10 +282,7 @@ class LocalCliAuthorizer:
         pots = getattr(self._services, "pots", None)
         if pots is None:
             return None
-        try:
-            rows = pots.list_pots()
-        except Exception:  # noqa: BLE001 - selection just read the same catalog.
-            return None
+        rows = pots.list_pots()
         return next(
             (pot for pot in rows if pot.pot_id == pot_id and is_archived(pot)),
             None,
@@ -277,6 +292,17 @@ class LocalCliAuthorizer:
 #: The failure code for an engine operation that raised something unexpected.
 #: Transport-neutral: the local daemon and a managed host report the same one.
 ENGINE_OPERATION_FAILED = "engine_operation_failed"
+GRAPH_INTEGRITY_ERROR = "graph_integrity_error"
+
+logger = logging.getLogger(__name__)
+logger.addFilter(RedactedTracebacks())
+
+
+def _serving() -> str:
+    """The operation and request this failure belongs to, for its log line."""
+
+    current = serving_request()
+    return f"{current[0]} (request {current[1]})" if current else "unknown request"
 
 
 class ServiceEngineOperations:
@@ -313,6 +339,8 @@ class ServiceEngineOperations:
                     include_invalidated=request.include_invalidated,
                     freshness_preference=request.freshness_preference,
                     metadata=request.metadata,
+                    code=request.code,
+                    code_roots=tuple(request.code_roots),
                 )
             )
         )
@@ -332,6 +360,10 @@ class ServiceEngineOperations:
                     max_items=request.max_items,
                     intent=request.intent,
                     metadata=request.metadata,
+                    profile=request.profile,
+                    profile_plan=request.profile_plan,
+                    code=request.code,
+                    code_roots=tuple(request.code_roots),
                 )
             )
         )
@@ -398,7 +430,9 @@ class ServiceEngineOperations:
             lambda: self._services.graph.read(
                 GraphReadRequest(
                     pot_id=context.value,
-                    subgraph=_required_value(request.subgraph, "subgraph"),
+                    # The service resolves the subgraph from a qualified view
+                    # (``knowledge.document_context``) and rejects a conflict.
+                    subgraph=request.subgraph or "",
                     view=_required_value(request.view, "view"),
                     query=request.query,
                     scope=request.scope,
@@ -426,7 +460,9 @@ class ServiceEngineOperations:
             lambda: self._services.graph.search_entities(
                 GraphEntitySearchRequest(
                     pot_id=context.value,
-                    query=_required_value(request.query, "query"),
+                    # An empty query is a filter-only search, as in the
+                    # service; the CLI requires one before it gets here.
+                    query=request.query or "",
                     type=request.type,
                     predicate=request.predicate,
                     subgraph=request.subgraph,
@@ -563,6 +599,7 @@ class ServiceEngineOperations:
                 mutation_id=request.mutation_id,
                 since=request.since,
                 until=request.until,
+                until_plan_id=request.until_plan_id,
                 limit=request.limit,
                 include_claims=request.include_claims,
             )
@@ -793,6 +830,7 @@ class ServiceEngineOperations:
                 files=dict(request.files),
                 source_ref=request.source_ref,
                 source_kind=request.source_kind,
+                allow_degraded=request.allow_degraded,
             )
         )
 
@@ -1038,6 +1076,8 @@ class ServiceEngineOperations:
                     details={"operation": operation},
                 )
             )
+        except StoredRecordIntegrityError as exc:
+            return _integrity_failure(exc)
         except ValueError as exc:
             return Failure(
                 DomainError(
@@ -1299,6 +1339,12 @@ class ServiceEngineOperations:
     async def _dependency_failure(
         self, operation: str, exc: Exception
     ) -> Failure[DependencyError]:
+        logger.error(
+            "engine operation %s failed while serving %s",
+            operation,
+            _serving(),
+            exc_info=exc,
+        )
         return Failure(
             DependencyError(
                 code=ENGINE_OPERATION_FAILED,
@@ -1353,6 +1399,45 @@ class ServiceEngineOperations:
                     details={"detail": getattr(exc, "detail", None)},
                 )
             )
+        except StoredRecordIntegrityError as exc:
+            return _integrity_failure(exc)
+        except MutationBatchValidationError as exc:
+            return Failure(
+                DomainError(
+                    code="validation_error",
+                    message=str(exc),
+                    details={"issues": [dict(row) for row in exc.structured_issues]},
+                )
+            )
+        except GraphMutationVersionConflict as exc:
+            # Another write landed first; nothing of this one applied.
+            return Failure(
+                DomainError(
+                    code="graph_version_conflict",
+                    message=str(exc),
+                    details={"expected": exc.expected, "current": exc.current},
+                    recommended_next_action="retry the operation",
+                    retry_posture="safe",
+                )
+            )
+        except PotArchived as exc:
+            return Failure(
+                DomainError(
+                    code="pot_archived",
+                    message=str(exc),
+                    recommended_next_action=(
+                        exc.recommended_next_action or ARCHIVED_POT_NEXT_ACTION
+                    ),
+                )
+            )
+        except PotNameConflict as exc:
+            return Failure(
+                DomainError(
+                    code="pot_name_conflict",
+                    message=str(exc),
+                    recommended_next_action=exc.recommended_next_action,
+                )
+            )
         except ValueError as exc:
             return Failure(
                 DomainError(
@@ -1381,6 +1466,7 @@ class ServiceEngineOperations:
                 )
             )
         except Exception as exc:
+            logger.exception("engine operation failed: %s", _serving())
             return Failure(
                 DependencyError(
                     code=ENGINE_OPERATION_FAILED,
@@ -1389,6 +1475,23 @@ class ServiceEngineOperations:
                     recommended_next_action="inspect runtime logs",
                 )
             )
+
+
+def _integrity_failure(exc: StoredRecordIntegrityError) -> Failure[DependencyError]:
+    """Stored data is malformed: the caller's input cannot fix it, a repair can."""
+
+    logger.error("graph integrity check failed: %s: %s", _serving(), exc)
+    return Failure(
+        DependencyError(
+            code=GRAPH_INTEGRITY_ERROR,
+            message=str(exc),
+            recommended_next_action=(
+                "list the pot's integrity issues with 'potpie doctor' and fix "
+                "them with 'potpie graph repair'"
+            ),
+            retry_posture="not_applicable",
+        )
+    )
 
 
 class GraphMetadataOperationHandler:

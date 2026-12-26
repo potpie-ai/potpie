@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from collections import abc
@@ -561,8 +562,13 @@ DAEMON_CONTROL_SAFETY: Mapping[DaemonControlOperation, SafetyClass] = MappingPro
 )
 
 
+@functools.cache
 def operation_catalog_fingerprint() -> str:
-    """Return a stable digest of protocol-visible operation semantics."""
+    """Return a stable digest of protocol-visible operation semantics.
+
+    The catalog is fixed once this module is imported, so one process computes
+    the digest once.
+    """
 
     records = [
         {
@@ -606,7 +612,14 @@ def _type_schema(annotation: object, *, seen: frozenset[str] = frozenset()) -> o
     origin = get_origin(annotation)
     if origin is not None:
         return {
-            "origin": _qualified_name(origin),
+            # ``X | Y`` reports ``types.UnionType`` before Python 3.14 and
+            # ``typing.Union`` from 3.14 on. They are one wire shape, and a
+            # client and a daemon on different interpreters must agree on it.
+            "origin": (
+                "typing.Union"
+                if origin in (Union, UnionType)
+                else _qualified_name(origin)
+            ),
             "arguments": tuple(
                 _type_schema(argument, seen=seen) for argument in get_args(annotation)
             ),

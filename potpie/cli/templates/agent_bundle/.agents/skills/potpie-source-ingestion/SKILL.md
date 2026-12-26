@@ -1,7 +1,7 @@
 ---
 name: potpie-source-ingestion
 version: "5"
-description: "Use when the user explicitly asks to ingest, refresh, or deeply understand a repository, PR, issue, ticket, runbook, incident report, document, or web link into Potpie. The harness performs todo-driven discovery, uses local/GitHub/integration tools and read-only subagents when available, builds evidence-backed semantic mutations, and writes through graph propose/verified commit. Document payloads (PDF, spreadsheet, markdown/HTML) route through the per-format potpie-resource-* skills and `potpie resource import`."
+description: "Use for explicit repository, PR, ticket, incident, document, or web-source ingestion into Potpie. Gather evidence, resolve identities, and write semantic facts through verified graph mutations. Use potpie-resource-document for the document payload itself."
 ---
 
 # Potpie Source Ingestion
@@ -13,6 +13,9 @@ does not decide what source material means.
 
 ## Non-Negotiables
 
+- Use `potpie code outline`, `potpie code symbols`, or `potpie code search` to
+  gather file and line evidence. Use [potpie-resource-document](../potpie-resource-document/SKILL.md)
+  when the source payload itself should be searchable and citable.
 - Use a todo/checklist for every repository or multi-source ingestion. Do not
   jump directly from a README to graph writes.
 - Local inspection is required for repo understanding. Scanner-driven graph

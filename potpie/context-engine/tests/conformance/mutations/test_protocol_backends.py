@@ -17,8 +17,8 @@ from potpie_context_engine.core.ports.graph_service import (
     GraphReadRequest,
 )
 
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
 from potpie_context_engine.api import protocols_definition
@@ -31,7 +31,7 @@ from tests.protocol_fixture import (
     read as fixture_read,
 )
 
-PROFILES = ("in_memory", "embedded", "falkordb_lite", "falkordb", "neo4j")
+PROFILES = ("in_memory", "embedded", "falkordb_lite", "falkordb")
 POT = "protocol-test-" + uuid.uuid4().hex
 
 
@@ -48,13 +48,13 @@ def backend_factory(request, tmp_path, monkeypatch):
 
     backend = factory()
     # These two fixed pots exist only on the explicitly selected test server.
-    if profile in ("neo4j", "falkordb"):
+    if profile == "falkordb":
         for pot in (POT, "other-pot"):
             assert backend.mutation.reset_pot(pot)["ok"]
     try:
         yield profile, factory, backend
     finally:
-        if profile in ("neo4j", "falkordb"):
+        if profile == "falkordb":
             for pot in (POT, "other-pot"):
                 assert backend.mutation.reset_pot(pot)["ok"]
         if profile == "falkordb_lite":
@@ -136,7 +136,7 @@ def test_restart_disabled_reenabled_and_source_loss(backend_factory, tmp_path):
 
         assert shutdown_embedded_servers() >= 1
     restarted = factory()
-    plans = LocalJsonGraphPlanStore(home=tmp_path)
+    plans = LocalSqliteGraphPlanStore(home=tmp_path)
     store = LocalResourceStore(home=tmp_path / "resources")
     disabled = build_graph_runtime(
         backend=restarted, plan_store=plans, resource_store=store

@@ -6,8 +6,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.core import workbench_service
 from potpie_context_engine.core.errors import CapabilityNotImplemented
@@ -34,7 +34,7 @@ TARGET = "service:ledger-api"
 def workbench(store, tmp_path):
     return GraphWorkbenchService(
         backend=store,
-        plan_store=LocalJsonGraphPlanStore(home=tmp_path / "plans"),
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "plans"),
     )
 
 

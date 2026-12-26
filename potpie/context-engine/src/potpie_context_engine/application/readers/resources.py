@@ -50,6 +50,7 @@ from potpie_context_engine.application.readers._common import (
     coverage_status_from_count,
     rank_candidates,
 )
+from potpie_context_engine.core.search_profile import annotate
 from potpie_context_engine.domain.ranking import Candidate, RankingService
 from potpie_context_engine.domain.definition_retrieval import rank_definitions
 
@@ -101,6 +102,11 @@ class ResourcesReader:
                 else max(req.max_items * 2, req.max_items)
             ),
             doc=_requested_doc(req),
+        )
+        annotate(
+            match_mode=result.match_mode,
+            lexical_candidates=result.lexical_candidates,
+            semantic_candidates=result.semantic_candidates,
         )
         if threshold is not None:
             if not result.similarity_calibrated:
@@ -221,11 +227,7 @@ def _requested_doc(req: ReadRequest) -> str | None:
     scopes are claim-graph concepts and a chunk carries no edges, so honouring
     them here would mean silently returning everything.
 
-    Reachable through ``SearchRequest.scope`` only: ``potpie search`` exposes
-    ``--include``, ``--intent`` and ``--pot`` and has no ``--scope``, so a CLI
-    caller who knows they want one document cannot say so. Stated here rather
-    than left implied, because an earlier draft of this docstring cited a
-    ``--scope doc=`` flag that does not exist."""
+    Reachable through ``SearchRequest.scope`` or ``potpie search --scope doc:<slug>``."""
     value = req.scope.get("doc") or req.scope.get("document")
     if isinstance(value, str) and value.strip():
         return value.strip()

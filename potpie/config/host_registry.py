@@ -51,6 +51,8 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import SplitResult, urlsplit
 
+from potpie_context_engine.domain.error_redaction import redact_secrets
+
 from potpie_context_engine.core.errors import ContextEngineDisabled
 
 from potpie.config.local_paths import default_home
@@ -255,15 +257,23 @@ def selected_origin() -> str:
 def current_origin() -> str:
     """The origin this invocation targets, after the unconfigured degrade.
 
-    Only the persisted pointer degrades. An override is a target, and targeting
-    fails loud: ``--host managed`` is refused at the CLI door when nothing is
-    configured, rather than quietly running against the local graph.
+    Only the persisted pointer degrades, and only while no managed host is
+    configured at all (``host clear``). A managed host that is configured but
+    unusable, such as an invalid ``POTPIE_MANAGED_URL``, keeps the managed
+    origin so the command fails with the registry's problem: answering from
+    the local graph would send writes and resets to a graph nobody chose.
+    An override is a target, and targeting fails loud: ``--host managed`` is
+    refused at the CLI door when nothing is configured.
     """
     override = _current["origin"]
     if override in ORIGINS:
         return str(override)
     persisted = persisted_origin()
-    if persisted == MANAGED and managed_endpoint() is None:
+    if (
+        persisted == MANAGED
+        and managed_endpoint() is None
+        and managed_endpoint_problem() is None
+    ):
         return LOCAL
     return persisted
 
@@ -379,37 +389,63 @@ def normalize_managed_url(url: str, *, allow_insecure_host: str | None = None) -
     raw = (url or "").strip()
     if not raw:
         raise ValueError("Managed host URL is empty.")
+    # A secret is typed into an address as user info or a query parameter,
+    # and either can survive into a typo that fails a later check, so no
+    # message repeats an address that holds '@', '?' or '#'.
+    hidden = any(mark in raw for mark in "@?#")
+    shown = "" if hidden else f" {raw!r}"
     try:
         parts = urlsplit(raw)
     except ValueError as exc:
-        raise ValueError(f"Managed host URL {raw!r} is not a URL: {exc}.") from exc
+        # The parser's message quotes the address too, so neither it nor
+        # the chained exception may reach a traceback.
+        detail = "" if hidden else f": {exc}"
+        raise ValueError(f"Managed host URL{shown} is not a URL{detail}.") from (
+            None if hidden else exc
+        )
+    # Potpie authenticates with its own token, and anything after ``?`` or
+    # ``#`` would end up in front of the API path.
+    if "@" in parts.netloc:
+        raise ValueError(
+            "Managed host URL must not include a user name or password; "
+            "remove the part before '@'. Potpie signs in with the host's token "
+            "('potpie host set <url> --token -')."
+        )
+    if "?" in raw or "#" in raw:
+        raise ValueError(
+            "Managed host URL must not include a query string or "
+            "fragment; remove everything from '?' or '#' on."
+        )
     if parts.scheme not in ("http", "https"):
         raise ValueError(
-            f"Managed host URL {raw!r} needs an http:// or https:// scheme."
+            f"Managed host URL{shown} needs an http:// or https:// scheme."
         )
     if not parts.hostname:
-        raise ValueError(f"Managed host URL {raw!r} names no host.")
+        raise ValueError(f"Managed host URL{shown} names no host.")
     try:
         # Reading the property is the check: urlsplit keeps the netloc verbatim
         # and only parses the port when asked for it.
         parts.port
     except ValueError as exc:
-        raise ValueError(
-            f"Managed host URL {raw!r} has an invalid port: {exc}."
-        ) from exc
+        # The port text can hold a password when a '/' ends the authority
+        # before the '@'.
+        detail = "" if hidden else f": {exc}"
+        raise ValueError(f"Managed host URL{shown} has an invalid port{detail}.") from (
+            None if hidden else exc
+        )
     if parts.scheme == "http" and not is_loopback_host(parts.hostname):
         key = _host_port_key(parts)
         if not (allow_insecure_host or "").strip():
             raise ValueError(
-                f"Managed host URL {raw!r} uses plain http:// for a non-loopback "
+                f"Managed host URL{shown} uses plain http:// for a non-loopback "
                 "host; use https://, or opt in this one host with "
-                f"'potpie host set {raw} --allow-insecure' "
+                f"'potpie host set {'<url>' if hidden else raw} --allow-insecure' "
                 f"({ALLOW_INSECURE_HOST_ENV}={key} for {MANAGED_URL_ENV})."
             )
         allowed = normalize_insecure_host(str(allow_insecure_host))
         if allowed != key:
             raise ValueError(
-                f"Managed host URL {raw!r} uses plain http://, and the insecure "
+                f"Managed host URL{shown} uses plain http://, and the insecure "
                 f"opt-in names {allowed!r}, not {key!r}."
             )
     return raw.rstrip("/")
@@ -526,11 +562,26 @@ def _env_managed_token(base_url: str) -> tuple[str | None, str | None]:
     stored_url = str(stored.get("managed_url") or "").strip()
     if _address_key(stored_url) == _address_key(base_url):
         return token, None
+    # The registry can be hand-edited, so only the stored address's origin
+    # is named: userinfo, path and query may all carry a secret.
+    owner = _safe_origin(stored_url) if stored_url else "no stored address"
     return None, (
         f"{MANAGED_URL_ENV}={base_url} is set with no {MANAGED_TOKEN_ENV}, and "
-        f"the stored token belongs to {stored_url or 'no stored address'} rather "
-        f"than to that host. Set {MANAGED_TOKEN_ENV} to the key that host expects"
+        f"the stored token belongs to {owner} rather than to that host. "
+        f"Set {MANAGED_TOKEN_ENV} to the key that host expects"
     )
+
+
+def _safe_origin(url: str) -> str:
+    """``scheme://host[:port]`` of an unvalidated URL, or a neutral phrase."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return "another address"
+    if "@" in parts.netloc or not parts.scheme or not parts.hostname:
+        return "another address"
+    return f"{parts.scheme}://{parts.hostname}" + (f":{port}" if port else "")
 
 
 def _address_key(value: str) -> str:
@@ -563,7 +614,9 @@ def managed_endpoint_problem() -> str | None:
 
     ``None`` covers both "usable" and "not configured".
     """
-    return _resolve_managed()[1]
+    problem = _resolve_managed()[1]
+    # Problems quote the configured URL back, and it may carry a password.
+    return redact_secrets(problem) if problem else None
 
 
 def managed_unconfigured_refusal() -> tuple[str, str]:

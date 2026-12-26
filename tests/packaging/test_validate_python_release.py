@@ -25,6 +25,7 @@ def test_all_release_accepts_matching_dependency_chain(
     tmp_path,
 ) -> None:
     packages = {
+        "parsing": package("parsing", "potpie-parsing", "0.1.0"),
         "context-engine": package("context-engine", "potpie-context-engine", "0.2.0"),
         "potpie": package("potpie", "potpie", "2.1.0"),
     }
@@ -37,7 +38,11 @@ def test_all_release_accepts_matching_dependency_chain(
     monkeypatch.setattr(
         release,
         "package_requirement",
-        lambda *_args: release.Requirement("potpie-context-engine[all]==0.2.0"),
+        lambda _key, dependency: release.Requirement(
+            "potpie-parsing>=0.1,<0.2"
+            if dependency == release.PARSER_NAME
+            else "potpie-context-engine[all]==0.2.0"
+        ),
     )
     monkeypatch.setattr(
         release,
@@ -45,6 +50,18 @@ def test_all_release_accepts_matching_dependency_chain(
         lambda name, _version: name == release.NATIVE_FALKORDBLITE_NAME,
     )
     _pypi_native_files(monkeypatch, _native_wheels())
+    native_files = release.package_release_files
+    monkeypatch.setattr(
+        release,
+        "package_release_files",
+        lambda name, version: (
+            pytest.fail(
+                "all release publishing parsing must not require parser wheels on PyPI"
+            )
+            if name == release.PARSER_NAME
+            else native_files(name, version)
+        ),
+    )
     monkeypatch.setattr(
         release.subprocess,
         "run",
@@ -69,11 +86,40 @@ def test_all_release_accepts_matching_dependency_chain(
     assert set(metadata["packages"]) == {
         "potpie",
         "potpie-context-engine",
+        "potpie-parsing",
     }
     assert metadata["release_tags"] == {
         "potpie": "potpie-v2.1.0",
         "potpie-context-engine": "potpie-context-engine-v0.2.0",
+        "potpie-parsing": "potpie-parsing-v0.1.0",
     }
+
+
+def _parser_wheels():
+    return [
+        {
+            "filename": f"potpie_parsing-0.1.0-cp312-abi3-{platform}.whl",
+            "packagetype": "bdist_wheel",
+            "requires_python": ">=3.12,<3.15",
+        }
+        for platform in (
+            "manylinux_2_28_x86_64",
+            "manylinux_2_28_aarch64",
+            "macosx_11_0_arm64",
+            "macosx_10_12_x86_64",
+            "win_amd64",
+            "win_arm64",
+        )
+    ]
+
+
+def test_parser_release_gate_covers_every_platform_and_python():
+    files = _parser_wheels()
+    assert release.parser_wheel_gaps("0.1.0", files) == []
+    files[-1]["yanked"] = True
+    assert release.parser_wheel_gaps("0.1.0", files) == [
+        f"windows-arm64/CPython 3.{minor}" for minor in (12, 13, 14)
+    ]
 
 
 def test_potpie_only_publish_requires_engine_on_pypi(
@@ -581,11 +627,107 @@ def test_release_rejects_commit_not_reachable_from_default_branch(
     assert "not reachable from origin/main" in capsys.readouterr().err
 
 
+def test_all_release_checks_preexisting_parser_wheels_and_allows_beta_consumers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    packages = {
+        "parsing": package("parsing", "potpie-parsing", "0.1.0"),
+        "context-engine": package("context-engine", "potpie-context-engine", "0.3.0b1"),
+        "potpie": package("potpie", "potpie", "2.2.0b1"),
+    }
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(release, "pyproject_package", packages.__getitem__)
+    monkeypatch.setattr(
+        release,
+        "package_requirement",
+        lambda _key, dependency: release.Requirement(
+            "potpie-parsing>=0.1,<0.2"
+            if dependency == release.PARSER_NAME
+            else "potpie-context-engine[all]==0.3.0b1"
+        ),
+    )
+    monkeypatch.setattr(release, "validate_release_source", lambda: None)
+    monkeypatch.setattr(
+        release,
+        "package_version_exists",
+        lambda name, _version: name == release.PARSER_NAME,
+    )
+    _native_dependency(monkeypatch, "falkordblite>=0.13.1")
+    monkeypatch.setattr(
+        release,
+        "package_release_files",
+        lambda name, _version: _parser_wheels() if name == release.PARSER_NAME else [],
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "validate_python_release.py",
+            "--release-scope",
+            "all",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert release.main() == 0
+    metadata = json.loads((tmp_path / "release-metadata.json").read_text())
+    assert metadata["channel"] == "beta"
+    assert metadata["preexisting_packages"] == ["potpie-parsing"]
+    github_output = output.read_text()
+    assert "parsing_preexisting=true" in github_output
+    assert "parsing_tag=potpie-parsing-v0.1.0" in github_output
+
+
+def test_all_release_rejects_incomplete_preexisting_parser_wheels(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    packages = {
+        "parsing": package("parsing", "potpie-parsing", "0.1.0"),
+    }
+    monkeypatch.setattr(release, "pyproject_package", packages.__getitem__)
+    monkeypatch.setattr(
+        release,
+        "package_requirement",
+        lambda _key, _dependency: release.Requirement("potpie-parsing>=0.1,<0.2"),
+    )
+    monkeypatch.setattr(
+        release,
+        "package_release_files",
+        lambda _name, _version: _parser_wheels()[:-1],
+    )
+
+    with pytest.raises(SystemExit):
+        release.validate_parser_dependency(
+            {"parsing", "context-engine", "potpie"},
+            {release.PARSER_NAME},
+        )
+
+    assert "publish potpie-parsing==0.1.0 first" in capsys.readouterr().err
+
+
+def test_parsing_only_release_rejects_preexisting_version(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    selected = [package("parsing", "potpie-parsing", "0.1.1")]
+    monkeypatch.setattr(release, "package_version_exists", lambda *_args: True)
+
+    with pytest.raises(SystemExit):
+        release.validate_index_availability("parsing", selected)
+
+    assert "potpie-parsing==0.1.1 already exists on pypi" in capsys.readouterr().err
+
+
 def test_github_outputs_include_package_specific_tags(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
     packages = {
+        "parsing": package("parsing", "potpie-parsing", "0.1.1"),
         "context-engine": package("context-engine", "potpie-context-engine", "0.2.0"),
         "potpie": package("potpie", "potpie", "2.1.0"),
     }
@@ -595,9 +737,13 @@ def test_github_outputs_include_package_specific_tags(
 
     release.emit_github_outputs("all", packages, "0.2.0", metadata, set())
 
-    assert "context_engine_tag=potpie-context-engine-v0.2.0" in output.read_text()
-    assert "potpie_tag=potpie-v2.1.0" in output.read_text()
-    assert "context_engine_preexisting=false" in output.read_text()
+    rendered = output.read_text()
+    assert "parsing_version=0.1.1" in rendered
+    assert "parsing_tag=potpie-parsing-v0.1.1" in rendered
+    assert "parsing_preexisting=false" in rendered
+    assert "context_engine_tag=potpie-context-engine-v0.2.0" in rendered
+    assert "potpie_tag=potpie-v2.1.0" in rendered
+    assert "context_engine_preexisting=false" in rendered
 
 
 def test_github_outputs_mark_preexisting_context_engine(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import platform
 import sys
 from types import SimpleNamespace
 from typing import Union
@@ -45,13 +46,19 @@ runner = CliRunner()
 
 
 @pytest.mark.parametrize(
-    ("platform_name", "backend"),
-    [("win32", "ladybug"), ("darwin", "falkordb_lite"), ("linux", "falkordb_lite")],
+    ("platform_name", "machine", "backend"),
+    [
+        ("win32", "AMD64", "ladybug"),
+        ("darwin", "x86_64", "ladybug"),
+        ("darwin", "arm64", "falkordb_lite"),
+        ("linux", "x86_64", "falkordb_lite"),
+    ],
 )
 def test_setup_plan_defaults_to_platform_backend(
-    monkeypatch, platform_name, backend
+    monkeypatch, platform_name, machine, backend
 ) -> None:
     monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
     assert SetupPlan().backend == backend
 
 
@@ -155,6 +162,7 @@ def _configure_status_host(mock_host: MagicMock, report: StatusReport) -> None:
         counts=counts,
     )
     mock_host.skills.nudge.return_value = report.skills
+    mock_host.daemon.status.return_value = {"up": report.daemon_up}
     mock_host.graph_workbench.quality.return_value = _quality_summary()
 
 
@@ -404,8 +412,53 @@ def test_status_non_default_pot_triggers_host_path(
 
     assert result.exit_code == 0, result.stdout
     assert called == []
-    assert "daemon=up" in result.stdout
+    assert "daemon=down" in result.stdout
     mock_host.graph.data_plane_status.assert_called_once_with("custom-pot")
+
+
+def test_status_names_the_pot_it_reports_on_not_the_active_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = StatusReport(
+        pot_id="pot-shop",
+        profile="local",
+        daemon_up=True,
+        active_pot="personal",
+        backend_ready=True,
+    )
+    mock_host = MagicMock()
+    _configure_status_host(mock_host, report)
+    mock_host.pots.list_pots.return_value = [
+        PotInfo(pot_id="pot-personal", name="personal", active=True),
+        PotInfo(pot_id="pot-shop", name="shop"),
+    ]
+    _common.set_runtime(mock_host)
+    # The current repo is linked to `shop`, so status reports on it.
+    monkeypatch.setattr(bootstrap, "resolve_pot_id", lambda _host, pot: "pot-shop")
+
+    result = runner.invoke(cli_main.app, ["--json", "status"])
+
+    assert result.exit_code == 0, result.stdout
+    assert json.loads(result.stdout)["active_pot"] == "shop"
+
+
+def test_status_reports_daemon_down_when_its_lock_file_is_unreadable() -> None:
+    report = StatusReport(
+        pot_id="pot-shop",
+        profile="local",
+        daemon_up=True,
+        active_pot="shop",
+        backend_ready=True,
+    )
+    mock_host = MagicMock()
+    _configure_status_host(mock_host, report)
+    mock_host.daemon.status.side_effect = PermissionError("start lock")
+    _common.set_runtime(mock_host)
+
+    result = runner.invoke(cli_main.app, ["--json", "status"])
+
+    assert result.exit_code == 0, result.stdout
+    assert json.loads(result.stdout)["daemon_up"] is False
 
 
 def test_status_host_json_output(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -529,12 +582,17 @@ def test_setup_dry_run_preview(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda **_k: False,
     )
     monkeypatch.setattr(bootstrap, "sentry_metrics_runtime", metrics, raising=False)
+    migrated = []
+    monkeypatch.setattr(
+        bootstrap, "_migrate_home_before_setup", lambda: migrated.append(True)
+    )
 
     result = runner.invoke(cli_main.app, ["setup", "--dry-run"])
 
     assert result.exit_code == 0, result.stdout
     mock_host.setup.preview.assert_called_once()
     mock_host.setup.run.assert_not_called()
+    assert migrated == []  # a preview never upgrades or backs up the home
     assert "config" in result.stdout or "steps" in result.stdout
     assert metrics.calls == [
         _MetricCall(

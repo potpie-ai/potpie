@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from pathlib import Path
 
-from potpie_context_engine.domain.git_probe import run_git_probe
+from potpie_context_engine.core.repository_identity import (
+    normalize_repo_ref,
+    repo_ref_spellings,
+    repo_url_locator,
+)
+from potpie_context_engine.domain.git_probe import run_git_probe, run_git_probe_bytes
 
 
 def resolve_repo_location(location: str) -> str:
@@ -18,26 +25,14 @@ def resolve_repo_location(location: str) -> str:
     raw = (location or "").strip()
     if raw.lower() in (".", "current"):
         cwd = Path.cwd().resolve()
-        remote = current_git_remote(cwd)
-        return remote or str(cwd)
+        # An origin with an explicit port keeps its scheme: the bare
+        # ``host:443/o/r`` key of ``ssh://host:443/o/r`` is also the older
+        # spelling of ``https://host:443/o/r`` and would match that clone.
+        origin = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+        return repo_url_locator(origin) or current_git_remote(cwd) or str(cwd)
     if raw.startswith((".", "~")):
         return str(Path(raw).expanduser().resolve(strict=False))
     return raw
-
-
-def repo_identity_key(value: str) -> str | None:
-    """Stable local key for matching repo sources/defaults.
-
-    Git remotes are normalized to ``host/owner/repo`` and lower-cased. Paths are
-    resolved but keep their original casing because filesystem semantics vary.
-    """
-
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    if raw.startswith((".", "~")) or Path(raw).is_absolute():
-        return str(Path(raw).expanduser().resolve(strict=False))
-    return normalize_repo_ref(raw)
 
 
 def current_repo_identity(cwd: Path) -> str | None:
@@ -59,35 +54,74 @@ def current_git_remote(cwd: Path) -> str | None:
     return normalize_repo_ref(remote)
 
 
-def normalize_repo_ref(value: str) -> str | None:
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    if raw.endswith(".git"):
-        raw = raw[:-4]
-    if raw.startswith("git@") and ":" in raw:
-        host, path = raw[4:].split(":", 1)
-        return f"{host}/{path}".strip("/").lower()
-    if "://" in raw:
-        from urllib.parse import urlparse
+def current_git_remote_spellings(cwd: Path) -> tuple[str, ...]:
+    """Every key the ``origin`` remote at ``cwd`` was stored under, newest first.
 
-        parsed = urlparse(raw)
-        host = parsed.hostname or ""
-        try:
-            port = parsed.port
-        except ValueError:
-            port = None
-        if port:
-            host = f"{host}:{port}"
-        if host and parsed.path:
-            return f"{host}/{parsed.path.strip('/')}".lower()
-    return raw.strip("/").lower()
+    The scheme is known here, so an ``https://host:443/...`` origin also
+    matches the ``host:443/...`` defaults and sources older versions stored.
+    """
+
+    remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+    return repo_ref_spellings(remote) if remote else ()
+
+
+def current_git_remote_locator(cwd: Path) -> str | None:
+    """The ``origin`` URL without credentials, only when it spells out its
+    scheme's default port (so it has an older ``host:port`` spelling)."""
+
+    remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+    if not remote or len(repo_ref_spellings(remote)) < 2:
+        return None
+    return repo_url_locator(remote)
+
+
+def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
+    """Return an origin reference tied to the bytes the native parser read."""
+    if parsed_sha256 is None:
+        return None
+    source = source.absolute()
+    origin = run_git_probe(["remote", "get-url", "origin"], cwd=source.parent)
+    if not origin or not origin.startswith(
+        ("https://", "http://", "ssh://", "git://", "git@")
+    ):
+        return None
+    try:
+        remote = normalize_repo_ref(origin)
+    except ValueError:
+        return None
+    if not remote or any(char in remote for char in ("@", "?", "#", "\n", "\r")):
+        return None
+    directory = run_git_probe(["rev-parse", "--show-toplevel"], cwd=source.parent)
+    if not directory:
+        return None
+    root = Path(directory)
+    try:
+        relative = source.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+    commit = run_git_probe(["rev-parse", "--verify", "HEAD"], cwd=root)
+    if commit and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+        blob_ref = f"{commit}:{relative}"
+        size = run_git_probe(["cat-file", "-s", blob_ref], cwd=root)
+        if (
+            size
+            and size.isdecimal()
+            and len(size) < 12
+            and int(size) <= 64 * 1024 * 1024
+        ):
+            blob = run_git_probe_bytes(
+                ["cat-file", "blob", blob_ref], cwd=root, max_bytes=int(size)
+            )
+            if blob is not None and hashlib.sha256(blob).hexdigest() == parsed_sha256:
+                return f"{remote}@{commit}:{relative}"
+    return f"{remote}@worktree:{relative}"
 
 
 __all__ = [
     "current_git_remote",
+    "current_git_remote_locator",
+    "current_git_remote_spellings",
     "current_repo_identity",
-    "normalize_repo_ref",
-    "repo_identity_key",
+    "document_source_ref",
     "resolve_repo_location",
 ]

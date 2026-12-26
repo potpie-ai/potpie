@@ -13,6 +13,8 @@ that way, so the kit's import surface is shown to be sufficient.
 
 from __future__ import annotations
 
+import uuid
+
 import asyncio
 import json
 from collections.abc import Callable, Iterable, Mapping
@@ -61,6 +63,7 @@ from potpie.runtime.hosting import (
     ServiceResourceComposer,
     SourceInfo,
     SourceListResult,
+    SourceRemoveResult,
     Success,
     TypedOperationHandler,
     WhoamiResult,
@@ -321,7 +324,8 @@ class ReferenceHostHandler:
     def _source_add(self, request, actor_id, context):
         rows = self._state.sources.setdefault(context.value, [])
         source = SourceInfo(
-            source_id=f"src_{len(rows) + 1}",
+            # Never reused, so removing one source never names another.
+            source_id=f"src_{uuid.uuid4().hex[:8]}",
             kind=request.kind,
             name=request.name or request.location,
             location=request.location,
@@ -329,6 +333,13 @@ class ReferenceHostHandler:
         )
         rows.append(source)
         return source
+
+    def _source_remove(self, request, actor_id, context):
+        rows = self._state.sources.get(context.value, [])
+        self._state.sources[context.value] = [
+            row for row in rows if row.source_id != request.source_id
+        ]
+        return SourceRemoveResult(removed=request.source_id)
 
     def _whoami(self, request, actor_id, context):
         return WhoamiResult(subject=actor_id, mode="api_key", detail=HOST_ID)
@@ -519,12 +530,12 @@ class ReferenceHost:
         from potpie_context_engine.adapters.outbound.graph.inbox_stores.local_json import (
             LocalJsonGraphInboxStore,
         )
-        from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-            LocalJsonGraphPlanStore,
+        from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+            LocalSqliteGraphPlanStore,
         )
 
         state = ReferenceState()
-        plan_store: Any = LocalJsonGraphPlanStore(home=home)
+        plan_store: Any = LocalSqliteGraphPlanStore(home=home)
         inbox_store: Any = LocalJsonGraphInboxStore(home=home)
         if async_stores:
             plan_store = AsyncOnlyStore(plan_store)

@@ -8,8 +8,8 @@ from potpie_context_engine.core.runtime import build_graph_runtime
 from potpie_context_engine.core.ports.graph_service import GraphReadRequest
 from potpie_context_engine.core.protocols import protocol_entity
 
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.api import protocols_definition
 
@@ -63,7 +63,7 @@ def seeded_runtime(tmp_path, backend, *, pot_id="protocol-test"):
     )
     runtime = build_graph_runtime(
         backend=backend,
-        plan_store=LocalJsonGraphPlanStore(home=tmp_path),
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path),
         definition=protocols_definition(),
         resource_store=store,
     )

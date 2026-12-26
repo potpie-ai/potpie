@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from potpie_context_engine.core.graph_journal import (
+    CommitReceipt,
     JournalError,
     RollbackPreview,
     RollbackRequest,
@@ -23,6 +24,7 @@ from potpie_context_engine.core.graph_journal import (
 from potpie_context_engine.core.journal_fields import capture_changes
 from potpie_context_engine.core.journal_history import (
     CommitFilters,
+    Redact,
     commit_header,
     list_history,
     rebuild_history,
@@ -33,6 +35,15 @@ from potpie_context_engine.core.ports.graph.preview_store import (
     RollbackPreviewStorePort,
 )
 
+
+from potpie_context_engine.core.ports.claim_query import AllowedSources, ClaimQueryPort
+from potpie_context_engine.core.ports.graph.plan_store import GraphPlanStorePort
+from potpie_context_engine.core.repository_visibility import (
+    allowed_for_read,
+    plan_hidden,
+    visible_receipt,
+    visible_restore,
+)
 
 #: Access levels the commit service asks a host's ``authorize`` callback for.
 COMMIT_ACCESS_LEVELS = frozenset({"read", "write", "admin"})
@@ -65,6 +76,20 @@ def failure(code: str, message: str) -> dict[str, Any]:
     }
 
 
+#: Allowed clock difference between a plan's creation and its commit.
+_CLOCK_SKEW = timedelta(minutes=5)
+#: The most plans one history read loads by time to match commits to them.
+_MAX_PLAN_WINDOW_ROWS = 256
+
+
+def _bridged():
+    """Redaction reads the plan and claim stores from worker threads; a
+    host's store may be async-only, so those threads use this loop."""
+    from potpie_context_engine.core.runtime import bridged_to_running_loop
+
+    return bridged_to_running_loop()
+
+
 class GraphCommitService:
     def __init__(
         self,
@@ -76,7 +101,15 @@ class GraphCommitService:
         actor: Callable[[], str],
         authorize: Callable[[str, str], Awaitable[object]],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        claim_query: ClaimQueryPort | None = None,
+        allowed_sources: Callable[[str], AllowedSources | None] | None = None,
+        plan_store: GraphPlanStorePort | None = None,
+        plan_ttl: timedelta = timedelta(hours=1),
     ):
+        self.claim_query = claim_query
+        self.plan_store = plan_store
+        self.plan_ttl = plan_ttl
+        self.allowed_sources = allowed_sources
         self.journal = journal
         self.mirror = mirror
         self.previews = previews
@@ -84,6 +117,74 @@ class GraphCommitService:
         self.actor = actor
         self.authorize = authorize
         self.clock = clock
+
+    def _redact(self, pot_id: str) -> Redact | None:
+        """History leaves out changes to elements hidden for this read.
+
+        A commit made for a source the read does not allow shows nothing,
+        whatever else knows the elements it changed. Its source is the one
+        stored on the plan it applied; a commit is identified by that plan's
+        mutation.
+        """
+        allowed = allowed_for_read(self.allowed_sources, pot_id)
+        if allowed is None or self.claim_query is None:
+            return None
+        claim_query, plan_store = self.claim_query, self.plan_store
+        # A commit applies a plan created at most one plan lifetime earlier,
+        # so plans are read for the time span the commits seen so far cover,
+        # up to a bound on the plans read that way. A commit whose plan is
+        # not among them (a longer-lived plan, one past the bound, or no
+        # plan at all) is looked up alone by its mutation.
+        before = self.plan_ttl + _CLOCK_SKEW
+        sources: dict[str, set[tuple[int | None, str | None]]] = {}
+        covered: list[datetime] = []  # [earliest, latest] read so far
+        window_rows = _MAX_PLAN_WINDOW_ROWS
+
+        def read(**window: Any) -> None:
+            nonlocal window_rows
+            if plan_store is None:
+                return
+            if "mutation_id" not in window:
+                if window_rows <= 0:
+                    return
+                window["limit"] = window_rows
+            found = plan_store.list(pot_id=pot_id, **window)
+            if "mutation_id" not in window:
+                window_rows -= len(found)
+            for plan in found:
+                if plan.mutation_id:
+                    sources.setdefault(plan.mutation_id, set()).add(
+                        (plan.source_id, plan.source_repository)
+                    )
+
+        def redact(receipt: CommitReceipt) -> CommitReceipt | None:
+            # A revert or rollback applies no plan; the engine alone sets these.
+            if receipt.reverts_commit_id or receipt.rollback_target_commit_id:
+                return visible_receipt(
+                    receipt, allowed=allowed, query=claim_query, planned=False
+                )
+            since = receipt.committed_at - before
+            until = receipt.committed_at + _CLOCK_SKEW
+            if not covered:
+                covered[:] = [until, until]
+            if until > covered[1]:
+                read(since=covered[1], until=until)
+                covered[1] = until
+            if since < covered[0]:
+                # Pages run newest first, so read one more lifetime back too.
+                read(since=since - before, until=covered[0])
+                covered[0] = since - before
+            if receipt.commit_id not in sources:
+                read(mutation_id=receipt.commit_id)
+                sources.setdefault(receipt.commit_id, set())
+            plans = sources.get(receipt.commit_id, set())
+            if any(plan_hidden(allowed, *source) for source in plans):
+                return None
+            return visible_receipt(
+                receipt, allowed=allowed, query=claim_query, planned=bool(plans)
+            )
+
+        return redact
 
     async def journal_status_async(self, *, pot_id: str):
         await self.authorize(pot_id, "read")
@@ -147,14 +248,16 @@ class GraphCommitService:
                 "Commit history requires a native journal and listing store.",
             )
         try:
-            page = await list_history(
-                self.journal,
-                self.mirror,
-                pot_id=pot_id,
-                cursor=cursor,
-                limit=limit,
-                filters=CommitFilters(actor, origin, logical_key),
-            )
+            with _bridged():
+                page = await list_history(
+                    self.journal,
+                    self.mirror,
+                    pot_id=pot_id,
+                    cursor=cursor,
+                    limit=limit,
+                    filters=CommitFilters(actor, origin, logical_key),
+                    redact=self._redact(pot_id),
+                )
             return {"ok": True, **page}
         except JournalError as exc:
             return failure(
@@ -171,14 +274,16 @@ class GraphCommitService:
                 "unavailable", "This backend does not support the graph journal."
             )
         try:
-            detail = await asyncio.to_thread(
-                receipt_detail,
-                self.journal,
-                pot_id=pot_id,
-                commit_id=commit_id,
-                offset=offset,
-                limit=limit,
-            )
+            with _bridged():
+                detail = await asyncio.to_thread(
+                    receipt_detail,
+                    self.journal,
+                    pot_id=pot_id,
+                    commit_id=commit_id,
+                    offset=offset,
+                    limit=limit,
+                    redact=self._redact(pot_id),
+                )
             return {"ok": True, **detail}
         except JournalError as exc:
             return failure("invalid_detail", str(exc))
@@ -245,7 +350,13 @@ class GraphCommitService:
             )
             state = await asyncio.to_thread(self.journal.journal_state, pot_id)
             # A preview is bounded even when the permitted atomic restore is larger.
-            changes = (*semantic, *audit)
+            # It shows no value a source not allowed may have supplied;
+            # applying it plans the restore again from the journal.
+            changes = visible_restore(
+                (*semantic, *audit),
+                plan.records,
+                allowed=allowed_for_read(self.allowed_sources, pot_id),
+            )
             page = changes[: min(100, state.limits.max_detail_records)]
             result = {
                 "ok": True,
