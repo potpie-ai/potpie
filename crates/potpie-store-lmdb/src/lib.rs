@@ -2118,6 +2118,35 @@ reviews: vec![],
         assert_eq!(replay.revision, Revision(1));
     }
 
+    /// More threads than the 126 readers that LMDB allows by default.
+    #[test]
+    fn many_threads_can_read_one_pot() {
+        const THREADS: usize = 160;
+        let (_dir, store) = temp_store();
+        let db = store.pool.get_or_open(&PotId::from("pot")).unwrap();
+        // Every transaction is still open when the last one begins.
+        let all_read = std::sync::Barrier::new(THREADS);
+        let failed: Vec<_> = std::thread::scope(|threads| {
+            let readers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    threads.spawn(|| {
+                        let read = db.read_txn(|_| {
+                            all_read.wait();
+                            Ok(())
+                        });
+                        if read.is_err() {
+                            all_read.wait();
+                        }
+                        read
+                    })
+                })
+                .collect();
+            let read = readers.into_iter().map(|reader| reader.join().unwrap());
+            read.filter_map(Result::err).collect()
+        });
+        assert!(failed.is_empty(), "{} failed: {}", failed.len(), failed[0]);
+    }
+
     #[test]
     fn lru_eviction_and_bulk_sync_across_many_pots() {
         let dir = TempDir::new().unwrap();
