@@ -335,6 +335,9 @@ pub fn entity_key_prefix(key: &str) -> Option<&str> {
     Some(&k[..bytes.len()])
 }
 
+/// The longest name that every store can use as a key (`MUT-9`). LMDB sets it.
+pub const MAX_NAME_BYTES: usize = 511;
+
 /// ID-7: The key an entity is stored under, in lowercase and with `_` for each
 /// run of whitespace.
 pub fn canonical_entity_key(key: &str) -> String {

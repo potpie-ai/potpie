@@ -56,6 +56,7 @@ Timestamps are represented as UTC epoch microseconds (`UtcMicros(i64)`), avoidin
 - **MUT-6 (Every Problem at Once):** A check names every problem of every operation, with its position in the request. An error refuses the whole request. A warning never does.
 - **MUT-7 (Engine Properties):** A caller cannot write a property that the engine manages: identities, provenance, and the state of an entity type that has states. A state changes only by `transition_state`, along the transitions of the contract.
 - **MUT-8 (Events Are Claims):** An event gives one claim for its actor and one for each target and mention. A merge and a change of state each give one claim, which keeps their reason, and mark the entity itself. A correction ends only the claims that fit its environment, subgraph and source. If it names a predicate, it must fit exactly one open claim or give the record IDs.
+- **MUT-9 (Names Fit):** An entity key in its stored form, an environment and a subgraph have at most 511 bytes, because the local store uses them as LMDB keys. A longer one is refused as `name_too_long` before a plan is stored, whatever the store. A store that gets such a name another way, as from a snapshot, refuses the whole write as a validation error.
 
 ## 5. Uniform Ranker & Weighted RRF (`potpie_core::ranking`)
 
@@ -108,6 +109,7 @@ Kani proves INB-1 to INB-3 on `refuse_change`, which every store calls. The stor
 - **REC-2 (Checked Details):** `fix`, `bug_pattern`, `preference`, `policy`, `decision` and `verification` check their details before anything is written. The other nine types store the summary only.
 - **REC-3 (Same Operations):** The operations equal the reference's, field by field. Entity keys come from the content and never from a clock or a random value, so a retry names the same entities. The entities and claims that they write are equal too.
 - **REC-4 (Occurrences):** Two bugs with one summary are two entities if their target, scope or source refs differ. The order and the repetition of source refs do not matter.
+- **REC-5 (Long Texts):** If the slug of a text would make an entity key longer than 511 bytes, the key has the first 48 characters of the slug and 16 hex digits of the SHA-256 over all of it. A shorter key stays as REC-3 says. The reference has no such limit.
 
 `tests/contracts/record_cases.json` holds inputs with the reference's operations and writes. A Python test keeps the answers true, and a Rust test reads the same file. The rules build strings and JSON, which Kani cannot bound usefully, so random comparison with the reference covers them instead of a proof.
 
@@ -239,9 +241,10 @@ Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
 - **PLN-6 (Final):** A plan that ended never changes its status again, with one exception. If a reset, a revert or a rollback took back what a committed plan wrote, the plan is `undone`. Whoever meets it next marks it, and it never lands again. A claim that the plan made tells this, because only an undo removes a claim. For a plan that made none, the commits after it in the journal tell it. A later write that replaced or ended what the plan wrote is no undo.
 - **PLN-7 (One Request, One Key):** An idempotency key finds the plan of the first request, before anything is settled again. Another request with that key is refused. A plan that ended as `conflict`, `expired` or `undone` gives its key to the next plan of the same request (`IdempotencyKeyV2.tla`). A request that is refused stores no plan, so its key stays free.
 
-- **PLN-8 (Unknown Outcome):** If the store fails during a write and the receipt is not there, the answer is `write_outcome_unknown` with the plan ID and the retry posture `unknown`. The write can still have landed. Nobody sends the request again. A commit of the same plan is the safe way on, because it lands at most once. If the receipt is there, the write has landed, and a later failure to update the plan does not turn it into an error. Every other write that fails inside a store has an unknown outcome too.
+- **PLN-8 (Unknown Outcome):** If the store fails during a write and the receipt is not there, the answer is `write_outcome_unknown` with the plan ID and the retry posture `unknown`. The write can still have landed. Nobody sends the request again. A commit of the same plan is the safe way on, because it lands at most once. If the receipt is there, the write has landed, and a later failure to update the plan does not turn it into an error. Every other write that fails inside a store has an unknown outcome too. A store that refuses a write has not failed (PLN-11).
 - **PLN-9 (Grants of Now):** The grants of the caller who commits decide, and not those of whoever proposed. A plan that this caller may not see (VIS-6) does not exist for them.
 - **PLN-10 (Approved Content):** The plan names the fingerprint of its frozen change. A change that does not have it is never written, so an approval always means the content that was approved.
+- **PLN-11 (Refused by the Store):** A validation or lifecycle error of the store means that nothing was written, now or earlier, because the store looks for the receipt first. The caller gets that error, and the plan ends as `conflict`, which frees its key.
 
 `mutate` and `record` plan again, up to three times, if another write comes first. They store their plan as started, which saves one transaction.
 

@@ -470,7 +470,7 @@ pub fn map_heed_err(err: heed::Error) -> StoreError {
 }
 
 /// LMDB refuses an empty key and a longer one, so none is stored.
-const MAX_KEY_BYTES: usize = 511;
+const MAX_KEY_BYTES: usize = potpie_core::identity::MAX_NAME_BYTES;
 
 pub fn is_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_BYTES
