@@ -55,6 +55,8 @@ class ReadRequest:
     direction: str | None = None  # "out" | "in" | "both"
     # Local checkouts the ``code`` family may read, chosen by the host.
     code_roots: tuple[str, ...] = ()
+    timeline_verb_classes: frozenset[str] = frozenset()
+    scan_all_timeline_candidates: bool = False
 
 
 @dataclass(frozen=True, slots=True)

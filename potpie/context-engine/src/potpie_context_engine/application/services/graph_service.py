@@ -218,6 +218,8 @@ class DefaultGraphService:
             freshness_preference=request.freshness_preference,
             include_invalidated=request.include_invalidated,
             code_roots=tuple(request.code_roots),
+            timeline_verb_classes=request.timeline_verb_classes,
+            scan_all_timeline_candidates=request.scan_all_timeline_candidates,
             metadata={
                 "mode": request.mode,
                 "source_policy": request.source_policy,

@@ -962,7 +962,10 @@ def create_context_router(
         ),
         window: str | None = Query(
             "14d",
-            description="Relative lookback: e.g. '24h', '7d', '14d', '90d'. Ignored when 'since' is set.",
+            description=(
+                "Relative lookback (e.g. '24h' or '14d') ending at 'until' or now. "
+                "Ignored when 'since' is set."
+            ),
         ),
         since: datetime | None = Query(
             None,
@@ -993,15 +996,21 @@ def create_context_router(
                 status_code=503,
                 detail="Canonical graph service is not configured.",
             )
-        # An explicit `since` wins; otherwise derive it from the relative
-        # `window`. valid_at is compared as a UTC ISO string downstream, so
-        # anchor the derived bound to UTC.
+        if since is not None and since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        if until is not None and until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+
         resolved_since = since
         if resolved_since is None:
-            delta = _parse_window(window)
-            if delta is not None:
-                resolved_since = datetime.now(timezone.utc) - delta
-
+            try:
+                delta = _parse_window(window)
+                if delta is not None:
+                    resolved_since = (until or datetime.now(timezone.utc)) - delta
+            except (OverflowError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422, detail="window is out of range"
+                ) from exc
         envelope = container.graph.resolve(
             ResolveRequest(
                 pot_id=pot_id,
@@ -1014,24 +1023,26 @@ def create_context_router(
                 include_invalidated=include_invalidated,
                 max_items=limit,
                 metadata={"http_timeline": True},
+                timeline_verb_classes=frozenset(
+                    value.strip().lower()
+                    for value in (verb_class or [])
+                    if value.strip()
+                ),
+                scan_all_timeline_candidates=until is not None,
             )
         )
         envelope_payload = envelope.to_dict()
 
-        wanted = {v.strip().lower() for v in (verb_class or []) if v and v.strip()}
         items: list[dict[str, Any]] = []
         for entry in envelope_payload.get("items", []):
             payload = entry.get("payload") or {}
-            kind = payload.get("verb_class")
-            if wanted and (kind or "").lower() not in wanted:
-                continue
             items.append(
                 {
                     "id": entry.get("candidate_key"),
                     "activity_key": payload.get("activity_key")
                     or payload.get("subject_key"),
                     "timestamp": payload.get("valid_at"),
-                    "verb_class": kind,
+                    "verb_class": payload.get("verb_class"),
                     "title": payload.get("fact"),
                     "predicate": payload.get("predicate"),
                     "subject_key": payload.get("subject_key"),
