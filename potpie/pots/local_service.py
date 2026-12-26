@@ -186,9 +186,9 @@ class LocalPotManagementService:
             ),
         )
 
-    def remove_source(self, *, pot_id: str, source_id: str) -> None:
+    def remove_source(self, *, pot_id: str, source_id: str) -> bool:
         pot_id = self._pot_id(pot_id)
-        self.store.remove_source(pot_id=pot_id, source_id=source_id)
+        return self.store.remove_source(pot_id=pot_id, source_id=source_id)
 
     # --- per-pot settings ---------------------------------------------------
     def pot_settings(self, *, pot_id: str) -> dict[str, str]:
