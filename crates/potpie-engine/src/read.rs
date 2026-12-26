@@ -193,6 +193,12 @@ impl Question {
             || self.until.is_some()
     }
 
+    /// The moment that the question is about.
+    fn moment(&self) -> UtcMicros {
+        self.as_of
+            .map_or_else(now_utc_micros, |time| UtcMicros(time.utc_micros()))
+    }
+
     /// Selects every claim that one of the families reads, or nothing.
     pub fn claims(&self) -> Option<ClaimQueryFilter> {
         let mut predicates = Vec::new();
@@ -213,7 +219,7 @@ impl Question {
         predicates.dedup();
         Some(ClaimQueryFilter {
             predicates,
-            active_at: self.as_of.map(|time| UtcMicros(time.utc_micros())),
+            active_at: Some(self.moment()),
             include_invalidated: self.include_invalidated,
             ..Default::default()
         })
@@ -477,9 +483,7 @@ pub(crate) fn answer(
     let context = TaskContext {
         pot_id: pot_id.as_str().to_owned(),
         freshness_preference: question.freshness,
-        now: question
-            .as_of
-            .map_or_else(now_utc_micros, |time| UtcMicros(time.utc_micros())),
+        now: question.moment(),
         query: Some(question.query.clone()).filter(|query| !query.trim().is_empty()),
     };
     let budget = question.max_items;

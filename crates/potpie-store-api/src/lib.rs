@@ -306,10 +306,24 @@ pub struct ClaimQueryFilter {
     pub subject_keys: Vec<String>,
     pub object_keys: Vec<String>,
     pub environment: Option<String>,
+    /// Only claims that hold at this moment. Without it, every claim that
+    /// nothing retracted or superseded, whenever it holds (`CLM-9`).
     pub active_at: Option<UtcMicros>,
+    /// Also claims that `active_at` or its absence would leave out.
     pub include_invalidated: bool,
     pub include_retired: bool,
     pub limit: Option<usize>,
+}
+
+impl ClaimQueryFilter {
+    /// Whether a claim with these times passes (`CLM-9`).
+    pub fn allows(&self, interval: ClaimInterval) -> bool {
+        self.include_invalidated
+            || match self.active_at {
+                Some(at) => interval.is_active_at(at),
+                None => interval.invalid_at.is_none(),
+            }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
