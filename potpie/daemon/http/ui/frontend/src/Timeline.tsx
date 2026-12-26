@@ -2,7 +2,6 @@ import {
   type KeyboardEvent,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react";
 import type { GraphData, GraphNode } from "./types";
@@ -66,21 +65,20 @@ function clickable(onActivate: () => void, label: string) {
 }
 
 export default function Timeline({ data, selectedId, onSelect }: Props) {
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(900);
 
   useEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
+    if (!container) return;
     const measure = () => {
-      const next = el.clientWidth;
+      const next = container.clientWidth;
       setWidth((current) => (current === next ? current : next));
     };
     const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    ro.observe(container);
     measure();
     return () => ro.disconnect();
-  }, []);
+  }, [container]);
 
   const branch = Math.min(260, Math.max(150, width * 0.26));
   const svgW = Math.max(width, 2 * (branch + 220));
@@ -149,7 +147,7 @@ export default function Timeline({ data, selectedId, onSelect }: Props) {
   const spineBot = acts[acts.length - 1].y;
 
   return (
-    <div ref={wrapRef} className="timeline">
+    <div ref={setContainer} className="timeline">
       <svg width={svgW} height={height}>
         {/* central time spine */}
         <line x1={cx} x2={cx} y1={spineTop} y2={spineBot} stroke={UI.link} strokeWidth={2} />
