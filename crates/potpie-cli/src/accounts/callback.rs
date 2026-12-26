@@ -6,24 +6,17 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-/// More than any provider sends.
-const MAX_BODY: usize = 64 * 1024;
-
 /// What a browser sent.
 pub struct Visit {
-    pub method: Method,
     pub path: String,
     pub query: String,
-    /// The value of `X-Potpie-Cli-State`.
-    pub state: Option<String>,
-    pub body: Bytes,
 }
 
 /// What a browser gets back.
@@ -61,11 +54,9 @@ pub async fn listen(
     Err(format!("no free port on {host} ({last})"))
 }
 
-/// Answers visits until `answer` accepts one, or nothing after `limit`. The
-/// page with `origin` may call it from its scripts.
+/// Answers visits until `answer` accepts one, or nothing after `limit`.
 pub async fn wait<T: Send + 'static>(
     listener: TcpListener,
-    origin: Option<String>,
     limit: Duration,
     answer: impl Fn(Visit) -> (Reply, Option<T>) + Send + Sync + 'static,
 ) -> Option<T> {
@@ -78,19 +69,18 @@ pub async fn wait<T: Send + 'static>(
                 continue;
             };
             let (answer, sender) = (answer.clone(), sender.clone());
-            let origin = origin.clone();
             // A browser can open a connection that it never uses.
             tokio::spawn(async move {
                 let (found, mut taken) = mpsc::channel(1);
                 let service = hyper::service::service_fn(move |request| {
-                    let (answer, found, origin) = (answer.clone(), found.clone(), origin.clone());
+                    let (answer, found) = (answer.clone(), found.clone());
                     async move {
-                        let visit = read(request).await;
+                        let visit = read(&request);
                         let (reply, value) = answer(visit);
                         if let Some(value) = value {
                             let _ = found.try_send(value);
                         }
-                        Ok::<_, Infallible>(respond(reply, origin.as_deref()))
+                        Ok::<_, Infallible>(respond(reply))
                     }
                 });
                 let connection = hyper::server::conn::http1::Builder::new()
@@ -112,38 +102,19 @@ pub async fn wait<T: Send + 'static>(
     }
 }
 
-async fn read(request: Request<Incoming>) -> Visit {
-    let state = request.headers().get("x-potpie-cli-state");
-    let state = state.and_then(|value| value.to_str().ok());
-    let state = state.map(str::to_owned);
-    let (method, uri) = (request.method().clone(), request.uri().clone());
-    let body = Limited::new(request.into_body(), MAX_BODY).collect().await;
+fn read(request: &Request<Incoming>) -> Visit {
+    let uri = request.uri();
     Visit {
-        method,
         path: uri.path().to_owned(),
         query: uri.query().unwrap_or_default().to_owned(),
-        state,
-        body: body.map(|body| body.to_bytes()).unwrap_or_default(),
     }
 }
 
-fn respond(reply: Reply, origin: Option<&str>) -> Response<Full<Bytes>> {
-    let mut response = Response::builder()
+fn respond(reply: Reply) -> Response<Full<Bytes>> {
+    Response::builder()
         .status(reply.status)
         .header("content-type", reply.content_type)
-        .header("cache-control", "no-store");
-    if let Some(origin) = origin {
-        response = response
-            .header("access-control-allow-origin", origin)
-            .header("access-control-allow-methods", "POST, OPTIONS")
-            .header(
-                "access-control-allow-headers",
-                "Content-Type, Authorization, X-Potpie-Cli-State",
-            )
-            .header("access-control-allow-private-network", "true")
-            .header("access-control-max-age", "600");
-    }
-    response
+        .header("cache-control", "no-store")
         .body(Full::new(reply.body.into()))
         .unwrap_or_default()
 }

@@ -405,7 +405,9 @@ async fn run(cli: Cli, name: String) -> Result<Answer, ClientError> {
         Commands::Skills { action } => return skills::run(&home, action).map(Answer::from),
         Commands::Telemetry { action } => return telemetry::run(action).map(Answer::from),
         Commands::Account(action) => {
-            return accounts::run(action, cli.json).await.map(Answer::from);
+            return accounts::run(action, &home, cli.json)
+                .await
+                .map(Answer::from);
         }
         command => command,
     };

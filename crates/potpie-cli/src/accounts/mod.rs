@@ -12,6 +12,7 @@ mod potpie;
 pub mod store;
 
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::time::Duration;
 
 use clap::Subcommand;
@@ -20,7 +21,7 @@ use reqwest::{RequestBuilder, Url};
 use serde_json::{json, Map, Value};
 
 use crate::client::ClientError;
-use crate::hosts::is_loopback;
+use crate::hosts::{is_loopback, Registry};
 
 use atlassian::{AtlassianCmd, Product};
 use gitbucket::GitbucketCmd;
@@ -94,7 +95,6 @@ pub struct Services {
     github_api: String,
     linear_api: String,
     atlassian_api: String,
-    google_identity: String,
 }
 
 impl Default for Services {
@@ -104,7 +104,6 @@ impl Default for Services {
             github_api: "https://api.github.com".to_owned(),
             linear_api: "https://api.linear.app".to_owned(),
             atlassian_api: "https://api.atlassian.com".to_owned(),
-            google_identity: "https://identitytoolkit.googleapis.com".to_owned(),
         }
     }
 }
@@ -112,6 +111,8 @@ impl Default for Services {
 /// Where a command finds the accounts and the services.
 pub struct Context {
     pub store: Store,
+    /// The hosts of the Potpie home, where a sign-in links its managed host.
+    hosts: Registry,
     services: Services,
     http: reqwest::Client,
     /// Whether a program reads the answer.
@@ -139,11 +140,17 @@ impl Reply {
 }
 
 impl Context {
-    pub fn new(json: bool) -> Result<Self, ClientError> {
-        Self::with(Store::open(), Services::default(), json)
+    pub fn new(home: &Path, json: bool) -> Result<Self, ClientError> {
+        let hosts = Registry::new(home);
+        Self::with(Store::open(), Services::default(), hosts, json)
     }
 
-    fn with(store: Store, services: Services, json: bool) -> Result<Self, ClientError> {
+    fn with(
+        store: Store,
+        services: Services,
+        hosts: Registry,
+        json: bool,
+    ) -> Result<Self, ClientError> {
         // A redirect could take a token to an address that nobody checked.
         let http = reqwest::Client::builder()
             .timeout(TIMEOUT)
@@ -153,6 +160,7 @@ impl Context {
             .map_err(|e| ClientError::unavailable("transport_error", e.to_string(), None))?;
         Ok(Self {
             store,
+            hosts,
             services,
             http,
             json,
@@ -389,8 +397,8 @@ fn signed_out(service: &str, had_account: bool) -> Value {
     answer
 }
 
-pub async fn run(action: AccountCmd, json: bool) -> Result<Value, ClientError> {
-    let context = &Context::new(json)?;
+pub async fn run(action: AccountCmd, home: &Path, json: bool) -> Result<Value, ClientError> {
+    let context = &Context::new(home, json)?;
     match action {
         AccountCmd::Login(arguments) => potpie::login(context, arguments).await,
         AccountCmd::Logout => potpie::logout(context).await,

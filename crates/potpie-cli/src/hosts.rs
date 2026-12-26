@@ -1,5 +1,5 @@
 //! Which hosts this CLI knows, and which one a command talks to
-//! (HOST-1 to HOST-5 in `spec/rust-port/interfaces.md`).
+//! (HOST-1 to HOST-6 in `spec/rust-port/interfaces.md`).
 //!
 //! `cli_hosts.json` in the home is shared with the Python release. It can hold
 //! the only copy of a key, so nothing here writes over a file it cannot read.
@@ -17,6 +17,15 @@ const REGISTRY_FILE: &str = "cli_hosts.json";
 pub const URL_ENV: &str = "POTPIE_MANAGED_URL";
 const TOKEN_ENV: &str = "POTPIE_MANAGED_TOKEN";
 const INSECURE_ENV: &str = "POTPIE_ALLOW_INSECURE_HOST";
+/// `managed_source` of a host that `potpie login` linked. A host without it
+/// was set by hand, and a sign-in never replaces it.
+const LOGIN_SOURCE: &str = "login";
+const MANAGED_FIELDS: [&str; 4] = [
+    "managed_url",
+    "managed_token",
+    "managed_allow_insecure_host",
+    "managed_source",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Origin {
@@ -58,6 +67,9 @@ pub struct ManagedHost {
     pub token: String,
     /// The `host[:port]` for which the user accepted plain HTTP.
     pub allow_insecure_host: Option<String>,
+    /// Whether `potpie login` linked it, so that a refused key means signing in
+    /// again.
+    pub signed_in: bool,
 }
 
 /// The key must not reach a log or a test failure.
@@ -66,6 +78,7 @@ impl std::fmt::Debug for ManagedHost {
         f.debug_struct("ManagedHost")
             .field("base_url", &self.base_url)
             .field("allow_insecure_host", &self.allow_insecure_host)
+            .field("signed_in", &self.signed_in)
             .finish_non_exhaustive()
     }
 }
@@ -86,6 +99,7 @@ impl ManagedHost {
             allow_insecure_host: insecure_key(&parsed),
             base_url,
             token,
+            signed_in: false,
         })
     }
 
@@ -240,7 +254,7 @@ impl Registry {
 
     /// What wins over a stored address. An address that cannot be used can hold
     /// a key, so only its variable is named.
-    fn shadow(&self) -> Option<&str> {
+    pub fn shadow(&self) -> Option<&str> {
         let url = self.environment_url()?;
         let opt_in = self.environment.opt_in.as_deref();
         Some(check_url(url, opt_in).map_or(URL_ENV, |_| url))
@@ -299,6 +313,8 @@ impl Registry {
             }
             let opt_in = text(&state, "managed_allow_insecure_host");
             let host = ManagedHost::new(url, text(&state, "managed_token"), Some(opt_in));
+            let signed_in = text(&state, "managed_source") == LOGIN_SOURCE;
+            let host = host.map(|host| ManagedHost { signed_in, ..host });
             return Ok(named(host, &self.path.display().to_string()));
         };
         let opt_in = self.environment.opt_in.as_deref();
@@ -375,17 +391,39 @@ impl Registry {
         Ok(!text(&self.read()?, "managed_token").is_empty())
     }
 
-    /// The address, the key and the opt-in change together.
+    /// The address, the key and the opt-in change together. A host stored
+    /// here is one set by hand.
     pub fn save_managed(&self, host: &ManagedHost) -> Result<(), ClientError> {
+        self.change(|state| write_managed(state, host))
+    }
+
+    /// Whether a managed host was set by hand. A sign-in leaves it alone.
+    pub fn has_manual_host(&self) -> Result<bool, ClientError> {
+        Ok(is_manual(&self.read()?))
+    }
+
+    /// Stores the host that a sign-in linked, unless a host set by hand is
+    /// there. Says whether it stored it.
+    pub fn link_login(&self, host: &ManagedHost) -> Result<bool, ClientError> {
+        let mut linked = false;
         self.change(|state| {
-            state.insert("managed_url".to_owned(), host.base_url.clone().into());
-            state.insert("managed_token".to_owned(), host.token.clone().into());
-            state.remove("managed_allow_insecure_host");
-            if let Some(opt_in) = &host.allow_insecure_host {
-                state.insert(
-                    "managed_allow_insecure_host".to_owned(),
-                    opt_in.clone().into(),
-                );
+            if !is_manual(state) {
+                write_managed(state, host);
+                state.insert("managed_source".to_owned(), LOGIN_SOURCE.into());
+                linked = true;
+            }
+        })?;
+        Ok(linked)
+    }
+
+    /// Forgets the managed host if a sign-in linked it. One set by hand stays.
+    pub fn unlink_login(&self) -> Result<(), ClientError> {
+        if text(&self.read()?, "managed_source") != LOGIN_SOURCE {
+            return Ok(());
+        }
+        self.change(|state| {
+            for name in MANAGED_FIELDS {
+                state.remove(name);
             }
         })
     }
@@ -410,15 +448,29 @@ impl Registry {
             self.write(&JsonMap::new())?;
             return Ok(Some(kept));
         };
-        for name in [
-            "managed_url",
-            "managed_token",
-            "managed_allow_insecure_host",
-        ] {
+        for name in MANAGED_FIELDS {
             state.remove(name);
         }
         self.write(&state)?;
         Ok(None)
+    }
+}
+
+fn is_manual(state: &JsonMap) -> bool {
+    !text(state, "managed_url").is_empty() && text(state, "managed_source") != LOGIN_SOURCE
+}
+
+fn write_managed(state: &mut JsonMap, host: &ManagedHost) {
+    for name in MANAGED_FIELDS {
+        state.remove(name);
+    }
+    state.insert("managed_url".to_owned(), host.base_url.clone().into());
+    state.insert("managed_token".to_owned(), host.token.clone().into());
+    if let Some(opt_in) = &host.allow_insecure_host {
+        state.insert(
+            "managed_allow_insecure_host".to_owned(),
+            opt_in.clone().into(),
+        );
     }
 }
 
@@ -563,7 +615,7 @@ pub async fn run_host(hosts: &Registry, action: HostCmd) -> Result<Value, Client
     }
 }
 
-async fn count_pots(remote: Remote) -> Result<usize, ClientError> {
+pub async fn count_pots(remote: Remote) -> Result<usize, ClientError> {
     use potpie_core::protocol::{requests::PotListRequest, OperationResult, Payload, Selector};
     let request = Payload::HostPotList(PotListRequest {
         repo: None,
@@ -703,6 +755,33 @@ mod tests {
         let kept = hosts.clear_managed().unwrap().unwrap();
         assert_eq!(std::fs::read(kept).unwrap(), damaged);
         assert_eq!(hosts.managed().unwrap(), Managed::Missing);
+    }
+
+    #[test]
+    fn a_sign_in_never_replaces_a_host_set_by_hand() {
+        let home = tempfile::tempdir().unwrap();
+        let hosts = registry(home.path(), Environment::default());
+        let pie = ManagedHost::new("https://pie.example/api/cli/v1/context-graph", "s", None);
+        let pie = pie.unwrap();
+        assert!(hosts.link_login(&pie).unwrap());
+        assert!(matches!(hosts.managed().unwrap(), Managed::Ready(host) if host.signed_in));
+        // Linking chooses no host for commands.
+        assert_eq!(hosts.saved_origin().unwrap(), Origin::Local);
+        hosts.unlink_login().unwrap();
+        assert_eq!(hosts.managed().unwrap(), Managed::Missing);
+
+        let manual = ManagedHost::new("https://graph.example", "k", None).unwrap();
+        hosts.save_managed(&manual).unwrap();
+        assert!(!hosts.link_login(&pie).unwrap());
+        hosts.unlink_login().unwrap();
+        assert_eq!(hosts.managed().unwrap(), Managed::Ready(manual.clone()));
+
+        // 'host set' over a linked host makes it a host set by hand.
+        hosts.clear_managed().unwrap();
+        hosts.link_login(&pie).unwrap();
+        hosts.save_managed(&manual).unwrap();
+        hosts.unlink_login().unwrap();
+        assert_eq!(hosts.managed().unwrap(), Managed::Ready(manual));
     }
 
     #[test]

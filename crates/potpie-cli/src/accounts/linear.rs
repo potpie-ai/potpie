@@ -226,7 +226,7 @@ async fn login(context: &Context, force: bool, add: bool) -> Result<Value, Clien
     crate::admin::open_browser(page.as_str());
     let path = redirect.path().to_owned();
     let answer = move |visit: Visit| receive(&visit, &path, &state);
-    let returned = wait(listener, None, SIGN_IN_LIMIT, answer).await;
+    let returned = wait(listener, SIGN_IN_LIMIT, answer).await;
     let code = returned
         .ok_or_else(|| {
             denied(
@@ -580,11 +580,8 @@ mod tests {
     #[test]
     fn only_the_redirect_with_the_state_ends_a_sign_in() {
         let visit = |query: &str| Visit {
-            method: hyper::Method::GET,
             path: "/callback".to_owned(),
             query: query.to_owned(),
-            state: None,
-            body: Default::default(),
         };
         let code = |query| receive(&visit(query), "/callback", "s1").1;
         assert_eq!(code("code=c%2F1&state=s1"), Some(Ok("c/1".to_owned())));

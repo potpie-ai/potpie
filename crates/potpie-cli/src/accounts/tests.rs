@@ -72,11 +72,11 @@ impl Fake {
             github_api: url.clone(),
             linear_api: url.clone(),
             atlassian_api: url.clone(),
-            google_identity: url.clone(),
         };
         let folder = tempfile::tempdir().unwrap();
         let store = Store::at(folder.path().join("potpie"));
-        let context = Context::with(store, services, true).unwrap();
+        let hosts = Registry::new(folder.path());
+        let context = Context::with(store, services, hosts, true).unwrap();
         (Self { url, seen }, context, folder)
     }
 
@@ -346,6 +346,7 @@ async fn a_key_stays_until_the_server_has_revoked_it() {
     let login = LoginArgs {
         api_key: Some("sk-1".to_owned()),
         url: Some(fake.url.clone()),
+        no_browser: false,
     };
     potpie::login(&context, login).await.unwrap();
     let error = potpie::logout(&context).await.unwrap_err();
@@ -365,7 +366,14 @@ async fn a_new_sign_in_replaces_all_of_the_last_one() {
     let (second, _, _other) = Fake::start(answer).await;
     let sign_in = |key: &str, url: Option<&str>| {
         let (api_key, url) = (Some(key.to_owned()), url.map(str::to_owned));
-        potpie::login(&context, LoginArgs { api_key, url })
+        potpie::login(
+            &context,
+            LoginArgs {
+                api_key,
+                url,
+                no_browser: false,
+            },
+        )
     };
     let secret = |name: &str| context.store.load().unwrap().secret(name);
     sign_in("sk-1", Some(&first.url)).await.unwrap();
@@ -377,19 +385,78 @@ async fn a_new_sign_in_replaces_all_of_the_last_one() {
     potpie::logout(&context).await.unwrap();
     assert!(first.seen.lock().unwrap().is_empty());
     assert_eq!(second.seen.lock().unwrap().len(), 1);
+}
 
-    sign_in("sk-3", Some(&second.url)).await.unwrap();
-    let grant = potpie::Grant {
-        token: "a.b.c".to_owned(),
-        key: "k".to_owned(),
+/// A terminal approved in the browser keeps the session, replaces the key of
+/// the last sign-in, and ends the session where it was issued. A site whose
+/// graph is off still signs in, and links no host.
+#[tokio::test]
+async fn a_device_sign_in_keeps_the_session_until_logout_ends_it() {
+    let polls = Arc::new(Mutex::new(0));
+    let count = polls.clone();
+    let (fake, context, _folder) = Fake::start(move |seen| match seen.target.as_str() {
+        "POST /api/v1/api-keys" | "DELETE /api/v1/api-keys" => (200, json!({})),
+        "POST /api/cli/v1/device/authorize" => (
+            200,
+            json!({ "device_code": "dc-1", "user_code": "WDJB-MJHT", "interval": 1,
+                    "verification_uri": "https://pie.example/device", "expires_in": 60 }),
+        ),
+        "POST /api/cli/v1/device/token" => {
+            let mut polls = count.lock().unwrap();
+            *polls += 1;
+            match *polls {
+                1 => (400, json!({ "error": "authorization_pending" })),
+                _ => (
+                    200,
+                    json!({ "access_token": "pie_cli_1", "token_type": "Bearer", "expires_in": 3600,
+                            "session": { "account": { "email": "priya@acme.test" },
+                                         "workspace": { "name": "Acme" } } }),
+                ),
+            }
+        }
+        "POST /api/cli/v1/context-graph/v1/operations" => (
+            503,
+            json!({ "error": { "code": "context_graph.not_configured",
+                               "message": "The context graph is not enabled on this deployment." } }),
+        ),
+        "POST /api/cli/v1/logout" => (200, json!({ "session_revoked": true })),
+        _ => (404, json!({})),
+    })
+    .await;
+    let url = Some(fake.url.clone());
+    let key = LoginArgs {
+        api_key: Some("sk-1".to_owned()),
+        url: url.clone(),
+        no_browser: false,
     };
-    potpie::exchange(&context, &grant).await.unwrap();
+    potpie::login(&context, key).await.unwrap();
+    let device = LoginArgs {
+        api_key: None,
+        url,
+        no_browser: true,
+    };
+    let answer = potpie::login(&context, device).await.unwrap();
+    assert_eq!(answer["auth_type"], "cli_session");
+    assert_eq!(answer["email"], "priya@acme.test");
+    assert_eq!(answer["hosted"]["linked"], false);
+    let reason = answer["hosted"]["reason"].as_str().unwrap();
+    assert!(reason.contains("not enabled"), "{reason}");
+    let secret = |name: &str| context.store.load().unwrap().secret(name);
     assert_eq!(secret("potpie_api_key"), None);
-    assert_eq!(
-        secret("potpie_firebase_refresh_token").as_deref(),
-        Some("fresh")
-    );
+    assert_eq!(secret("potpie_cli_session").as_deref(), Some("pie_cli_1"));
+    assert_eq!(*polls.lock().unwrap(), 2);
+
     potpie::logout(&context).await.unwrap();
+    let seen = fake.seen.lock().unwrap().clone();
+    let ended = seen
+        .iter()
+        .find(|seen| seen.target == "POST /api/cli/v1/logout");
+    assert_eq!(
+        ended.map(|seen| seen.auth.as_str()),
+        Some("Bearer pie_cli_1")
+    );
+    // The key was replaced, not revoked: only its own server could.
+    assert!(!seen.iter().any(|seen| seen.target.contains("api-keys")));
     assert!(context.store.load().unwrap() == Accounts::default());
 }
 
@@ -398,7 +465,7 @@ async fn a_callback_ends_with_the_first_visit_that_is_accepted() {
     use super::callback::{listen, wait, Reply};
     let (listener, port) = listen("127.0.0.1", [0]).await.unwrap();
     let limit = Duration::from_secs(10);
-    let waiting = tokio::spawn(wait(listener, None, limit, |visit| {
+    let waiting = tokio::spawn(wait(listener, limit, |visit| {
         let accepted = (visit.path == "/yes").then(|| visit.query.clone());
         (
             Reply::new(hyper::StatusCode::OK, "text/plain", "seen"),

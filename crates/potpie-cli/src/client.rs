@@ -606,8 +606,39 @@ impl Remote {
                 Some("check the address with 'potpie host list'".to_owned()),
             ));
         }
+        // A gateway in front of the host can refuse before any operation ran.
+        if decode_response(&body, request).is_err() {
+            if let Some(error) = refusal(status, &body, &label, self.host.signed_in) {
+                return Err(error);
+            }
+        }
         read_answer(request, status, &body)
     }
+}
+
+/// What a gateway in front of a host says when it refuses a request before
+/// an operation ran: `{"error": {"code", "message"}}` or `{"error": "<code>"}`,
+/// as Pie writes them. None for any other body.
+fn refusal(status: u16, body: &[u8], label: &str, signed_in: bool) -> Option<ClientError> {
+    if status < 400 {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let error = &body["error"];
+    let code = error["code"].as_str().or(error.as_str())?.to_owned();
+    let said = error["message"].as_str().unwrap_or(&code);
+    let message = format!("{label} refused the request: {said}");
+    Some(match status {
+        401 => ClientError::auth(code, message).next(match signed_in {
+            true => "run 'potpie login' to sign in again",
+            false => "store a valid key with 'potpie host set <url> --token -'",
+        }),
+        403 => ClientError {
+            next_action: None,
+            ..ClientError::auth(code, message)
+        },
+        _ => ClientError::unavailable(code, message, None),
+    })
 }
 
 fn encode(request: &WireRequest) -> Result<Vec<u8>, ClientError> {
