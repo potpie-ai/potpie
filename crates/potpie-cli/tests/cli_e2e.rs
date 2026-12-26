@@ -393,8 +393,9 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     let (code, reset) = run_cli(home, &["pot", "reset", pot, "--confirm"]);
     assert_eq!(code, 0, "{reset}");
     assert_eq!(reset["resources_purged"], true);
-    let (code, _) = run_cli(home, &["resource", "get", id]);
-    assert_ne!(code, 2);
+    // The reset took the chunk, so the read finds nothing and says so.
+    let (code, gone) = run_cli(home, &["resource", "get", id]);
+    assert_eq!((code, &gone["status"]), (1, &"error".into()), "{gone}");
     let (code, merged) = run_cli(home, &["graph", "import", snapshot, "--yes"]);
     assert_eq!(code, 0, "{merged}");
     assert_eq!(merged["claims"], exported["claims"]);
