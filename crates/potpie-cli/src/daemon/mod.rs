@@ -690,6 +690,21 @@ mod tests {
         assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
         assert_eq!(graph["edges"][0]["predicate"], "DEPENDS_ON");
 
+        // The pot picker reads each pot's claim count from `counts`.
+        let (st, _, body) = http_tcp(
+            ui_addr,
+            "GET",
+            "/ui/api/pots",
+            &host,
+            &[("cookie", cookie_pair)],
+            vec![],
+        )
+        .await;
+        assert_eq!(st, 200);
+        let pots: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pots["pots"][0]["counts"]["claims"], 1, "{pots}");
+        assert_eq!(pots["counts_complete"], true);
+
         // Graceful shutdown cleans up discovery.json and credential.
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());

@@ -483,18 +483,24 @@ async fn ui_pots(State(state): State<UiState>) -> Response {
     };
     let mut rows = Vec::new();
     let mut active = serde_json::Value::Null;
+    let mut counts_complete = true;
     for p in listed.into_iter().filter(|p| !p.archived) {
         let pot = state.pot(&PotId(p.pot_id.clone()));
-        let counts = pot.counts().await.ok();
         let mut row = serde_json::json!({
             "id": p.pot_id,
             "name": p.name,
             "origin": "local",
             "active": p.active,
         });
-        if let Some(c) = counts {
-            row["entities"] = serde_json::json!(c.entity_count);
-            row["claims"] = serde_json::json!(c.active_claim_count);
+        // A pot whose counts can't be read is listed without them, never as empty.
+        match pot.counts().await {
+            Ok(c) => {
+                row["counts"] = serde_json::json!({
+                    "entities": c.entity_count,
+                    "claims": c.active_claim_count,
+                });
+            }
+            Err(_) => counts_complete = false,
         }
         if p.active {
             active = serde_json::json!({ "id": p.pot_id, "name": p.name, "origin": "local" });
@@ -506,7 +512,7 @@ async fn ui_pots(State(state): State<UiState>) -> Response {
         "active": active,
         "active_origin": "local",
         "unavailable": {},
-        "counts_complete": true,
+        "counts_complete": counts_complete,
     }))
     .into_response()
 }
