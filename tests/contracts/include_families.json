@@ -1,0 +1,307 @@
+{
+  "includes": {
+    "code": {
+      "predicates": [],
+      "view": "code_topology.code_matches",
+      "weights": {
+        "debugging": 1.0,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 1.0,
+        "onboarding": 1.0,
+        "operations": 1.0,
+        "planning": 1.0,
+        "refactor": 1.0,
+        "review": 1.0,
+        "security": 1.0,
+        "test": 1.0,
+        "unknown": 1.0
+      }
+    },
+    "coding_preferences": {
+      "predicates": [
+        "POLICY_APPLIES_TO"
+      ],
+      "view": "decisions.preferences_for_scope",
+      "weights": {
+        "debugging": 1.0,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 1.0,
+        "onboarding": 1.0,
+        "operations": 1.0,
+        "planning": 1.0,
+        "refactor": 1.0,
+        "review": 1.0,
+        "security": 1.0,
+        "test": 1.0,
+        "unknown": 1.0
+      }
+    },
+    "decisions": {
+      "predicates": [
+        "DECIDED",
+        "AFFECTS"
+      ],
+      "view": "decisions.active_decisions",
+      "weights": {
+        "debugging": 1.0,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 1.0,
+        "onboarding": 1.0,
+        "operations": 1.0,
+        "planning": 1.0,
+        "refactor": 1.0,
+        "review": 1.0,
+        "security": 1.0,
+        "test": 1.0,
+        "unknown": 1.0
+      }
+    },
+    "docs": {
+      "predicates": [
+        "DOCUMENTS",
+        "SECTION_OF"
+      ],
+      "view": "knowledge.document_context",
+      "weights": {
+        "debugging": 0.65,
+        "definition": 1.0,
+        "docs": 1.0,
+        "feature": 0.65,
+        "onboarding": 0.65,
+        "operations": 0.65,
+        "planning": 0.65,
+        "refactor": 0.65,
+        "review": 0.65,
+        "security": 0.65,
+        "test": 0.65,
+        "unknown": 0.65
+      }
+    },
+    "features": {
+      "predicates": [
+        "PROVIDES",
+        "IMPLEMENTED_IN"
+      ],
+      "view": "features.feature_context",
+      "weights": {
+        "debugging": 1.0,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 1.0,
+        "onboarding": 1.0,
+        "operations": 1.0,
+        "planning": 1.0,
+        "refactor": 1.0,
+        "review": 1.0,
+        "security": 1.0,
+        "test": 1.0,
+        "unknown": 1.0
+      }
+    },
+    "infra_topology": {
+      "predicates": [
+        "DEFINED_IN",
+        "DEPLOYED_TO",
+        "DEPENDS_ON",
+        "USES",
+        "USES_ADAPTER",
+        "CONFIGURES",
+        "DEPLOYED_WITH",
+        "EXPOSES",
+        "HOSTED_ON",
+        "OWNED_BY"
+      ],
+      "view": "infra_topology.service_neighborhood",
+      "weights": {
+        "debugging": 1.0,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 1.0,
+        "onboarding": 1.0,
+        "operations": 1.0,
+        "planning": 1.0,
+        "refactor": 1.0,
+        "review": 1.0,
+        "security": 1.0,
+        "test": 1.0,
+        "unknown": 1.0
+      }
+    },
+    "owners": {
+      "predicates": [
+        "OWNED_BY",
+        "MEMBER_OF"
+      ],
+      "view": "code_topology.ownership_by_path",
+      "weights": {
+        "debugging": 1.0,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 1.0,
+        "onboarding": 1.0,
+        "operations": 1.0,
+        "planning": 1.0,
+        "refactor": 1.0,
+        "review": 1.0,
+        "security": 1.0,
+        "test": 1.0,
+        "unknown": 1.0
+      }
+    },
+    "prior_bugs": {
+      "predicates": [
+        "RESOLVED",
+        "ATTEMPTED_FIX_FAILED",
+        "VERIFIED",
+        "REPRODUCES"
+      ],
+      "view": "debugging.prior_occurrences",
+      "weights": {
+        "debugging": 1.0,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 1.0,
+        "onboarding": 1.0,
+        "operations": 1.0,
+        "planning": 1.0,
+        "refactor": 1.0,
+        "review": 1.0,
+        "security": 1.0,
+        "test": 1.0,
+        "unknown": 1.0
+      }
+    },
+    "raw_graph": {
+      "predicates": [],
+      "view": "admin.inspection_slice",
+      "weights": {
+        "debugging": 0.5,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 0.5,
+        "onboarding": 0.5,
+        "operations": 0.5,
+        "planning": 0.5,
+        "refactor": 0.5,
+        "review": 0.5,
+        "security": 0.5,
+        "test": 0.5,
+        "unknown": 0.5
+      }
+    },
+    "resources": {
+      "predicates": [],
+      "view": "knowledge.document_passages",
+      "weights": {
+        "debugging": 0.6,
+        "definition": 0.95,
+        "docs": 1.0,
+        "feature": 0.6,
+        "onboarding": 0.6,
+        "operations": 0.6,
+        "planning": 0.6,
+        "refactor": 0.6,
+        "review": 0.6,
+        "security": 0.6,
+        "test": 0.6,
+        "unknown": 0.6
+      }
+    },
+    "timeline": {
+      "predicates": [
+        "MENTIONS",
+        "TOUCHED",
+        "PERFORMED",
+        "AUTHORED"
+      ],
+      "view": "recent_changes.timeline",
+      "weights": {
+        "debugging": 1.0,
+        "definition": 0.5,
+        "docs": 0.8,
+        "feature": 1.0,
+        "onboarding": 1.0,
+        "operations": 1.0,
+        "planning": 1.0,
+        "refactor": 1.0,
+        "review": 1.0,
+        "security": 1.0,
+        "test": 1.0,
+        "unknown": 1.0
+      }
+    }
+  },
+  "intents": {
+    "debugging": [
+      "prior_bugs",
+      "infra_topology",
+      "timeline"
+    ],
+    "definition": [
+      "docs",
+      "resources",
+      "features",
+      "infra_topology"
+    ],
+    "docs": [
+      "docs",
+      "resources",
+      "decisions"
+    ],
+    "feature": [
+      "coding_preferences",
+      "features",
+      "infra_topology",
+      "decisions",
+      "owners",
+      "docs"
+    ],
+    "onboarding": [
+      "infra_topology",
+      "coding_preferences",
+      "docs",
+      "owners"
+    ],
+    "operations": [
+      "infra_topology",
+      "timeline",
+      "owners"
+    ],
+    "planning": [
+      "infra_topology",
+      "decisions",
+      "timeline",
+      "docs"
+    ],
+    "refactor": [
+      "infra_topology",
+      "coding_preferences",
+      "timeline"
+    ],
+    "review": [
+      "coding_preferences",
+      "decisions",
+      "timeline",
+      "owners"
+    ],
+    "security": [
+      "infra_topology",
+      "prior_bugs",
+      "decisions"
+    ],
+    "test": [
+      "coding_preferences",
+      "timeline"
+    ],
+    "unknown": [
+      "infra_topology",
+      "timeline",
+      "decisions",
+      "docs",
+      "resources"
+    ]
+  }
+}

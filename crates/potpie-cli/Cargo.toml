@@ -1,0 +1,70 @@
+[package]
+name = "potpie-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "potpie_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "potpie"
+path = "src/main.rs"
+
+[[bin]]
+name = "potpie-daemon"
+path = "src/bin/potpie-daemon.rs"
+
+[features]
+default = []
+onnx-runtime = ["potpie-engine/onnx-runtime"]
+
+[dependencies]
+axum.workspace = true
+base64 = "0.22"
+clap.workspace = true
+flate2 = "1"
+fs4.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+indexmap.workspace = true
+potpie-core = { path = "../potpie-core" }
+potpie-engine = { path = "../potpie-engine" }
+potpie-parsing = { path = "../potpie-parsing" }
+potpie-store = { path = "../potpie-store" }
+potpie-store-local = { path = "../potpie-store-local" }
+reqwest.workspace = true
+rpassword = "7"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar = { version = "0.4", default-features = false }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+url.workspace = true
+uuid.workspace = true
+zip = { version = "9.5", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
+
+[dev-dependencies]
+potpie-store = { path = "../potpie-store", features = ["test-support"] }
+
+[lints]
+workspace = true

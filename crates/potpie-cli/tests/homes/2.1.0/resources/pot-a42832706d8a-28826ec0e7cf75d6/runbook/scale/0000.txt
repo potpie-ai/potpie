@@ -1,0 +1,3 @@
+## Scale
+
+Add a replica.

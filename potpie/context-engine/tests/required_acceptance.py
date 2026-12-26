@@ -1,6 +1,6 @@
 """Partition Linux CI tests and require selected acceptance scenarios to run.
 
-Loading this plugin without a tier retains the strict gate used by Windows CI.
+Loading this plugin without a tier keeps only the strict gate.
 """
 
 from pathlib import Path
@@ -39,11 +39,11 @@ _RESTART_SELECTORS = frozenset(
 
 _GENERAL_EXPECTED_SKIPS = frozenset(
     {
-        # Ladybug acceptance runs in the Windows job.
+        # Only old Python installs use Ladybug; the managed host does not.
         ("test_graph_backend_conformance.py", None, "ladybug"),
         ("test_ladybug_roundtrip.py", "", ""),
-        # The live Qdrant service runs in Linux ARM acceptance.
-        ("test_qdrant_resource_index.py", None, "service"),
+        # The authored corpus is not in this repository.
+        ("test_smoke_pipeline.py", None, ""),
         # An in-memory backend has no storage to survive a restart.
         (
             "test_protocol_backends.py",

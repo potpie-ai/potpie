@@ -9,34 +9,29 @@ In this tutorial, you set up Potpie for one repository and one coding agent. You
 
 ## Before you start
 
-You need the Potpie CLI. If `potpie --version` fails, install the CLI with `uv tool install potpie`. For prerequisites and other install methods, see [Installation](/products/potpie/installation/).
+You need the Potpie CLI. If `potpie --version` fails, install it first. See [Installation](/products/potpie/installation/).
 
 Open a terminal in the repository that you want your coding agent to work on.
 
 ## 1. Run setup
 
-Start the setup wizard:
+Run setup, and name the coding agent that you use: `claude`, `codex`, `cursor`, or `opencode`:
 
 ```bash
-potpie setup
+potpie setup --agent claude
 ```
 
-The wizard shows a checklist and marks each step as it completes. It creates the Potpie home directory (`~/.potpie`) and its `config.json` file. It then provisions the local graph backend and the state store, and starts the daemon.
+Setup asks no questions. It prints one line for each step, with `done`, `skipped`, or `failed`:
 
-![The Potpie setup wizard with its checklist of setup steps](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/wiz_screen.png)
+- It creates the Potpie home directory (`~/.potpie`) and its `config.json` file.
+- It downloads the embedding model, about 110 MB, the first time.
+- It creates a pot named `default`, makes it the active pot, and starts the daemon.
+- It registers the current repository as a source of that pot.
+- It installs the Potpie skills for your coding agent.
 
-After the checklist, the wizard asks four questions in this order:
+You can run `potpie setup` again at any time, for example to repair a step that failed. It does not register a repository twice, and it keeps the default pot of a repository that has one.
 
-1. Whether to log in to GitHub now. The wizard skips this question if GitHub is already connected.
-2. Which integrations to connect: Linear, Atlassian, or neither.
-3. Which coding agents get Potpie skills: Claude, Cursor, OpenCode, or Codex. Claude is selected by default.
-4. What to name your first pot. Press Enter to accept the name `default`.
-
-The wizard then creates the pot and makes it the active pot. It also registers the current repository as a source of that pot. When setup is done, the wizard prints that the pot is ready.
-
-You can run `potpie setup` again at any time. A second run does not register the same repository twice, so you can rerun it to repair a step that failed. On every run, the pot question defaults to `default`. Type the name of your existing pot, or the wizard makes `default` the active pot and registers the repository there.
-
-To run setup in a script or CI without questions, see [Run setup without prompts](/products/potpie/installation/#run-setup-without-prompts).
+To sign in to GitHub, Linear, or Atlassian, see [Source control](/products/potpie/integrations/source-control/) and [Project tools](/products/potpie/integrations/project-tools/).
 
 ## 2. Check readiness
 
@@ -46,13 +41,15 @@ Check that the daemon, the pot, and the graph backend are ready:
 potpie status
 ```
 
-The first line of the output names the host, the daemon state, the active pot, and the backend state:
+The output starts with these lines:
 
 ```text
-profile=local daemon=up pot=default backend_ready=True
+active_pot: default
+backend_ready: true
+daemon_up: true
 ```
 
-More lines follow when there is more to report. A `graph:` line shows the counts of what the graph holds. A `skills:` line lists missing skills and the command that installs them. A `next:` line suggests the next command to run.
+The `counts` lines show what the graph holds. The `skills` lines list missing skills and the command that installs them. The `recommended_next_action` line suggests the next command to run.
 
 `potpie status` checks the skills for Claude Code. If you chose another coding agent, pass its name, for example `potpie status --harness codex`. If a check fails, run `potpie doctor` for details.
 
@@ -68,7 +65,7 @@ The `potpie-repo-baseline` skill tells the agent how to do this task. The agent 
 
 You do not run a separate ingestion command. Registering the repository in step 1 stored only its location. The agent reads the repository and writes the facts.
 
-When the agent finishes, run `potpie status` again. The counts on the `graph:` line are higher than before.
+When the agent finishes, run `potpie status` again. The numbers under `counts` are higher than before.
 
 On later tasks, the skills tell the agent to run `potpie resolve` before non-trivial work. The skills also tell it to record decisions, fixes, and preferences that later tasks can use.
 
@@ -90,7 +87,7 @@ Ask for the context that a task needs:
 potpie resolve "how do we manage dependencies?"
 ```
 
-The first line shows the pot, the inferred intent, the overall confidence, and the number of results. Each result line starts with its evidence family in brackets, such as `[decisions]`, followed by the fact and a relevance score. Your decision appears in the results.
+Each line starts with its evidence family in brackets, such as `[decisions]`, followed by the fact and the ID of its record. Your decision appears in the results.
 
 Look up a specific phrase:
 

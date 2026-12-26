@@ -19,7 +19,7 @@ sidebar:
    potpie graph export backup.json --pot <name>
    ```
 
-The snapshot contains the context graph and the text of imported documents. To leave out the document text, add `--graph-only`. To replace an existing export, add `--overwrite`. It replaces a folder only when the folder is empty or holds just an earlier Potpie snapshot, and never the current directory, a folder above it, or your home directory. The file holds your project's data, so store it where only people with access to the project can read it.
+The snapshot contains the context graph and the text of imported documents. To leave out the document text, add `--graph-only`. To replace an existing file, add `--overwrite`. The file holds your project's data, so store it where only people with access to the project can read it.
 
 ## Restore into another pot
 

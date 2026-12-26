@@ -8,16 +8,16 @@ sidebar:
 ## Set up a development checkout
 
 1. Fork and clone [the potpie-ai/potpie repository](https://github.com/potpie-ai/potpie).
-2. Install the prerequisites and dependencies, and build the graph explorer. Follow [Getting started in the contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#getting-started).
+2. Install the prerequisites and build both programs. Follow [Getting started in the contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#getting-started).
 3. Run the Potpie CLI from your checkout:
 
    ```bash
-   uv run potpie --help
+   target/debug/potpie --help
    ```
 
 ## Run the tests
 
-From the repository root, run `make test-root` to test the CLI, authentication, daemon, UI, documentation, parsing, and integrations. If you change the context engine, also run `make test-context-engine`. For focused test targets and the services that the recovery tests need, see [Testing in the contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#testing).
+From the repository root, run `make test` to test the CLI, the daemon, the engine, and the Python SDK. For focused test targets and the services that the recovery tests need, see [Testing in the contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#testing).
 
 ## Report an issue or propose a change
 
