@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use potpie_daemon::{DaemonConfig, RunningDaemon};
+use potpie_cli::daemon::{DaemonConfig, RunningDaemon};
 use serde_json::{json, Value};
 
 /// Reads one HTTP message, which has a content length.

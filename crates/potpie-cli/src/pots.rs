@@ -1,15 +1,15 @@
 //! `potpie pot`, `source`, `use` and `whoami`, for the pots of any host.
 
 use clap::Subcommand;
-use potpie_core::repository::is_local_path;
-use potpie_protocol::requests::{
+use potpie_cli::runtime::directory::{source_not_found, RepositoryLinks};
+use potpie_core::protocol::requests::{
     GrantListRequest, GrantRevokeRequest, GrantSetRequest, PotCreateRequest, PotListRequest,
     PotStatusRequest, PotUseRequest, RepoDefaultClearRequest, RepoDefaultSetRequest,
     ResetContextRequest, SourceAddRequest, SourceListRequest, SourceRemoveRequest, WhoamiRequest,
 };
-use potpie_protocol::results::{PotInfo, PotListResult, SourceInfo};
-use potpie_protocol::{OperationResult, Payload, Selector};
-use potpie_runtime::directory::{source_not_found, RepositoryLinks};
+use potpie_core::protocol::results::{PotInfo, PotListResult, SourceInfo};
+use potpie_core::protocol::{OperationResult, Payload, Selector};
+use potpie_core::repository::is_local_path;
 use serde_json::{json, Value};
 
 use crate::client::{wrong_answer, ClientError};
@@ -695,8 +695,8 @@ async fn links(session: &Session, typed: &str) -> Result<RepositoryLinks, Client
     })
 }
 
-fn summary(pot: &PotInfo) -> potpie_runtime::config::PotSummary {
-    potpie_runtime::config::PotSummary {
+fn summary(pot: &PotInfo) -> potpie_cli::runtime::config::PotSummary {
+    potpie_cli::runtime::config::PotSummary {
         pot_id: pot.pot_id.clone(),
         name: pot.name.clone(),
         archived: pot.archived,

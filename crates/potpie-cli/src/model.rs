@@ -6,7 +6,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use potpie_embed_onnx::{is_calibrated_model, runtime_library, ORT_VERSION};
+use potpie_engine::embed::{is_calibrated_model, runtime_library, ORT_VERSION};
 use sha2::{Digest, Sha256};
 
 use crate::client::ClientError;

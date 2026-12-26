@@ -3,10 +3,10 @@
 //! The contract is `WB-1` and `WB-2` in `spec/rust-port/core-invariants.md`.
 
 use potpie_core::ontology::{GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
+use potpie_core::protocol::requests::{CatalogRequest, DescribeRequest};
+use potpie_core::protocol::results::{DescribeResult, GraphCatalogResult};
+use potpie_core::protocol::BoundaryError;
 use potpie_core::workbench::{self, UnknownView};
-use potpie_protocol::requests::{CatalogRequest, DescribeRequest};
-use potpie_protocol::results::{DescribeResult, GraphCatalogResult};
-use potpie_protocol::BoundaryError;
 use serde_json::json;
 
 pub(crate) fn catalog(

@@ -81,7 +81,7 @@ Matches `potpie_context_engine/domain/ranking.py` exactly:
 - **SNP-3 (Entities by Key):** A merge knows an entity by its key and never by its record ID, because pots and snapshots of earlier versions number their entities from `ent-1`. An entity that the pot has keeps its record ID, and the ID in the snapshot does not count as a difference. A new entity gets an ID made from the pot and its key, and an imported claim without an ID gets one made from the pot and its content.
 - **JRN-1 (Server-Only Restore Types):** `RestorePlan` and `RestoreRecord` are constructed solely from verified journal hashes and do not implement `serde::Deserialize` on wire request envelopes.
 - **JRN-2 (Canonical Inverse Hash):** Computing `inverse_hash` over a `RestorePlan`'s records is deterministic and sensitive to any field/key/record change.
-- **JRN-3 (Cost of a Write):** A write reads and stores only the records that it names, and the claims that share a subject and a predicate with a claim it makes. Its cost does not depend on the size of the pot. `potpie_store_api::delta` works out the change for every store.
+- **JRN-3 (Cost of a Write):** A write reads and stores only the records that it names, and the claims that share a subject and a predicate with a claim it makes. Its cost does not depend on the size of the pot. `potpie_store::delta` works out the change for every store.
 - **JRN-4 (Undo from Changes):** The journal keeps each record that a commit changed, as it was before and after. A restore undoes the selected commits, newest first. It is refused if a later commit changed one of their records again, if a later claim uses an entity that would go, or if a claim would come back without its entities or beside the claim that superseded it. The pot is then equal to the target, also in its indexes.
 - **JRN-5 (Bound Preview):** A preview belongs to one pot, one host and one actor, and it writes only within 10 minutes. It is made for the head that the caller names, and it is refused if that is not the head. Applying it works the restore out again, and writes only if the head, both generations and the inverse hash are the ones shown.
 - **JRN-6 (Replayed Restore):** A restore stores its commit ID with its preview, in the transaction that writes the graph. If its owner applies the preview again, the answer is that commit. This holds after the head has moved, after the deadline, and after rollback was disabled. Nothing is written twice.
@@ -286,9 +286,9 @@ A host can fill a pot from several repositories, or from other sources that it n
 - **VIS-7 (Whole Pot):** An export, an import, a reset, a restore and its preview, the end of rollback, and the index of the documents act on records of every source. An inbox item names no source, so nobody can tell who may read it. All of these are refused for a restricted reader with `scope_restricted`. Adding an inbox item is allowed.
 - **VIS-8 (Writes):** A write is checked against all claims, because a hidden claim can conflict with it or be the same claim. A write that would end a hidden claim is refused with `scope_restricted`, because nobody should overrule what they cannot read. The refusal names no hidden record. A document's own structure is the exception: an import or a delete ends all of it (DOC-3), and its answer names only claims that the reader sees.
 
-The conformance suite in `potpie-store-api` runs VIS-4 against each store: the answer for a restricted reader must equal the answer from a pot that never had the hidden records.
+The conformance suite in `potpie-store` runs VIS-4 against each store: the answer for a restricted reader must equal the answer from a pot that never had the hidden records.
 
-## 22. Claim Vectors (`potpie_store_api::ClaimIndex`)
+## 22. Claim Vectors (`potpie_store::ClaimIndex`)
 
 The claims of a pot are in LMDB. Their vectors are in files beside it, because a scan over dense files is faster and the files can be made again from the claims. The two share no transaction, and the agent's process and the daemon can use one pot at the same time.
 
@@ -348,7 +348,7 @@ A plain `search` with the hash embedder, a release build and strict durability, 
 | 10,000 | 139 to 153 ms | 3 to 4 ms |
 | 100,000 | 1.8 s | 17 to 19 ms |
 
-`crates/potpie-runtime/tests/retrieval.rs` asks 30 questions of 4,000 claims and compares the first five items with those of an engine that reads every claim. It found 149 of 150. The claims are synthetic, so this says little about real pots.
+`crates/potpie-cli/tests/retrieval.rs` asks 30 questions of 4,000 claims and compares the first five items with those of an engine that reads every claim. It found 149 of 150. The claims are synthetic, so this says little about real pots.
 
 `crates/potpie-engine/tests/recall.rs` records one item of each of the 15 types and asks for a word of each. Before these rules, a plain `search` had 1 of the 15 in first place.
 
@@ -375,7 +375,7 @@ A repair without targets does all four. An unknown target is refused.
 - **NDG-3 (Told Once):** One session of one actor hears about a claim once. The engine remembers the 256 sessions that were used last, in memory. After a restart it can say something a second time, which costs a line and loses nothing.
 - **NDG-4 (Bounded):** A nudge names 1 to 50 items, and its first line says where they come from.
 
-## 27. Following a Ledger (`potpie_runtime::ledger`)
+## 27. Following a Ledger (`potpie_cli::runtime::ledger`)
 
 A ledger is another service that keeps the deliveries of a provider such as GitHub. The daemon can follow one stream of it and record each public merge in one pot. It does so only if `LEDGER_POT_ID`, `LEDGER_SOURCE`, `POTPIE_LEDGER_URL` and `POTPIE_LEDGER_TOKEN` are set. `POTPIE_LEDGER_FEED_ID` names the feed, and is the pot if it is missing. A URL without TLS is refused, except on the machine itself.
 
@@ -419,9 +419,9 @@ The CLI parses documents and reads code on the machine where it runs. The daemon
 
 `resource parse` is the preview of an import: it writes the chunk directory that `resource import` reads, so a person or an agent can check it and add summaries. An import of the document itself takes the same path without the stop.
 
-`potpie/parsing/tests/mutations.rs` damages every fixture and samples of source code and expects an answer within 20 s. `POTPIE_FUZZ_ROUNDS` and `POTPIE_FUZZ_SEED` make a longer run from the same test.
+`crates/potpie-parsing/tests/mutations.rs` damages every fixture and samples of source code and expects an answer within 20 s. `POTPIE_FUZZ_ROUNDS` and `POTPIE_FUZZ_SEED` make a longer run from the same test.
 
-## 29. Upgrading a Home (`potpie_runtime::upgrade`)
+## 29. Upgrading a Home (`potpie_cli::runtime::upgrade`)
 
 Python releases wrote homes in format 1, 2 and 3. The native release writes format 4: its graphs and documents are in `<home>/stores`, a name that no Python release uses. `format.json` names the format. Data without that file is in format 1.
 
@@ -444,7 +444,7 @@ A home can hold the data of several backends. The upgrade converts the one that 
 
 `tla/HomeUpgrade.tla` checks UPG-4, UPG-5, UPG-8 and UPG-10 with an old writer that takes no lock, an upgrade that stops at every step, power failures, and files that get lost. Seven weaker versions must fail: a switch before the sync, a switch without the comparison, old stores that move before the switch, a restore after a new write, an upgrade that removes stores in use, a restore from a damaged backup, and a restore that trusts the catalog.
 
-## 30. Embedding Model Files (`potpie_embed_onnx`, `potpie-cli/src/model.rs`)
+## 30. Embedding Model Files (`potpie_engine::embed`, `potpie-cli/src/model.rs`)
 
 The built-in hashing embedder needs no file. Real embeddings need the library of ONNX Runtime and the files of `all-MiniLM-L6-v2`, together about 110 MB. They are in `<home>/models/onnx`, or in the folder that `embedding_cache` names.
 

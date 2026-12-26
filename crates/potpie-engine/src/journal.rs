@@ -9,12 +9,12 @@ use potpie_core::journal::{
     CommitHeader, JournalError, JournalState, RestoreMode, INVALID_JOURNAL,
 };
 use potpie_core::mutations::canonical_json_bytes;
-use potpie_protocol::requests::{CommitShowRequest, CommitsRequest};
-use potpie_protocol::results::GraphJournalResult;
-use potpie_protocol::BoundaryError;
-use potpie_store_api::delta::{record_change, Delta};
-use potpie_store_api::restore::{AppliedRestore, CommitFilter, RestoreRequest};
-use potpie_store_api::{GraphStore, PotId, StoreError};
+use potpie_core::protocol::requests::{CommitShowRequest, CommitsRequest};
+use potpie_core::protocol::results::GraphJournalResult;
+use potpie_core::protocol::BoundaryError;
+use potpie_store::delta::{record_change, Delta};
+use potpie_store::restore::{AppliedRestore, CommitFilter, RestoreRequest};
+use potpie_store::{GraphStore, PotId, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 

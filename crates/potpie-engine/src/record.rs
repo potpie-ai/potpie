@@ -9,11 +9,11 @@ use potpie_core::mutations::{
     validate_operation, MutationActor, MutationRisk, SemanticMutation, SemanticMutationRequest,
 };
 use potpie_core::ontology::{RecordType, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
+use potpie_core::protocol::requests::RecordRequest;
+use potpie_core::protocol::results::RecordReceipt;
+use potpie_core::protocol::{BoundaryError, JsonMap};
 use potpie_core::record::{Record, RecordError, RECORD_APPROVER};
-use potpie_protocol::requests::RecordRequest;
-use potpie_protocol::results::RecordReceipt;
-use potpie_protocol::{BoundaryError, JsonMap};
-use potpie_store_api::PotId;
+use potpie_store::PotId;
 use serde_json::{json, Value};
 
 use crate::plans::{claim_keys, End, Written};

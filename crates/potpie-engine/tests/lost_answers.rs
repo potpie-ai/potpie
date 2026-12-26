@@ -11,13 +11,13 @@ use potpie_core::journal::{
     CommitHeader, JournalState, ResourceGuard, RestorePlan, RestorePreview,
 };
 use potpie_core::ontology::EntityLabel;
+use potpie_core::protocol::{decode_payload, BoundaryError, Operation, RetryPosture};
 use potpie_core::snapshot::SnapshotV2;
 use potpie_engine::{Engine, ScopedPot, Stores};
-use potpie_protocol::{decode_payload, BoundaryError, Operation, RetryPosture};
-use potpie_store_api::delta::Delta;
-use potpie_store_api::restore::{AppliedRestore, CommitFilter, CommitPage, RestoreRequest};
-use potpie_store_api::*;
-use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
+use potpie_store::delta::Delta;
+use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
+use potpie_store::restore::{AppliedRestore, CommitFilter, CommitPage, RestoreRequest};
+use potpie_store::*;
 use serde_json::{json, Value};
 
 const WORKS: u8 = 0;

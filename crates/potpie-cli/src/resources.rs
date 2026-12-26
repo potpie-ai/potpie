@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use potpie_protocol::Operation;
+use potpie_core::protocol::Operation;
 
 use crate::client::ClientError;
 use crate::documents::{self, limit};

@@ -4,22 +4,30 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Native ONNX Runtime inference through `ort` (which loads libonnxruntime when
+# it runs) and the pure-Rust `tokenizers` (WordPiece / BERT).
+onnx-runtime = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
 indexmap.workspace = true
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"], optional = true }
 potpie-core = { path = "../potpie-core" }
-potpie-protocol = { path = "../potpie-protocol" }
-potpie-store-api = { path = "../potpie-store-api" }
+potpie-store = { path = "../potpie-store" }
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokenizers = { version = "1.0.0", default-features = false, features = ["wordpiece", "normalizers", "serialize", "convert", "unicode-scripts", "regex"], optional = true }
 uuid.workspace = true
 
 [dev-dependencies]
-potpie-store-lmdb = { path = "../potpie-store-lmdb" }
-potpie-store-memory = { path = "../potpie-store-memory" }
+potpie-store-local = { path = "../potpie-store-local" }
+potpie-store = { path = "../potpie-store", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

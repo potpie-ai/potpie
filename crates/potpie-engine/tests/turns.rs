@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+use potpie_core::protocol::requests::RecordRequest;
+use potpie_core::protocol::LifecycleState;
 use potpie_engine::{Engine, Stores};
-use potpie_protocol::requests::RecordRequest;
-use potpie_protocol::LifecycleState;
-use potpie_store_api::{ClaimIndex, ClaimIndexStatus, Embedder, StoreError};
-use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
+use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
+use potpie_store::HashEmbedder;
+use potpie_store::{ClaimIndex, ClaimIndexStatus, Embedder, StoreError};
 use serde_json::json;
 
 /// Says when a write embeds its claim, and waits until it may go on.

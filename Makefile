@@ -20,19 +20,19 @@ help: ## Show this help
 
 ##@ Native programs
 
-UI_FRONTEND_DIR := potpie/daemon/http/ui/frontend
+UI_DIR := ui
 
-ui-build: ## Build the graph explorer (npm install + vite) into frontend/dist
-	cd $(UI_FRONTEND_DIR) && npm install && npm run build
+ui-build: ## Build the graph explorer (npm install + vite) into ui/dist
+	cd $(UI_DIR) && npm install && npm run build
 
 ui-build-ci: ## Build the graph explorer from package-lock.json
-	cd $(UI_FRONTEND_DIR) && npm ci && npm run build
+	cd $(UI_DIR) && npm ci && npm run build
 
 programs: ui-build-ci ## Build both programs in target/release, with the graph explorer beside them
-	cargo build --release --locked -p potpie-cli -p potpie-daemon \
-	  --features potpie-cli/onnx-runtime,potpie-daemon/onnx-runtime
+	cargo build --release --locked -p potpie-cli \
+	  --features potpie-cli/onnx-runtime
 	rm -rf target/release/ui
-	cp -R $(UI_FRONTEND_DIR)/dist target/release/ui
+	cp -R $(UI_DIR)/dist target/release/ui
 
 ##@ Tests
 
@@ -43,7 +43,7 @@ test: test-sdk ## Test the native programs, then the Python SDK
 	cargo test --workspace --locked
 
 test-sdk: ## Test the Python SDK against this checkout's debug build
-	cargo build --locked -p potpie-cli -p potpie-daemon
+	cargo build --locked -p potpie-cli
 	uv run --no-cache --no-project --isolated --with pytest --with ./sdk/python \
 	  python -m pytest -q -c /dev/null --rootdir sdk/python sdk/python/tests
 
@@ -51,7 +51,6 @@ test-python: ## Test the Python that a managed host imports, the parser and the 
 	$(UV_RUN) python -m pytest -q -n auto --dist loadfile tests scripts/tests
 	cd potpie/parsing && $(UV_RUN) python -m pytest -q tests
 	cd potpie/integrations && $(UV_RUN) python -m pytest -q tests
-	cargo test --locked --manifest-path potpie/parsing/Cargo.toml --no-default-features --features documents
 
 test-context-engine: ## Test the Python engine; TEST_TIER selects a CI acceptance tier
 	cd potpie/context-engine && $(UV_RUN) python -m pytest -q \

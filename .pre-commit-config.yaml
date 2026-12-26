@@ -1,5 +1,5 @@
 # Homes that released versions wrote, byte for byte.
-exclude: ^crates/potpie-runtime/tests/homes/
+exclude: ^crates/potpie-cli/tests/homes/
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
@@ -42,7 +42,7 @@ repos:
     hooks:
       - id: cargo-fmt
         name: cargo fmt
-        entry: cargo fmt --manifest-path potpie/parsing/Cargo.toml -- --check
+        entry: cargo fmt --all --check
         language: system
-        files: ^potpie/parsing/.*\.rs$
+        files: ^crates/.*\.rs$
         pass_filenames: false

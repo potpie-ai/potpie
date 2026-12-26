@@ -10,13 +10,13 @@ use potpie_core::claims::UtcMicros;
 use potpie_core::document::{read_snapshot_files, snapshot_files};
 use potpie_core::identity::sha256_hex;
 use potpie_core::mutations::canonical_json_bytes;
-use potpie_core::snapshot::normalize_snapshot_v2;
-use potpie_protocol::requests::{ExportSnapshotRequest, ImportSnapshotRequest};
-use potpie_protocol::results::{
+use potpie_core::protocol::requests::{ExportSnapshotRequest, ImportSnapshotRequest};
+use potpie_core::protocol::results::{
     ExecutionMetadata, ExportSnapshotResult, ResetContextResult, SnapshotManifest,
 };
-use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{
+use potpie_core::protocol::{BoundaryError, JsonMap, Timestamp};
+use potpie_core::snapshot::normalize_snapshot_v2;
+use potpie_store::{
     AppliedMutation, Documents, Fingerprint, MutationExecutionLookup, MutationId,
     ProvenanceContext, StoreError,
 };

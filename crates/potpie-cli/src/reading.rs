@@ -4,11 +4,11 @@
 use std::collections::{HashMap, HashSet};
 
 use clap::Args;
+use potpie_core::protocol::requests::ReadRequest;
+use potpie_core::protocol::results::GraphReadResult;
+use potpie_core::protocol::{JsonMap, OperationResult, Payload, Timestamp};
 use potpie_core::workbench;
 use potpie_engine::view::document;
-use potpie_protocol::requests::ReadRequest;
-use potpie_protocol::results::GraphReadResult;
-use potpie_protocol::{JsonMap, OperationResult, Payload, Timestamp};
 use serde_json::{json, Value};
 
 use crate::answer::{time_bounds, Answer, Notes};

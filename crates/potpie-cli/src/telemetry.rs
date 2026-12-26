@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use potpie_runtime::config::atomic_write_file;
+use potpie_cli::runtime::config::atomic_write_file;
 use serde_json::{json, Value};
 
 use crate::accounts::store::config_dir;

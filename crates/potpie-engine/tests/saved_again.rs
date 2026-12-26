@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use potpie_core::protocol::{decode_payload, Operation};
 use potpie_engine::{Engine, ScopedPot, Stores};
-use potpie_protocol::{decode_payload, Operation};
-use potpie_store_api::LocalStoreOptions;
-use potpie_store_lmdb::LmdbStore;
-use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
+use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
+use potpie_store::LocalStoreOptions;
+use potpie_store_local::LmdbStore;
 use serde_json::{json, Value};
 
 /// Runs `test` on the stores in memory and on LMDB.

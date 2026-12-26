@@ -7,7 +7,7 @@ Every crate in the Rust workspace is built **spec-first and proof-first**:
 1. Specifications here define the contracts before Rust code is written.
 2. TLA+ models under `tla/` verify concurrency, recovery, lock ordering, and journal/restore protocols with TLC before implementation.
 3. Kani harnesses and `proptest` suites inside each crate prove the pure invariants defined in `core-invariants.md`.
-4. Shared backend conformance tests in `potpie-store-api` enforce identical behavior across every swappable database implementation.
+4. Shared backend conformance tests in `potpie-store` enforce identical behavior across every swappable database implementation.
 
 ## Decisions
 
@@ -18,7 +18,7 @@ Every crate in the Rust workspace is built **spec-first and proof-first**:
 | Python | `sdk/python` is `potpie-sdk`, a client of the daemon or a managed host, written in Python only. |
 | Distribution | Signed native binaries of `potpie` and `potpie-daemon` for each platform. |
 | Servers | This repository serves one machine. A managed host builds its own server and stores on these crates. |
-| Storage | One LMDB environment for each pot, with its claim vectors in SQ8 files beside it, and SQLite FTS5 for documents. Every store passes the suite in `potpie-store-api`, and the memory store runs it first. |
+| Storage | One LMDB environment for each pot, with its claim vectors in SQ8 files beside it, and SQLite FTS5 for documents. Every store passes the suite in `potpie-store`, and the memory store runs it first. |
 | Embeddings | A built-in hash embedder, and ONNX for real ones. |
 
 ## Python that is left
@@ -27,12 +27,16 @@ A managed host still imports the Python engine from this repository. Until it ru
 
 ## Crates
 
-- `potpie-core` has the rules. They are pure, and Kani and proptest check them.
-- `potpie-protocol` has the wire contract.
-- `potpie-store-api` has the store traits and their conformance suite. `potpie-store-memory` and `potpie-store-lmdb` implement them.
-- `potpie-engine` runs every operation. `Engine` owns the stores and the locks. `ScopedPot` is one caller's view of one pot.
-- `potpie-runtime` adds what a local process needs: its files, its stores and the request endpoint.
-- `potpie-daemon` and `potpie-cli` are the two programs.
+Each crate's `lib.rs` says what it owns, which Potpie crates it may depend on and what it must never touch. `scripts/check-crate-boundaries.py` checks the dependencies.
+
+- `potpie-parsing` finds, extracts and searches files that a caller supplies. It depends on no other Potpie crate.
+- `potpie-integrations` will map provider data to import candidates. It depends only on `potpie-core`, and has no connector yet.
+- `potpie-core` has the rules and the v3 wire contract (`potpie_core::protocol`). They are pure, and Kani and proptest check them.
+- `potpie-store` has the store traits. Its `test-support` feature adds the memory store and the conformance suite that every store passes.
+- `potpie-engine` runs every operation and chooses the embedder. `Engine` owns the stores and the locks. `ScopedPot` is one caller's view of one pot.
+- `potpie-store-local` is the local store: LMDB for each pot, claim vectors beside it and SQLite for documents.
+- `potpie-store-postgres` and `potpie-store-falkordb` will be the hosted stores. They have no code yet.
+- `potpie-cli` builds the two programs, `potpie` and `potpie-daemon`, and the local runtime they share: the files of a home, its stores and the request endpoint.
 
 ## Specification Index
 

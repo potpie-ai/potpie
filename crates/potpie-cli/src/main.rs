@@ -33,9 +33,9 @@ use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use potpie_protocol::requests::RecordRequest;
-use potpie_protocol::{JsonMap, Operation, OperationResult, Payload};
-use potpie_runtime::config::default_home;
+use potpie_cli::runtime::config::default_home;
+use potpie_core::protocol::requests::RecordRequest;
+use potpie_core::protocol::{JsonMap, Operation, OperationResult, Payload};
 
 use crate::accounts::AccountCmd;
 use crate::admin::{BackendCmd, ConfigCmd, DaemonCmd};

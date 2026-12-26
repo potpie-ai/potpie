@@ -113,9 +113,6 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            .
-            potpie/parsing
           shared-key: python-contracts
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -125,7 +122,7 @@ jobs:
       - name: Install the workspace
         run: uv sync --frozen --all-packages --all-extras --no-extra embeddings-gpu
       - name: Build the native programs that the tests start
-        run: cargo build -p potpie-cli -p potpie-daemon --locked
+        run: cargo build -p potpie-cli --locked
       - name: Enable certificate-verified connections to the test ledger
         env:
           POSTGRES_CONTAINER: ${{ job.services.ledger-postgres.id }}
@@ -198,9 +195,6 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            .
-            potpie/parsing
           shared-key: python-engine
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -258,11 +252,13 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint every target
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check the dependencies between crates
+        run: python3 scripts/check-crate-boundaries.py
       # The CLI tests start the daemon beside the CLI, which `cargo test` does
       # not build.
       - name: Test the workspace
         run: |
-          cargo build -p potpie-daemon --locked
+          cargo build -p potpie-cli --locked
           cargo test --workspace --locked
       - name: Test the installers
         run: |
@@ -281,8 +277,8 @@ jobs:
           done
       - name: Build and lint with ONNX Runtime embeddings
         run: >-
-          cargo clippy -p potpie-embed-onnx -p potpie-daemon --all-targets --locked
-          --features potpie-embed-onnx/onnx-runtime -- -D warnings
+          cargo clippy -p potpie-engine -p potpie-cli --all-targets --locked
+          --features potpie-cli/onnx-runtime -- -D warnings
 
   native:
     name: Native programs
@@ -361,7 +357,7 @@ jobs:
           command -v cargo-kani || cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
       - name: Prove the core rules
-        run: cargo kani -p potpie-core -p potpie-protocol --output-format terse
+        run: cargo kani -p potpie-core --output-format terse
 
   ci-ok:
     if: always()
