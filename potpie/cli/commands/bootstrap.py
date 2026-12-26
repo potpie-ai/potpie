@@ -165,8 +165,9 @@ def register(root: typer.Typer) -> None:
             help=(
                 "Embedding mode for local semantic search "
                 "(auto, sentence-transformers, local, none). Defaults to auto: "
-                "all-MiniLM-L6-v2 on ONNX Runtime when the potpie[embeddings] "
-                "or potpie[embeddings-gpu] extra is installed, otherwise the "
+                # Escape the extras' brackets: Rich reads [embeddings] as markup.
+                "all-MiniLM-L6-v2 on ONNX Runtime when the potpie\\[embeddings] "
+                "or potpie\\[embeddings-gpu] extra is installed, otherwise the "
                 "bundled hashing embedder."
             ),
         ),

@@ -556,6 +556,21 @@ def test_default_host_mode_rejects_invalid_env(monkeypatch: pytest.MonkeyPatch) 
         default_host_mode()
 
 
+def test_setup_help_names_the_embedding_extras() -> None:
+    result = runner.invoke(
+        cli_main.app,
+        ["setup", "--help"],
+        color=False,
+        env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"},
+    )
+
+    assert result.exit_code == 0, result.output
+    # Rich wraps long option help across panel borders; drop the box glyphs
+    # before joining so a phrase split over two lines still matches.
+    text = " ".join(result.stdout.replace("│", " ").split())
+    assert "potpie[embeddings] or potpie[embeddings-gpu] extra" in text
+
+
 def test_setup_dry_run_preview(monkeypatch: pytest.MonkeyPatch) -> None:
     metrics = _FakeSetupMetrics()
 
