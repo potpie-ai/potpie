@@ -1380,7 +1380,7 @@ impl GraphAnalytics for LmdbStore {
         })
     }
 
-    fn counts(&self, reader: &Reader) -> Result<GraphCounts, StoreError> {
+    fn counts(&self, reader: &Reader, at: UtcMicros) -> Result<GraphCounts, StoreError> {
         let db = self.pool.get_or_open(&reader.pot_id)?;
         db.read_txn(|rtxn| {
             let mut by_label: BTreeMap<String, usize> = BTreeMap::new();
@@ -1407,8 +1407,19 @@ impl GraphAnalytics for LmdbStore {
                     }
                 }
             }
-            let inactive = read_bitmap(&db.idx_minority, rtxn, "_invalidated")?
-                | read_bitmap(&db.idx_minority, rtxn, "_retired")?;
+            // The index holds every claim with an end, also one that is still ahead.
+            let with_end = read_bitmap(&db.idx_minority, rtxn, "_invalidated")?;
+            let mut inactive = read_bitmap(&db.idx_minority, rtxn, "_retired")?;
+            for ordinal in &all & &with_end {
+                if let Some(bytes) = db.claims.get(rtxn, &ordinal).map_err(map_heed_err)? {
+                    let claim: ClaimFacts<'_> = serde_json::from_slice(bytes).map_err(|e| {
+                        StoreError::Internal(format!("corrupt claim {ordinal}: {e}"))
+                    })?;
+                    if claim.interval.end().is_some_and(|end| end <= at) {
+                        inactive.insert(ordinal);
+                    }
+                }
+            }
             let active = (&all - &inactive).len() as usize;
 
             let mut by_pred: BTreeMap<String, usize> = BTreeMap::new();
@@ -2107,12 +2118,15 @@ reviews: vec![],
         let reopened = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
         assert_eq!(reopened.current_version(&pot).unwrap(), Revision(1));
         assert_eq!(
-            reopened.counts(&Reader::whole(&pot)).unwrap().entity_count,
+            reopened
+                .counts(&Reader::whole(&pot), UtcMicros::from_secs(2_000_000_000))
+                .unwrap()
+                .entity_count,
             2
         );
         assert_eq!(
             reopened
-                .counts(&Reader::whole(&pot))
+                .counts(&Reader::whole(&pot), UtcMicros::from_secs(2_000_000_000))
                 .unwrap()
                 .active_claim_count,
             1
@@ -2145,6 +2159,31 @@ reviews: vec![],
                         if read.is_err() {
                             all_read.wait();
                         }
+                        read
+                    })
+                })
+                .collect();
+            let read = readers.into_iter().map(|reader| reader.join().unwrap());
+            read.filter_map(Result::err).collect()
+        });
+        assert!(failed.is_empty(), "{} failed: {}", failed.len(), failed[0]);
+    }
+
+    /// A reader slot is free again when its read ends, and not only when its
+    /// thread does. So more threads than slots can read, one after another.
+    #[test]
+    fn a_thread_that_has_read_holds_no_slot() {
+        const THREADS: usize = 1_100;
+        let (_dir, store) = temp_store();
+        let db = store.pool.get_or_open(&PotId::from("pot")).unwrap();
+        // Every thread is still alive when the last one reads.
+        let all_read = std::sync::Barrier::new(THREADS);
+        let failed: Vec<_> = std::thread::scope(|threads| {
+            let readers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    threads.spawn(|| {
+                        let read = db.read_txn(|_| Ok(()));
+                        all_read.wait();
                         read
                     })
                 })
@@ -2196,7 +2235,13 @@ reviews: vec![],
         for i in 0..5 {
             let pot = PotId(format!("pot-lru-{i}"));
             assert_eq!(store.current_version(&pot).unwrap(), Revision(1));
-            assert_eq!(store.counts(&Reader::whole(&pot)).unwrap().entity_count, 1);
+            assert_eq!(
+                store
+                    .counts(&Reader::whole(&pot), UtcMicros::from_secs(2_000_000_000))
+                    .unwrap()
+                    .entity_count,
+                1
+            );
         }
     }
 
@@ -2292,7 +2337,7 @@ reviews: vec![],
                             }
                         }
                     }
-                    prop_assert_eq!(mem.counts(&Reader::whole(&pot)).unwrap(), lmdb.counts(&Reader::whole(&pot)).unwrap());
+                    prop_assert_eq!(mem.counts(&Reader::whole(&pot), UtcMicros::from_secs(2_000_000_000)).unwrap(), lmdb.counts(&Reader::whole(&pot), UtcMicros::from_secs(2_000_000_000)).unwrap());
                     prop_assert_eq!(mem.claim_summary(&Reader::whole(&pot)).unwrap(), lmdb.claim_summary(&Reader::whole(&pot)).unwrap());
                 }
             }

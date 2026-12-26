@@ -247,7 +247,7 @@ impl ScopedPot {
 
     pub async fn counts(&self) -> Result<GraphCounts, BoundaryError> {
         let read = |pot: &Self| {
-            let counts = pot.graph().counts(&pot.reader);
+            let counts = pot.graph().counts(&pot.reader, now_utc_micros());
             counts.map_err(store_to_proto)
         };
         self.turn(Operation::DataPlaneStatus, read).await

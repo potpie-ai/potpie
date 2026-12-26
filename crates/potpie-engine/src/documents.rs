@@ -11,6 +11,7 @@ use potpie_core::document::{
     check_slug, ChunkRef, DocumentError, Imported, Manifest, ResourceId, Section, Source,
     RESOURCE_PREFIX,
 };
+use potpie_core::identity::MAX_NAME_BYTES;
 use potpie_core::mutations::{
     InvalidationOp, MutationActor, MutationBatch, ReviewMark, SemanticMutation,
     SemanticMutationRequest,
@@ -413,6 +414,21 @@ impl ScopedPot {
         let doc = required(&request_in.doc)?;
         let source = Source::read(&request_in.files, request_in.allow_degraded);
         let mut source = source.map_err(refused)?;
+        // The graph gets an entity for the document and for each section, and
+        // no store holds a longer name (`MUT-9`). Nothing is stored for one.
+        let keys = source.sections.iter();
+        let mut keys = keys.map(|one| section_key(doc, &one.slug));
+        let long = |key: &String| key.len() > MAX_NAME_BYTES;
+        if let Some(key) = keys.find(long).or(Some(document_key(doc)).filter(long)) {
+            let message = format!(
+                "the graph key {key:?} has {} bytes; a name has at most {MAX_NAME_BYTES}",
+                key.len()
+            );
+            let error = DocumentError::new("name_too_long", message);
+            return Err(refused(error.next_action(
+                "Use a shorter name for the document or its section.",
+            )));
+        }
         let seen = self.seen().seen_documents(vec![doc.to_owned()]);
         if seen.map_err(store_to_proto)?.is_empty() {
             let stored = store.manifest(self.pot_id(), doc, None);
@@ -1030,6 +1046,33 @@ mod tests {
         assert!(graph.ok, "{graph:?}");
         assert_eq!(result.missing_claim_keys, [""; 0]);
         result
+    }
+
+    /// `MUT-9`: the graph holds no name over 511 bytes, so a document that
+    /// needs one is refused before its text is stored.
+    #[test]
+    fn a_document_with_a_name_too_long_for_the_graph_stores_nothing() {
+        let runtime = memory_pot();
+        let doc = "a".repeat(505);
+        let section = json!({ "slug": "body", "title": "Body", "summary": "all of it",
+            "chunks": [{ "seq": 0, "label": "All" }] });
+        let files = BTreeMap::from([
+            (
+                "meta.json".to_owned(),
+                json!({ "sections": [section] }).to_string(),
+            ),
+            ("body/0000.txt".to_owned(), "the text".to_owned()),
+        ]);
+        let request = ResourceImportRequest {
+            doc: doc.clone(),
+            files,
+            ..Default::default()
+        };
+        let refused = runtime.import_document(request, "test").unwrap_err();
+        assert_eq!(refused.code, "name_too_long", "{refused:?}");
+        let documents = runtime.require_documents().unwrap();
+        let stored = documents.manifest(runtime.pot_id(), &doc, None).unwrap();
+        assert!(stored.is_none());
     }
 
     /// Writes a claim that cites a chunk, and returns its key.

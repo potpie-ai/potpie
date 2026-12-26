@@ -425,6 +425,33 @@ pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
     assert_eq!(store.list(&pot).unwrap().len(), 5);
 }
 
+/// Verify `CLM-9` for the counts: a claim is active until its end has come.
+fn verify_counts_of_a_claim_with_an_end<S: GraphMutationDoor + GraphAnalytics>(store: &S) {
+    let pot = PotId::from("pot-counts");
+    let start = UtcMicros::from_secs(1_700_000_000);
+    let end = UtcMicros::from_secs(4_102_444_800);
+    let mut batch = sample_batch("api", "core", start);
+    let until = serde_json::json!(end.to_iso8601());
+    batch.edge_upserts[0]
+        .properties
+        .insert("valid_until".into(), until);
+    let prepared = PreparedMutation::from_batch(Some(MutationId::from("m-counts")), batch);
+    store
+        .compare_and_apply(&pot, Revision(0), &prepared, None)
+        .unwrap();
+    let active = |at| {
+        let counts = store.counts(&Reader::whole(&pot), at).unwrap();
+        counts.active_claim_count
+    };
+    assert_eq!(active(UtcMicros(end.0 - 1)), 1);
+    assert_eq!(active(end), 0);
+}
+
+/// A moment after every time that these checks write.
+fn later() -> UtcMicros {
+    UtcMicros::from_secs(2_000_000_000)
+}
+
 /// Verify Snapshot v2 export/import, inspection BFS/path, and analytics.
 pub fn verify_snapshot_and_query_contract<
     S: GraphMutationDoor + ClaimQuery + GraphInspection + GraphAnalytics + GraphSnapshot,
@@ -467,9 +494,10 @@ pub fn verify_snapshot_and_query_contract<
         .unwrap();
 
     // Counts & freshness
-    let counts = store.counts(&Reader::whole(&pot_a)).unwrap();
+    let counts = store.counts(&Reader::whole(&pot_a), later()).unwrap();
     assert_eq!(counts.entity_count, 3);
     assert_eq!(counts.active_claim_count, 2);
+    verify_counts_of_a_claim_with_an_end(store);
     let summary = store.claim_summary(&Reader::whole(&pot_a)).unwrap();
     let start = Some(t1);
     assert_eq!(
@@ -538,12 +566,15 @@ pub fn verify_snapshot_and_query_contract<
         .unwrap();
     assert_eq!(imported.disposition, WriteDisposition::Applied);
     assert_eq!(
-        store.counts(&Reader::whole(&pot_b)).unwrap().entity_count,
+        store
+            .counts(&Reader::whole(&pot_b), later())
+            .unwrap()
+            .entity_count,
         3
     );
     assert_eq!(
         store
-            .counts(&Reader::whole(&pot_b))
+            .counts(&Reader::whole(&pot_b), later())
             .unwrap()
             .active_claim_count,
         2
@@ -844,7 +875,7 @@ pub fn verify_journal_restore_contract<
     }
     let at = |seconds: i64| UtcMicros::from_secs(1_700_000_000 + seconds);
     let counts = || {
-        let counts = store.counts(&Reader::whole(&pot)).unwrap();
+        let counts = store.counts(&Reader::whole(&pot), later()).unwrap();
         (counts.entity_count, counts.active_claim_count)
     };
 
@@ -1734,8 +1765,8 @@ where
         assert_eq!(walk(&nobody, "team:t2").0.len(), 0);
     }
     assert_eq!(
-        store.counts(&restricted).unwrap(),
-        store.counts(&whole).unwrap()
+        store.counts(&restricted, later()).unwrap(),
+        store.counts(&whole, later()).unwrap()
     );
     assert_eq!(
         store.claim_summary(&restricted).unwrap(),

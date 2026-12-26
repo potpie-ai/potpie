@@ -36,6 +36,73 @@ const SNIPPET_CHARS: usize = 240;
 /// How long a statement waits for another process.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The tables of a pot's documents.
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS pot (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        -- The graph revision of the last reset.
+        purged INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO pot VALUES (1, 0);
+    CREATE TABLE IF NOT EXISTS documents (
+        slug TEXT PRIMARY KEY,
+        -- NULL after the document was deleted.
+        current INTEGER,
+        highest INTEGER NOT NULL,
+        -- The graph revision at which the document last changed.
+        changed INTEGER NOT NULL,
+        source_ref TEXT
+    );
+    CREATE TABLE IF NOT EXISTS revisions (
+        slug TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        manifest TEXT NOT NULL,
+        PRIMARY KEY (slug, revision)
+    );
+    CREATE TABLE IF NOT EXISTS texts (
+        text_id INTEGER PRIMARY KEY,
+        slug TEXT NOT NULL,
+        section TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        -- The first revision with this text. It holds until the next.
+        since INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        UNIQUE (slug, section, seq, since)
+    );
+    -- The chunks of the current revisions.
+    CREATE TABLE IF NOT EXISTS chunks (
+        chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        slug TEXT NOT NULL,
+        section TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        label TEXT NOT NULL,
+        text_id INTEGER NOT NULL,
+        -- The text without its credentials, if it has any.
+        safe TEXT,
+        UNIQUE (slug, section, seq)
+    );
+    CREATE VIEW IF NOT EXISTS shown AS
+        SELECT chunk_id, title, label, COALESCE(safe, body) AS body
+        FROM chunks JOIN texts USING (text_id);
+    CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
+        title,
+        label,
+        body,
+        content = 'shown',
+        content_rowid = 'chunk_id',
+        tokenize = \"unicode61 tokenchars '_'\"
+    );
+    CREATE TABLE IF NOT EXISTS windows (
+        window_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chunk_id INTEGER NOT NULL REFERENCES chunks ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        embedded INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS windows_by_chunk ON windows (chunk_id);
+    CREATE INDEX IF NOT EXISTS windows_pending ON windows (window_id)
+        WHERE embedded = 0;";
+
 struct PotSqlite {
     conn: Connection,
     last_used: AtomicU64,
@@ -56,75 +123,15 @@ impl PotSqlite {
         };
         conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
         use_wal(&conn).map_err(map_sql_err)?;
-        conn.execute_batch(&format!(
-            "PRAGMA synchronous = {sync_mode};
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS pot (
-                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                 -- The graph revision of the last reset.
-                 purged INTEGER NOT NULL
-             );
-             INSERT OR IGNORE INTO pot VALUES (1, 0);
-             CREATE TABLE IF NOT EXISTS documents (
-                 slug TEXT PRIMARY KEY,
-                 -- NULL after the document was deleted.
-                 current INTEGER,
-                 highest INTEGER NOT NULL,
-                 -- The graph revision at which the document last changed.
-                 changed INTEGER NOT NULL,
-                 source_ref TEXT
-             );
-             CREATE TABLE IF NOT EXISTS revisions (
-                 slug TEXT NOT NULL,
-                 revision INTEGER NOT NULL,
-                 manifest TEXT NOT NULL,
-                 PRIMARY KEY (slug, revision)
-             );
-             CREATE TABLE IF NOT EXISTS texts (
-                 text_id INTEGER PRIMARY KEY,
-                 slug TEXT NOT NULL,
-                 section TEXT NOT NULL,
-                 seq INTEGER NOT NULL,
-                 -- The first revision with this text. It holds until the next.
-                 since INTEGER NOT NULL,
-                 body TEXT NOT NULL,
-                 UNIQUE (slug, section, seq, since)
-             );
-             -- The chunks of the current revisions.
-             CREATE TABLE IF NOT EXISTS chunks (
-                 chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 slug TEXT NOT NULL,
-                 section TEXT NOT NULL,
-                 seq INTEGER NOT NULL,
-                 title TEXT NOT NULL,
-                 label TEXT NOT NULL,
-                 text_id INTEGER NOT NULL,
-                 -- The text without its credentials, if it has any.
-                 safe TEXT,
-                 UNIQUE (slug, section, seq)
-             );
-             CREATE VIEW IF NOT EXISTS shown AS
-                 SELECT chunk_id, title, label, COALESCE(safe, body) AS body
-                 FROM chunks JOIN texts USING (text_id);
-             CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
-                 title,
-                 label,
-                 body,
-                 content = 'shown',
-                 content_rowid = 'chunk_id',
-                 tokenize = \"unicode61 tokenchars '_'\"
-             );
-             CREATE TABLE IF NOT EXISTS windows (
-                 window_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 chunk_id INTEGER NOT NULL REFERENCES chunks ON DELETE CASCADE,
-                 ordinal INTEGER NOT NULL,
-                 embedded INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE INDEX IF NOT EXISTS windows_by_chunk ON windows (chunk_id);
-             CREATE INDEX IF NOT EXISTS windows_pending ON windows (window_id)
-                 WHERE embedded = 0;"
-        ))
-        .map_err(map_sql_err)?;
+        let pragmas = format!("PRAGMA synchronous = {sync_mode}; PRAGMA foreign_keys = ON;");
+        conn.execute_batch(&pragmas).map_err(map_sql_err)?;
+        // A pot that has its tables opens with reads only, so it does not wait
+        // for a process that writes. This index is the last thing `SCHEMA` makes.
+        let last = "SELECT 1 FROM sqlite_master WHERE name = 'windows_pending'";
+        let made = conn.query_row(last, [], |_| Ok(())).optional();
+        if made.map_err(map_sql_err)?.is_none() {
+            conn.execute_batch(SCHEMA).map_err(map_sql_err)?;
+        }
 
         Ok(Self {
             conn,

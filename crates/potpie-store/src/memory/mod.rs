@@ -603,7 +603,7 @@ impl GraphAnalytics for MemoryGraphStore {
         })
     }
 
-    fn counts(&self, reader: &Reader) -> Result<GraphCounts, StoreError> {
+    fn counts(&self, reader: &Reader, at: UtcMicros) -> Result<GraphCounts, StoreError> {
         self.with_pot_read(&reader.pot_id, |state| {
             let Some(st) = state else {
                 return Ok(GraphCounts::default());
@@ -630,7 +630,7 @@ impl GraphAnalytics for MemoryGraphStore {
             {
                 total += 1;
                 *by_pred.entry(c.predicate.clone()).or_insert(0) += 1;
-                if !c.retired && c.interval.end().is_none() {
+                if !c.retired && c.interval.end().is_none_or(|end| end > at) {
                     active += 1;
                 }
             }
