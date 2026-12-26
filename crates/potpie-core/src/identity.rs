@@ -338,6 +338,37 @@ pub fn entity_key_prefix(key: &str) -> Option<&str> {
 /// The longest name that every store can use as a key (`MUT-9`). LMDB sets it.
 pub const MAX_NAME_BYTES: usize = 511;
 
+/// The start of a text, and the digest that tells it from others (REC-4, REC-5).
+pub(crate) fn shortened(text: &str, digest: &str) -> String {
+    let cut = (0..=text.len().min(48)).rfind(|&at| text.is_char_boundary(at));
+    format!("{}-{digest}", &text[..cut.unwrap_or(0)])
+}
+
+/// REC-5: An entity key that fits, with its prefix kept. A text after the last
+/// colon is cut, or else everything after the first one.
+pub fn short_entity_key(key: &str) -> String {
+    if key.len() <= MAX_NAME_BYTES {
+        return key.to_owned();
+    }
+    let cut = |text: &str| shortened(text, &sha256_hex_prefix(text.as_bytes(), 16));
+    [key.rsplit_once(':'), key.split_once(':')]
+        .into_iter()
+        .flatten()
+        .map(|(prefix, text)| format!("{prefix}:{}", cut(text)))
+        .find(|key| key.len() <= MAX_NAME_BYTES)
+        .unwrap_or_else(|| cut(key))
+}
+
+/// UPG-13: The name that an upgrade gives to an environment or a subgraph that
+/// is too long. Case does not tell two of them apart.
+pub fn short_name(name: &str) -> String {
+    if name.len() <= MAX_NAME_BYTES {
+        return name.to_owned();
+    }
+    let name = name.trim().to_lowercase();
+    shortened(&name, &sha256_hex_prefix(name.as_bytes(), 16))
+}
+
 /// ID-7: The key an entity is stored under, in lowercase and with `_` for each
 /// run of whitespace.
 pub fn canonical_entity_key(key: &str) -> String {
@@ -652,6 +683,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// REC-5 and UPG-13.
+    #[test]
+    fn a_long_name_is_cut_to_one_that_fits_and_stays_apart() {
+        let long = "\u{e9}".repeat(300);
+        for (key, start) in [
+            (format!("decision:{long}"), "decision:\u{e9}"),
+            (
+                format!("activity:verification:{long}"),
+                "activity:verification:\u{e9}",
+            ),
+            // Nothing after the last colon could be cut enough.
+            (format!("code:{long}:a"), "code:\u{e9}"),
+            (long.clone(), "\u{e9}"),
+        ] {
+            let short = short_entity_key(&key);
+            assert!(
+                short.len() <= MAX_NAME_BYTES && short.starts_with(start),
+                "{short}"
+            );
+            assert_eq!(short_entity_key(&short), short);
+            assert_ne!(short_entity_key(&format!("{key}b")), short);
+        }
+        let fits = format!("service:{}", "a".repeat(503));
+        assert_eq!(short_entity_key(&fits), fits);
+        assert_eq!(
+            short_name(&"Prod".repeat(200)),
+            short_name(&"prod".repeat(200))
+        );
     }
 }
 

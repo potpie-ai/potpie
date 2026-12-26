@@ -10,7 +10,7 @@ use std::fmt::Write;
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 
-use crate::identity::{sha256_hex_prefix, slugify, MAX_NAME_BYTES};
+use crate::identity::{sha256_hex_prefix, short_entity_key, shortened, slugify};
 use crate::ontology::{EntityLabel, RecordType};
 use crate::repository::RepositoryIdentity;
 
@@ -636,21 +636,10 @@ fn slug(text: &str) -> String {
     slugify(&text.to_lowercase()).unwrap_or_else(|_| "untitled".to_owned())
 }
 
-/// The start of a slug, and the digest that tells it from others (REC-4, REC-5).
-fn shortened(slug: &str, digest: &str) -> String {
-    format!("{}-{digest}", &slug[..slug.len().min(48)])
-}
-
 /// The key of an entity that a text names. A slug that is too long for a key
 /// is cut (REC-5).
 fn key_of(prefix: &str, text: &str) -> String {
-    let slug = slug(text);
-    let key = format!("{prefix}:{slug}");
-    if key.len() <= MAX_NAME_BYTES {
-        return key;
-    }
-    let digest = sha256_hex_prefix(slug.as_bytes(), 16);
-    format!("{prefix}:{}", shortened(&slug, &digest))
+    short_entity_key(&format!("{prefix}:{}", slug(text)))
 }
 
 fn joined(first: &str, second: &str) -> String {

@@ -3,7 +3,7 @@
 //! Enforces `SCP-1` to `SCP-6` from `spec/rust-port/core-invariants.md`.
 
 use crate::claims::ClaimRow;
-use crate::identity::slugify;
+use crate::identity::{short_name, slugify};
 use crate::repository::RepositoryIdentity;
 
 const POLICY: &str = "POLICY_APPLIES_TO";
@@ -42,7 +42,7 @@ impl CodeScope {
             "language" => self.languages.push(word()),
             "framework" => self.frameworks.push(word()),
             "audience" => self.audiences.push(word()),
-            _ => self.environments.push(word()),
+            _ => self.environments.push(short_name(&word())),
         }
         true
     }

@@ -164,6 +164,81 @@ fn an_upgrade_keeps_what_a_release_wrote() {
     }
 }
 
+/// UPG-13. 2.1.0 wrote this home with a long decision, and with a plan that has
+/// a long service, environment and idempotency key.
+#[test]
+fn an_upgrade_shortens_names_that_the_stores_cannot_hold() {
+    let dir = home("2.1.0-long");
+    let pot = "pot_24bd693b3b02";
+    let old = old_rows(dir.path());
+    let text = |row: &Value, name: &str| row[name].as_str().unwrap().to_owned();
+    let (decision, service) = (text(&old[0], "subject_key"), text(&old[1], "object_key"));
+    let environment = text(&old[1], "environment");
+    assert!([&decision, &service, &environment]
+        .iter()
+        .all(|name| name.len() > 511));
+
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    assert!(
+        report.notes[0].starts_with("3 names "),
+        "{:?}",
+        report.notes
+    );
+    let folder = dir.path().join("stores/graphs");
+    let read = || {
+        let store = LmdbStore::open(&folder, LocalStoreOptions::default()).unwrap();
+        store.whole(&PotId(pot.to_owned())).unwrap()
+    };
+    let whole = read();
+    for long in [&decision, &service] {
+        let kept = |one: &&potpie_store_api::GraphEntity| {
+            one.properties.get("legacy_key") == Some(&long.as_str().into())
+        };
+        assert_eq!(whole.entities.iter().filter(kept).count(), 1, "{long}");
+    }
+    let claims = &whole.claims;
+    let ids: BTreeSet<_> = claims.iter().map(|one| one.record_id.clone()).collect();
+    assert_eq!(ids, old.iter().map(|row| text(row, "record_id")).collect());
+    let link = claims
+        .iter()
+        .find(|one| one.predicate == "DEPENDS_ON")
+        .unwrap();
+    assert_eq!(link.properties["legacy_environment"], environment.as_str());
+
+    // The same decision again is the one that is there.
+    let summary = "Use LMDB for the graph store because it needs no server and ".repeat(12);
+    let mut record = serde_json::json!({
+        "record_type": "decision", "summary": summary.trim(), "details": { "rationale": "fast" },
+    });
+    let again = ask(dir.path(), pot, "record", record.clone());
+    assert_eq!(again["status"], "duplicate", "{again}");
+    // From another source it is about the same entity.
+    record["source_refs"] = serde_json::json!(["pr-7"]);
+    let other = ask(dir.path(), pot, "record", record);
+    assert_eq!(other["status"], "recorded", "{other}");
+    assert_eq!(read().entities.len(), whole.entities.len());
+
+    // Whoever knows only the full name of the environment still finds the claim.
+    let find = |environment: &str| {
+        let request = serde_json::json!({
+            "subgraph": "infra_topology", "view": "service_neighborhood",
+            "scope": { "service": "web" }, "environment": environment,
+        });
+        ask(dir.path(), pot, "read", request)["items"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert!(find(&environment) > 0 && find(&environment.to_uppercase()) > 0);
+    assert_eq!(find(&format!("{environment}x")), 0);
+    let request = serde_json::json!({
+        "subgraph": "infra_topology", "view": "service_neighborhood",
+        "scope": { "service": service }, "environment": environment,
+    });
+    let found = ask(dir.path(), pot, "read", request);
+    assert!(!found["items"].as_array().unwrap().is_empty(), "{found}");
+}
+
 /// UPG-4 and UPG-5: an upgrade that stops anywhere after its switch goes on
 /// when somebody opens the stores.
 #[test]
