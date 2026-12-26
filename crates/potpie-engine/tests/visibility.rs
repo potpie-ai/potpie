@@ -5,20 +5,29 @@
 
 use std::sync::Arc;
 
+use potpie_core::mutations::{EntityUpsert, MutationBatch};
 use potpie_core::protocol::{decode_payload, Operation, OperationSet};
 use potpie_core::visibility::{Allowed, Origin};
 use potpie_engine::{Actor, Engine, ScopedPot, Stores};
 use potpie_store::memory::{
     MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
 };
-use potpie_store::HashEmbedder;
+use potpie_store::{
+    DurabilityMode, GraphStore, HashEmbedder, LocalStoreOptions, PotId, PreparedMutation,
+    ProvenanceContext, Revision,
+};
+use potpie_store_local::LmdbStore;
 use serde_json::{json, Value};
 
 const SECRET_CHUNK: &str = "potpie://res/secret-plan/a/0000@rev1";
 
 fn engine() -> Engine {
+    engine_on(Arc::new(MemoryGraphStore::new()))
+}
+
+fn engine_on(graph: Arc<dyn GraphStore>) -> Engine {
     Engine::new(Stores {
-        graph: Arc::new(MemoryGraphStore::new()),
+        graph,
         plans: Arc::new(MemoryPlanStore::new()),
         embedder: Some(Arc::new(HashEmbedder::default())),
         inbox: Some(Arc::new(MemoryInboxStore::new())),
@@ -310,4 +319,97 @@ fn a_restricted_writer_cannot_overrule_what_they_cannot_read() {
     let nothing = other.only(Allowed::only(vec![1], &[]).unwrap());
     let status = get(&nothing, "data_plane_status", json!({}));
     assert_eq!(status["counts"]["claims"], 0);
+}
+
+/// Follows every cursor, and returns the sequences in the order of the pages.
+fn follow(pot: &ScopedPot, mut request: Value) -> Vec<u64> {
+    let mut sequences = Vec::new();
+    loop {
+        let page = get(pot, "commits", request.clone())["document"].take();
+        let headers = page["headers"].as_array().unwrap();
+        assert!(headers.len() as u64 <= request["limit"].as_u64().unwrap());
+        sequences.extend(headers.iter().map(|one| one["sequence"].as_u64().unwrap()));
+        if page["next_cursor"].is_null() {
+            return sequences;
+        }
+        assert_ne!(page["next_cursor"], request["cursor"]);
+        request["cursor"] = page["next_cursor"].clone();
+    }
+}
+
+/// VIS-6 and JRN-8: a long run of hidden commits does not cut the list short.
+#[test]
+fn every_page_together_holds_each_visible_commit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = LocalStoreOptions {
+        durability: DurabilityMode::Bulk,
+        ..LocalStoreOptions::default()
+    };
+    let lmdb = LmdbStore::open(dir.path(), options).unwrap();
+    let stores: [Arc<dyn GraphStore>; 2] = [Arc::new(MemoryGraphStore::new()), Arc::new(lmdb)];
+    for store in stores {
+        let engine = engine_on(store.clone());
+        let (open, hidden) = (from(&engine, 1), from(&engine, 2));
+        let reader = restricted(&engine, 1);
+        let mut written = 0;
+        let mut add = |pot: &ScopedPot| {
+            written += 1;
+            let (subject, object) = (format!("service:a{written}"), format!("service:b{written}"));
+            write(pot, link(&subject, &object, &[]));
+        };
+        let check = |filter: Value| {
+            let mut all = filter.clone();
+            all["limit"] = json!(200);
+            let mut seen = follow(&open, all);
+            seen.retain(|sequence| {
+                let show = json!({ "commit_id": format!("commit-gen-1-{sequence}") });
+                get(&reader, "commit_show", show)["document"]["ok"] == true
+            });
+            for limit in [1, 3] {
+                let mut request = filter.clone();
+                request["limit"] = json!(limit);
+                let found = follow(&reader, request);
+                assert_eq!(found, seen, "{filter} by {limit}");
+            }
+            seen
+        };
+
+        // One call reads eight pages of the store, so up to ten pages of hidden
+        // commits put a visible one on both sides of that bound.
+        add(&open);
+        add(&open);
+        for _ in 0..30 {
+            add(&hidden);
+            assert_eq!(check(json!({})), [2, 1]);
+        }
+        add(&open);
+        assert_eq!(check(json!({})), [33, 2, 1]);
+        assert_eq!(check(json!({ "actor": "user-1" })), [33, 2, 1]);
+        assert!(check(json!({ "actor": "user-2" })).is_empty());
+
+        // The store gives up on a page after 10,000 commits that the filter
+        // leaves out. That page is empty, and it is one of the eight.
+        for _ in 0..7 {
+            add(&hidden);
+        }
+        let pot_id = PotId("pot".into());
+        let mut batch = MutationBatch::default();
+        batch.entity_upserts.push(EntityUpsert {
+            entity_key: "service:other".into(),
+            labels: Vec::new(),
+            properties: Default::default(),
+        });
+        let batch = PreparedMutation::from_batch(None, batch);
+        let other = ProvenanceContext {
+            actor_user_id: Some("other".into()),
+            origin: Some("other".into()),
+            ..Default::default()
+        };
+        for revision in 40..10_040 {
+            let written =
+                store.compare_and_apply(&pot_id, Revision(revision), &batch, Some(&other));
+            assert_eq!(written.unwrap().revision, Revision(revision + 1));
+        }
+        assert_eq!(check(json!({ "origin": "mutation" })), [33, 2, 1]);
+    }
 }

@@ -227,16 +227,18 @@ impl ScopedGraph<'_> {
         }
     }
 
-    /// A page of the commits that the reader sees. It can be short and still
-    /// have a next one.
+    /// A page of the commits that the reader sees. It can be short, or empty, and
+    /// still have a next one, which starts at the first commit not looked at.
     pub fn commits(&self, filter: &CommitFilter<'_>) -> Result<CommitPage, StoreError> {
-        let mut page = self.store.list_commits(self.pot_id(), filter)?;
         if self.reader.allowed.is_none() {
-            return Ok(page);
+            return self.store.list_commits(self.pot_id(), filter);
         }
+        let mut filter = filter.clone();
         let mut seen = Vec::new();
         for _ in 0..COMMIT_PAGES {
-            for commit in std::mem::take(&mut page.commits) {
+            let page = self.store.list_commits(self.pot_id(), &filter)?;
+            filter.before = page.next_before;
+            for commit in page.commits {
                 if self.commit(&commit.commit_id)?.is_some() {
                     seen.push(commit);
                 }
@@ -246,20 +248,17 @@ impl ScopedGraph<'_> {
             }
             let last = seen.last().filter(|_| seen.len() == filter.limit);
             if let Some(last) = last {
-                page.next_before = Some(last.sequence).filter(|&sequence| sequence > 1);
+                filter.before = Some(last.sequence).filter(|&sequence| sequence > 1);
                 break;
             }
-            let Some(before) = page.next_before else {
+            if filter.before.is_none() {
                 break;
-            };
-            let next = CommitFilter {
-                before: Some(before),
-                ..filter.clone()
-            };
-            page = self.store.list_commits(self.pot_id(), &next)?;
+            }
         }
-        page.commits = seen;
-        Ok(page)
+        Ok(CommitPage {
+            commits: seen,
+            next_before: filter.before,
+        })
     }
 }
 
