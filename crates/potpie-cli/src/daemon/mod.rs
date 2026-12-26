@@ -712,6 +712,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_pot_list_does_not_show_an_unread_pot_as_empty() {
+        let dir = tempdir().unwrap();
+        let daemon = RunningDaemon::start(DaemonConfig::for_home(dir.path()))
+            .await
+            .unwrap();
+        let pots = LocalPotCatalog::new(dir.path());
+        pots.create("empty", true).unwrap();
+        let (unread, _) = pots.create("unread", false).unwrap();
+        // The store can't open a pot when a file is in the place of its folder.
+        let graphs = crate::runtime::upgrade::stores_folder(dir.path())
+            .unwrap()
+            .join("graphs");
+        let folder = potpie_core::identity::pot_dir_name(&unread.pot_id);
+        std::fs::write(graphs.join(folder), "").unwrap();
+
+        let (status, _, body) = http_tcp(
+            daemon.ui_addr,
+            "GET",
+            "/ui/api/pots",
+            &daemon.ui_addr.to_string(),
+            &[("authorization", &format!("Bearer {}", daemon.token))],
+            vec![],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let row = |name: &str| {
+            let rows = listed["pots"].as_array().unwrap();
+            rows.iter().find(|row| row["name"] == name).unwrap()
+        };
+        assert_eq!(row("empty")["counts"]["claims"], 0, "{listed}");
+        assert!(row("unread").get("counts").is_none(), "{listed}");
+        assert_eq!(listed["counts_complete"], false);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_daemon_starts_only_with_state_that_it_can_read() {
         let start = |home: &std::path::Path| RunningDaemon::start(DaemonConfig::for_home(home));
         for file in ["pots.json", "config.json"] {
