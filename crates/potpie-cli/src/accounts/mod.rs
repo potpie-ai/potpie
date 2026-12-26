@@ -15,7 +15,7 @@ use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use clap::Subcommand;
-use potpie_protocol::{JsonMap, Timestamp};
+use potpie_core::protocol::{JsonMap, Timestamp};
 use reqwest::{RequestBuilder, Url};
 use serde_json::{json, Map, Value};
 

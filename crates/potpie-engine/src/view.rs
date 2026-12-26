@@ -8,12 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use potpie_core::include::Include;
 use potpie_core::mutations::display_properties;
 use potpie_core::ontology::{EntityLabel, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
+use potpie_core::protocol::requests::ReadRequest;
+use potpie_core::protocol::results::{AgentEnvelope, EvidenceItem, GraphReadResult};
+use potpie_core::protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_core::redaction::redact;
 use potpie_core::workbench::{self, View};
-use potpie_protocol::requests::ReadRequest;
-use potpie_protocol::results::{AgentEnvelope, EvidenceItem, GraphReadResult};
-use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{EntityKey, PotId};
+use potpie_store::{EntityKey, PotId};
 use serde_json::{json, Value};
 
 use crate::entities::display_labels;
@@ -904,7 +904,7 @@ fn has(request: &ReadRequest, key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use potpie_protocol::{OperationResult, Payload};
+    use potpie_core::protocol::{OperationResult, Payload};
 
     use super::*;
     use crate::engine::{memory_pot, ScopedPot};

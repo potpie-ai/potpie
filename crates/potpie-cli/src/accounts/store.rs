@@ -6,8 +6,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use potpie_protocol::JsonMap;
-use potpie_runtime::config::{open_lock, replace_private};
+use potpie_cli::runtime::config::{open_lock, replace_private};
+use potpie_core::protocol::JsonMap;
 use serde_json::Value;
 
 use crate::client::ClientError;

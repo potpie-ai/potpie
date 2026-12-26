@@ -1,7 +1,7 @@
 //! What a command prints, and the envelope of the `graph` commands (CLI-2 and
 //! CLI-3 in `spec/rust-port/interfaces.md`).
 
-use potpie_protocol::Timestamp;
+use potpie_core::protocol::Timestamp;
 use serde_json::{json, Map, Value};
 
 use crate::client::ClientError;

@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use potpie_daemon::{DaemonConfig, RunningDaemon};
+use potpie_cli::daemon::{DaemonConfig, RunningDaemon};
 use tempfile::tempdir;
 
 fn potpie_bin() -> &'static str {

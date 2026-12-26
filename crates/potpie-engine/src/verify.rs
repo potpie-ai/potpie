@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use potpie_core::claims::ClaimRow;
 use potpie_core::mutations::EdgeUpsert;
-use potpie_protocol::results::GraphIngestionVerificationResult;
-use potpie_protocol::{BoundaryError, Timestamp};
-use potpie_store_api::{EntityKey, PotId, Reader, StoreError};
+use potpie_core::protocol::results::GraphIngestionVerificationResult;
+use potpie_core::protocol::{BoundaryError, Timestamp};
+use potpie_store::{EntityKey, PotId, Reader, StoreError};
 use serde_json::json;
 
 use crate::engine::store_to_proto;

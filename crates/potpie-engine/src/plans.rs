@@ -14,16 +14,16 @@ use potpie_core::mutations::{
     MutationBatch, MutationRisk, SemanticMutation, SemanticMutationRequest,
 };
 use potpie_core::ontology::{GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
-use potpie_core::visibility::{self, Origin};
-use potpie_protocol::results::{
+use potpie_core::protocol::results::{
     ClaimClosureResolution, ClaimInterval, ClaimTarget, ExecutionMetadata, GraphMutationApproval,
     GraphMutationCommitResult, GraphMutationDiff, GraphMutationProposal, SemanticMutationResult,
     SemanticMutationValidationIssue,
 };
-use potpie_protocol::{BoundaryError, ErrorCategory, JsonMap, RetryPosture, Timestamp};
-use potpie_store_api::delta::{settle_batch, StoredClaims};
-use potpie_store_api::restore::{commit_sequence, still_holds, CommitFilter};
-use potpie_store_api::{
+use potpie_core::protocol::{BoundaryError, ErrorCategory, JsonMap, RetryPosture, Timestamp};
+use potpie_core::visibility::{self, Origin};
+use potpie_store::delta::{settle_batch, StoredClaims};
+use potpie_store::restore::{commit_sequence, still_holds, CommitFilter};
+use potpie_store::{
     EntityKey, Fingerprint, GraphStore, MutationExecutionLookup, MutationId, PlanApproval, PlanId,
     PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader,
     Revision, StoreError, WriteDisposition,
@@ -1184,8 +1184,8 @@ fn diff(change: &MutationBatch) -> GraphMutationDiff {
 
 #[cfg(test)]
 mod tests {
-    use potpie_store_api::{ClaimQuery, ClaimQueryFilter};
-    use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
+    use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
+    use potpie_store::{ClaimQuery, ClaimQueryFilter};
 
     use super::*;
 

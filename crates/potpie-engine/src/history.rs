@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, HashSet};
 use potpie_core::claims::{newest_first, ClaimRow, UtcMicros};
 use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::ONTOLOGY_VERSION;
+use potpie_core::protocol::requests::HistoryRequest;
+use potpie_core::protocol::results::{GraphHistoryEntry, GraphHistoryResult};
+use potpie_core::protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_core::quality::finding_limit;
-use potpie_protocol::requests::HistoryRequest;
-use potpie_protocol::results::{GraphHistoryEntry, GraphHistoryResult};
-use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{ClaimQueryFilter, PlanRecord, PlanStore};
+use potpie_store::{ClaimQueryFilter, PlanRecord, PlanStore};
 use serde_json::{json, Value};
 
 use crate::engine::store_to_proto;
@@ -363,10 +363,10 @@ fn filters(request: &HistoryRequest, filter: &Filter, limit: usize) -> JsonMap {
 #[cfg(test)]
 mod tests {
     use potpie_core::mutations::MutationRisk;
-    use potpie_store_api::{
+    use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
+    use potpie_store::{
         Fingerprint, MutationId, PlanId, PlanStatus, PotId, ProvenanceContext, Reader, Revision,
     };
-    use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
 
     use super::*;
 

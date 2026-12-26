@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use potpie_core::protocol::{decode_payload, Operation};
 use potpie_engine::{Engine, ScopedPot, Stores};
-use potpie_protocol::{decode_payload, Operation};
-use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore, MemoryResourceStore};
+use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore, MemoryResourceStore};
+use potpie_store::HashEmbedder;
 use serde_json::{json, Value};
 
 /// One record of each type. The first word of a summary is in no other one.

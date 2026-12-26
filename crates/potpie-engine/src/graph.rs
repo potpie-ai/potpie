@@ -12,11 +12,11 @@ use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::CommitHeader;
 use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::EntityLabel;
+use potpie_core::protocol::BoundaryError;
 use potpie_core::visibility::{REPOSITORIES, SOURCES};
-use potpie_protocol::BoundaryError;
-use potpie_store_api::delta::Delta;
-use potpie_store_api::restore::{CommitFilter, CommitPage};
-use potpie_store_api::{
+use potpie_store::delta::Delta;
+use potpie_store::restore::{CommitFilter, CommitPage};
+use potpie_store::{
     Candidates, ClaimQueryFilter, ClaimSummary, EntityKey, GraphSlice, GraphStore, Lookup, Near,
     PlanRecord, PotId, Reader, Revision, StoreError,
 };

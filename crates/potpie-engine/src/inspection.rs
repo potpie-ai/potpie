@@ -7,10 +7,10 @@
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::mutations::display_properties;
-use potpie_protocol::requests::{GraphSliceRequest, NeighborhoodRequest};
-use potpie_protocol::results::{GraphEdge, GraphNode, GraphSlice};
-use potpie_protocol::{BoundaryError, JsonMap};
-use potpie_store_api::{GraphEntity, PotId};
+use potpie_core::protocol::requests::{GraphSliceRequest, NeighborhoodRequest};
+use potpie_core::protocol::results::{GraphEdge, GraphNode, GraphSlice};
+use potpie_core::protocol::{BoundaryError, JsonMap};
+use potpie_store::{GraphEntity, PotId};
 use serde_json::{json, Value};
 
 use crate::engine::now_utc_micros;
@@ -41,7 +41,7 @@ pub(crate) fn whole(graph: &ScopedGraph<'_>, request: &GraphSliceRequest) -> Out
     Ok(wire_slice(graph.pot_id(), slice))
 }
 
-fn wire_slice(pot_id: &PotId, slice: potpie_store_api::GraphSlice) -> GraphSlice {
+fn wire_slice(pot_id: &PotId, slice: potpie_store::GraphSlice) -> GraphSlice {
     GraphSlice {
         pot_id: pot_id.as_str().to_owned(),
         nodes: slice.entities.into_iter().map(node).collect(),

@@ -1,7 +1,7 @@
 """The SDK against the native programs.
 
 ``POTPIE_BIN`` names the folder with ``potpie`` and ``potpie-daemon``. The
-default is what ``cargo build -p potpie-cli -p potpie-daemon`` makes.
+default is what ``cargo build -p potpie-cli`` makes.
 """
 
 # ruff: noqa: S101, S603, S607 - a test asserts, and starts the programs.

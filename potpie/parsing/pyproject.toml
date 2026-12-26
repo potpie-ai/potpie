@@ -11,13 +11,25 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 
 [tool.uv]
 package = true
-cache-keys = [{file = "pyproject.toml"}, {file = "LICENSE"}, {file = "THIRD_PARTY_NOTICES"}, {file = "**/Cargo.toml"}, {file = "Cargo.lock"}, {file = "**/*.rs"}, {file = "**/*.py"}, {file = "**/*.pyi"}]
+cache-keys = [
+    {file = "pyproject.toml"},
+    {file = "LICENSE"},
+    {file = "THIRD_PARTY_NOTICES"},
+    {file = "**/*.py"},
+    {file = "**/*.pyi"},
+    {file = "../../Cargo.toml"},
+    {file = "../../Cargo.lock"},
+    {file = "../../crates/potpie-parsing/Cargo.toml"},
+    {file = "../../crates/potpie-parsing/queries/*.scm"},
+    {file = "../../crates/potpie-parsing/src/**/*.rs"},
+]
 
 [tool.maturin]
+manifest-path = "../../crates/potpie-parsing/Cargo.toml"
 python-source = "."
 module-name = "parsing.parsing_rs"
 python-packages = ["parsing", "potpie_parsing"]
-features = ["pyo3/abi3-py312"]
+features = ["extension-module", "pyo3/abi3-py312"]
 
 [dependency-groups]
 dev = [

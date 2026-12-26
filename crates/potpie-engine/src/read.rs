@@ -12,6 +12,11 @@ use potpie_core::document::ResourceId;
 use potpie_core::identity::{short_entity_key, short_name};
 use potpie_core::include::{confidence, coverage, Include, Intent, Reads};
 use potpie_core::ontology::EvidenceStrength;
+use potpie_core::protocol::requests::{ReadRequest, ResolveRequest, SearchRequest};
+use potpie_core::protocol::results::{
+    AgentEnvelope, CoverageReport, EvidenceItem, UnsupportedInclude,
+};
+use potpie_core::protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_core::ranking::{
     rank_candidates, Candidate, CoverageStatus, FreshnessPreference, Place, RankedItem,
     ScoreBreakdown, TaskContext, DEFAULT_HALF_LIFE_SECS,
@@ -19,10 +24,7 @@ use potpie_core::ranking::{
 use potpie_core::redaction::redact;
 use potpie_core::scope::CodeScope;
 use potpie_core::search::QueryWords;
-use potpie_protocol::requests::{ReadRequest, ResolveRequest, SearchRequest};
-use potpie_protocol::results::{AgentEnvelope, CoverageReport, EvidenceItem, UnsupportedInclude};
-use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{claim_text, ClaimQueryFilter, PotId, ResourceHit};
+use potpie_store::{claim_text, ClaimQueryFilter, PotId, ResourceHit};
 use serde_json::{json, Value};
 
 use crate::engine::{now_utc_micros, MAX_ANSWER_BYTES};

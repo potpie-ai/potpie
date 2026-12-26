@@ -1,6 +1,6 @@
 # Wire protocol v3
 
-`crates/potpie-protocol` owns this contract for the engine, the daemon, the CLI and managed hosts. The reference is `potpie/runtime/codec.py`. Where this page and a recorded reference decision disagree, the record wins.
+`potpie_core::protocol` (`crates/potpie-core/src/protocol/`) owns this contract for the engine, the daemon, the CLI and managed hosts. The reference is `potpie/runtime/codec.py`. Where this page and a recorded reference decision disagree, the record wins.
 
 ## The catalog is frozen at the 2.1.0 release
 
@@ -99,4 +99,4 @@ These parts are still missing, whatever the design:
 - `tests/contracts/protocol_requests/managed-gateway.json` holds request bodies as a managed host's gateway forwards them.
 - `tests/contracts/protocol_requests/decisions.json` holds the reference's decision for every request field and for malformed envelopes. `tests/contracts/test_protocol_reference.py` keeps it true.
 - `crates/potpie-core/src/workbench.json` holds the contract that `catalog` and `describe` return. `tests/contracts/test_workbench_reference.py` keeps it true.
-- `crates/potpie-protocol/tests/reference.rs` replays all of these files and compares the exported schema with the catalog.
+- `crates/potpie-core/tests/protocol_reference.rs` replays all of these files and compares the exported schema with the catalog.

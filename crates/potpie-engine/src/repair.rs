@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use potpie_core::identity::entity_key_prefix;
 use potpie_core::mutations::{EntityUpsert, MutationBatch};
 use potpie_core::ontology::EntityLabel;
-use potpie_protocol::results::{RepairFinding, RepairReport};
-use potpie_protocol::BoundaryError;
-use potpie_store_api::{PreparedMutation, Revision, StoreError};
+use potpie_core::protocol::results::{RepairFinding, RepairReport};
+use potpie_core::protocol::BoundaryError;
+use potpie_store::{PreparedMutation, Revision, StoreError};
 
 use crate::engine::{now_utc_micros, store_to_proto, ScopedPot};
 use crate::snapshots::provenance;

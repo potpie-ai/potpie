@@ -77,7 +77,7 @@ These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled 
 - The routes are frozen, with the names and parameters of the Python daemon:
   `GET /ui/api/pots`, `POST /ui/api/handoff`, `GET /ui/api/catalog`, `GET /ui/api/status`, `GET /ui/api/search`, `GET /ui/api/graph`, `GET /ui/api/neighborhood`, `GET /ui/api/read`, `GET /ui/api/commits`, `GET /ui/api/commit`, `GET /ui/api/journal`, `GET /ui/api/mutation-history`, `POST /ui/api/rollback/preview` and `POST /ui/api/telemetry/session`.
 - The UI can preview a rollback and cannot apply one. The preview names the command that does.
-- Protected at the router level by `require_ui_credential` + `require_same_origin`. Serves prebuilt Vite static assets from `potpie/daemon/http/ui/frontend/dist/`.
+- Protected at the router level by `require_ui_credential` + `require_same_origin`. Serves prebuilt Vite static assets from `ui/dist/`.
 
 ### What Each Host Serves
 
@@ -120,9 +120,9 @@ let answer = pot.resolve(request).await?;
 - A call that has started runs to its end, also if its caller goes away. A drain refuses new calls with `daemon_draining` and waits for the started ones.
 - The daemon calls the same `ScopedPot` for each request that it decodes, so a direct call and a request get the same answer.
 
-## 5. Stores (`potpie-store-api`)
+## 5. Stores (`potpie-store`)
 
-The traits in `crates/potpie-store-api/src/lib.rs` are the contract, and `conformance.rs` is its test. These rules hold for every store:
+The traits in `crates/potpie-store/src/lib.rs` are the contract, and `conformance.rs` is its test. These rules hold for every store:
 
 - **A write is one transaction.** `compare_and_apply` looks for a receipt, then compares the revision, then writes the records, the receipt and the journal entry together (`GraphWrite.tla`).
 - **A read takes a `Reader`.** The store leaves out what the reader does not see before it applies a limit, follows a step or counts (`VIS-4`).

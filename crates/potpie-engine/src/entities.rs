@@ -11,11 +11,11 @@ use potpie_core::claims::{newest_first, tie_order, ClaimRow, UtcMicros};
 use potpie_core::identity::entity_key_prefix;
 use potpie_core::mutations::display_properties;
 use potpie_core::ontology::{EdgeType, EntityLabel};
+use potpie_core::protocol::requests::SearchEntitiesRequest;
+use potpie_core::protocol::results::{GraphEntityCandidate, GraphEntitySearchResult};
+use potpie_core::protocol::JsonMap;
 use potpie_core::search::{pool_size, repositories, texts, ExactIdentity, RecordKind};
-use potpie_protocol::requests::SearchEntitiesRequest;
-use potpie_protocol::results::{GraphEntityCandidate, GraphEntitySearchResult};
-use potpie_protocol::JsonMap;
-use potpie_store_api::{ClaimQueryFilter, EntityKey};
+use potpie_store::{ClaimQueryFilter, EntityKey};
 use serde_json::{json, Value};
 
 type Properties = BTreeMap<String, Value>;
@@ -111,7 +111,7 @@ impl<'a> Search<'a> {
     pub fn wants(&self, claim: &ClaimRow) -> bool {
         let request = self.request;
         let start = claim.interval.valid_at;
-        let micros = |time: potpie_protocol::Timestamp| UtcMicros(time.utc_micros());
+        let micros = |time: potpie_core::protocol::Timestamp| UtcMicros(time.utc_micros());
         let truth = claim.truth.map_or("", |truth| truth.as_str());
         given(&request.truth).is_none_or(|wanted| folded(wanted) == truth)
             && given(&request.environment).is_none_or(|wanted| {

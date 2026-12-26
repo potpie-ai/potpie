@@ -6,8 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-use potpie_protocol::JsonMap;
-use potpie_runtime::config::atomic_write_file;
+use potpie_cli::runtime::config::atomic_write_file;
+use potpie_core::protocol::JsonMap;
 use reqwest::Url;
 use serde_json::{json, Value};
 
@@ -564,7 +564,7 @@ pub async fn run_host(hosts: &Registry, action: HostCmd) -> Result<Value, Client
 }
 
 async fn count_pots(remote: Remote) -> Result<usize, ClientError> {
-    use potpie_protocol::{requests::PotListRequest, OperationResult, Payload, Selector};
+    use potpie_core::protocol::{requests::PotListRequest, OperationResult, Payload, Selector};
     let request = Payload::HostPotList(PotListRequest {
         repo: None,
         include_archived: false,

@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use potpie_core::protocol::{decode_payload, Operation};
 use potpie_engine::{Engine, ScopedPot, Stores};
-use potpie_protocol::{decode_payload, Operation};
-use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
+use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
+use potpie_store::HashEmbedder;
 use serde_json::{json, Value};
 
 const LATER: &str = "2099-01-01T00:00:00Z";

@@ -3,7 +3,7 @@
 Each operation goes through ``DaemonEngineClient``, so the codec that existing
 programs use must accept what the Rust daemon answers. It needs the binary::
 
-    cargo build -p potpie-daemon
+    cargo build -p potpie-cli
     uv run pytest tests/contracts/test_rust_daemon_client.py
 
 ``POTPIE_NATIVE`` names another folder with the programs.

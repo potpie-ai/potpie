@@ -8,11 +8,11 @@ use indexmap::{IndexMap, IndexSet};
 use potpie_core::claims::{newest_first, ClaimRow, UtcMicros};
 use potpie_core::identity::entity_key_prefix;
 use potpie_core::ontology::{EdgeType, EntityLabel, ONTOLOGY_VERSION};
+use potpie_core::protocol::requests::QualityRequest;
+use potpie_core::protocol::results::{GraphQualityFinding, GraphQualityResult};
+use potpie_core::protocol::{BoundaryError, JsonMap};
 use potpie_core::quality::{exclusive_family, finding_limit, scan_limit, Conflict, Report};
-use potpie_protocol::requests::QualityRequest;
-use potpie_protocol::results::{GraphQualityFinding, GraphQualityResult};
-use potpie_protocol::{BoundaryError, JsonMap};
-use potpie_store_api::{ClaimFacts, ClaimQueryFilter, ClaimSummary, EntityKey};
+use potpie_store::{ClaimFacts, ClaimQueryFilter, ClaimSummary, EntityKey};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
@@ -742,7 +742,7 @@ fn finding(
     }
 }
 
-fn facts(claim: &ClaimRow) -> Result<ClaimFacts<'_>, potpie_store_api::StoreError> {
+fn facts(claim: &ClaimRow) -> Result<ClaimFacts<'_>, potpie_store::StoreError> {
     Ok(ClaimFacts {
         subject_key: (&claim.subject_key).into(),
         predicate: (&claim.predicate).into(),
