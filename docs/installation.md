@@ -119,7 +119,7 @@ Potpie 2.1 and earlier are Python packages, and they store their data in another
 
 6. Remove the Python release with `uv tool uninstall potpie` or `python3 -m pip uninstall potpie`. Then run the install script again, so that `potpie` starts the new release.
 
-Setup keeps pots, records, history, and documents, and moves the old files to `~/.potpie/backups`. A graph plan that was proposed and not committed becomes a conflict, so propose it again.
+Setup keeps pots, records, history, and documents, and moves the old files to `~/.potpie/backups`. A graph plan that was proposed and not committed becomes a conflict, so propose it again. Setup shortens names over 511 bytes, such as the key of a decision with a long summary, and says how many it changed. The full name stays on the record as `legacy_key`.
 
 To go back, run `potpie setup --restore-backup`. This works until the new release writes to the graph. After that, Potpie refuses, because the backup does not have the new records. It also refuses if the backup is damaged or the list of pots is incomplete. If you changed pots or settings since the upgrade, the answer names the files in `set_aside` that keep your changes.
 

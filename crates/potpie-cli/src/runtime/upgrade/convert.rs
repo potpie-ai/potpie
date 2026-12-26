@@ -1,9 +1,12 @@
 //! Old records as the native stores keep them (`UPG-6` and `UPG-7`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use potpie_core::claims::{ClaimInterval, ClaimRow, ClaimWriteResolution, UtcMicros};
-use potpie_core::identity::{entity_key_prefix, url_uuid};
+use potpie_core::identity::{
+    entity_key_prefix, make_claim_key, short_entity_key, short_name, url_uuid, MAX_NAME_BYTES,
+};
 use potpie_core::mutations::{
     batch_fingerprint, ClosedClaim, EdgeUpsert, EntityUpsert, InvalidationOp, MutationBatch,
     MutationRisk,
@@ -64,8 +67,20 @@ pub struct Records {
     pub inbox: Vec<Value>,
 }
 
-/// The pots of `records`, and how many open plans lost their proof.
-pub fn pots(records: Records) -> Result<(BTreeMap<String, WholePot>, usize), String> {
+/// The names of a pot that were too long, and the ones that they have now.
+type Names = HashMap<String, String>;
+
+/// The pots of `records`.
+#[derive(Debug, Default)]
+pub struct Converted {
+    pub pots: BTreeMap<String, WholePot>,
+    /// How many open plans lost their proof.
+    pub to_propose_again: usize,
+    /// How many names were too long for the new stores (`UPG-13`).
+    pub shortened: usize,
+}
+
+pub fn pots(records: Records) -> Result<Converted, String> {
     let Records {
         graph,
         plans,
@@ -94,6 +109,14 @@ pub fn pots(records: Records) -> Result<(BTreeMap<String, WholePot>, usize), Str
         pot.revision = pot.revision.max(receipt.revision);
         pot.receipts.push(receipt);
     }
+    let mut shortened = 0;
+    let mut names = BTreeMap::new();
+    for (id, pot) in &mut pots {
+        ends(id, pot);
+        let (found, count) = shorten(pot);
+        shortened += count;
+        names.insert(id.clone(), found);
+    }
     for item in &inbox {
         let item = inbox_item(item).ok_or_else(|| format!("unreadable inbox item: {item}"))?;
         let pot = pots.entry(item.pot_id.0.clone()).or_default();
@@ -113,8 +136,14 @@ pub fn pots(records: Records) -> Result<(BTreeMap<String, WholePot>, usize), Str
             .filter_map(|plan| version(plan, "final_subgraph_versions"));
         pot.revision = pot.revision.max(Revision(last.max().unwrap_or(0)));
         let view = View::of(pot);
+        let names = names.get(id).filter(|names| !names.is_empty());
         let mut converted = Vec::new();
         for stored in plans {
+            let mut stored = Cow::Borrowed(stored);
+            if let Some(names) = names {
+                rename(stored.to_mut(), names);
+            }
+            let stored = &*stored;
             let plan = plan(stored, &view)
                 .ok_or_else(|| format!("unreadable plan {}", stored["plan_id"]))?;
             let ended = ["invalid", "conflict", "committed", "expired", "abandoned"];
@@ -136,11 +165,14 @@ pub fn pots(records: Records) -> Result<(BTreeMap<String, WholePot>, usize), Str
         if !pot.entities.is_empty() {
             pot.revision = pot.revision.max(Revision(1));
         }
-        ends(id, pot);
         pot.sort().map_err(|error| format!("pot {id}: {error}"))?;
     }
     pots.retain(|_, pot| !pot.is_empty());
-    Ok((pots, reproposed))
+    Ok(Converted {
+        pots,
+        to_propose_again: reproposed,
+        shortened,
+    })
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
@@ -230,6 +262,101 @@ fn ends(id: &str, pot: &mut WholePot) {
         .map(|key| entity(id, key, &[], Properties::new()));
     let made: Vec<_> = made.collect();
     pot.entities.extend(made);
+}
+
+/// Shortens every name that is too long for a key of the new stores, and keeps
+/// the full one as a property (`UPG-13`). Returns the new names, also of claim
+/// keys, and how many names the user knows are among them.
+fn shorten(pot: &mut WholePot) -> (Names, usize) {
+    let is_long = |name: &&String| name.len() > MAX_NAME_BYTES;
+    let keys = pot.entities.iter().map(|one| &one.key.0).filter(is_long);
+    let mut names: Names = keys
+        .map(|key| (key.clone(), short_entity_key(key)))
+        .collect();
+    let scopes = pot.claims.iter();
+    let scopes = scopes.flat_map(|one| [&one.environment, &one.subgraph]);
+    let scopes = scopes.flatten().filter(is_long);
+    names.extend(scopes.map(|name| (name.clone(), short_name(name))));
+    let count = names.len();
+    if count == 0 {
+        return (names, count);
+    }
+    let entities = pot.entities.iter_mut().map(|one| &mut one.properties);
+    let claims = pot.claims.iter_mut().map(|one| &mut one.properties);
+    for properties in entities.chain(claims) {
+        for reference in ["merged_into", "superseded_by_object"] {
+            if let Some(key) = properties.get_mut(reference) {
+                rename(key, &names);
+            }
+        }
+    }
+    for entity in &mut pot.entities {
+        if let Some(short) = names.get(&entity.key.0) {
+            let long = std::mem::replace(&mut entity.key.0, short.clone());
+            entity
+                .properties
+                .insert("legacy_key".to_owned(), long.into());
+        }
+    }
+    for claim in &mut pot.claims {
+        let old = claim_key_start(claim);
+        for key in [&mut claim.subject_key, &mut claim.object_key] {
+            if let Some(short) = names.get(key) {
+                key.clone_from(short);
+            }
+        }
+        for (kept, name) in [
+            ("legacy_environment", &mut claim.environment),
+            ("legacy_subgraph", &mut claim.subgraph),
+        ] {
+            if let Some((name, short)) = name.as_mut().and_then(|one| {
+                let short = names.get(one)?;
+                Some((one, short))
+            }) {
+                let long = std::mem::replace(name, short.clone());
+                claim.properties.insert(kept.to_owned(), long.into());
+            }
+        }
+        // A new write of the same claim gets this key.
+        if let Some(rest) = claim.claim_key.strip_prefix(&old) {
+            let new = format!("{}{rest}", claim_key_start(claim));
+            if new != claim.claim_key {
+                let old = std::mem::replace(&mut claim.claim_key, new.clone());
+                names.insert(old, new);
+            }
+        }
+    }
+    (names, count)
+}
+
+/// The key of a claim up to the part that tells its sources apart.
+fn claim_key_start(claim: &ClaimRow) -> String {
+    let mut key = make_claim_key(
+        &claim.pot_id,
+        claim.subgraph.as_deref().unwrap_or("memory"),
+        &claim.subject_key,
+        &claim.predicate,
+        &claim.object_key,
+        None,
+        claim.environment.as_deref(),
+    );
+    key.pop();
+    key
+}
+
+/// Puts the new names into a plan, so that it still fits the graph and a
+/// repeated request.
+fn rename(value: &mut Value, names: &Names) {
+    match value {
+        Value::String(text) => {
+            if let Some(name) = names.get(text) {
+                text.clone_from(name);
+            }
+        }
+        Value::Array(list) => list.iter_mut().for_each(|one| rename(one, names)),
+        Value::Object(fields) => fields.values_mut().for_each(|one| rename(one, names)),
+        _ => {}
+    }
 }
 
 /// One claim. `at` is its place among all rows, which a missing ID is made of.
@@ -464,7 +591,9 @@ fn plan(stored: &Value, view: &View) -> Option<(PlanRecord, MutationBatch)> {
     let plan = PlanRecord {
         plan_id: PlanId(id.to_owned()),
         pot_id,
-        reserves_idempotency: has_landed && key.is_some(),
+        // Nobody can send a longer key to this release.
+        reserves_idempotency: has_landed
+            && key.as_ref().is_some_and(|key| key.len() <= MAX_NAME_BYTES),
         idempotency_key: key,
         request_fingerprint: fingerprint.unwrap_or_else(old),
         batch_fingerprint: Fingerprint(batch_fingerprint(&change)),

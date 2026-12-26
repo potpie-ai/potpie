@@ -557,7 +557,11 @@ impl<'a> Attempt<'a> {
         let records = sources::records(home, document, &scratch)?;
         remove(&scratch)?;
         let refuse = |message| UpgradeError::new("old_home_unreadable", message);
-        let (mut pots, to_propose_again) = convert::pots(records).map_err(refuse)?;
+        let convert::Converted {
+            mut pots,
+            to_propose_again,
+            shortened,
+        } = convert::pots(records).map_err(refuse)?;
         let catalog = LocalPotCatalog::new(home).load()?;
         for id in catalog.pots.keys() {
             pots.entry(id.clone()).or_default();
@@ -595,6 +599,13 @@ impl<'a> Attempt<'a> {
         }
         mark_unused(&staging)?;
         sync_all(&staging)?;
+        if shortened > 0 {
+            let note = format!(
+                "{shortened} names had more than 511 bytes and are shorter now; each full name is \
+                 in a property that starts with 'legacy_'"
+            );
+            report.notes.push(note);
+        }
         if strays > 0 {
             let note = format!("{strays} records belonged to no pot and are only in the backup");
             report.notes.push(note);

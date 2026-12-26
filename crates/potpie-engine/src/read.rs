@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::document::ResourceId;
+use potpie_core::identity::{short_entity_key, short_name};
 use potpie_core::include::{confidence, coverage, Include, Intent, Reads};
 use potpie_core::ontology::EvidenceStrength;
 use potpie_core::protocol::requests::{ReadRequest, ResolveRequest, SearchRequest};
@@ -320,7 +321,7 @@ impl Question {
         };
         match claim.environment.as_deref().map(str::trim) {
             None | Some("") => flag(self.scope.get("include_unqualified_environment")),
-            Some(name) => name.to_lowercase() == wanted.to_lowercase(),
+            Some(name) => name.to_lowercase() == short_name(wanted).to_lowercase(),
         }
     }
 
@@ -882,7 +883,8 @@ fn anchors(scope: &JsonMap, family: Include) -> Vec<String> {
     if keys.is_empty() && family == Include::InfraTopology {
         keys.extend(names(scope, "anchor_entity_key").next().map(str::to_owned));
     }
-    keys
+    // An upgrade shortened the keys that were too long (`UPG-13`).
+    keys.iter().map(|key| short_entity_key(key)).collect()
 }
 
 /// The names in a scope under `kind`, or under its plural.
