@@ -362,12 +362,13 @@ pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
     assert_eq!(owner.as_ref(), Some(&second));
     assert_eq!(store.owner_of(&pot, "k2").unwrap(), None);
 
-    // A plan that landed keeps its key for good.
+    // A plan that landed keeps its key until its commit is undone.
     let landed = moved(&second, PlanStatus::Committed);
-    assert_eq!(
-        store.add(&plan("plan-3", "a"), &other).unwrap(),
-        Some(landed)
-    );
+    let third = plan("plan-3", "a");
+    assert_eq!(store.add(&third, &other).unwrap(), Some(landed.clone()));
+    moved(&landed, PlanStatus::Undone);
+    assert_eq!(store.add(&third, &other).unwrap(), None);
+    assert_eq!(store.owner_of(&pot, "k1").unwrap(), Some(third));
 
     // Without a key, nothing is shared.
     for id in ["free-1", "free-2"] {
@@ -378,7 +379,7 @@ pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
         };
         assert_eq!(store.add(&free, &other).unwrap(), None);
     }
-    assert_eq!(store.list(&pot).unwrap().len(), 4);
+    assert_eq!(store.list(&pot).unwrap().len(), 5);
 }
 
 /// Verify Snapshot v2 export/import, inspection BFS/path, and analytics.

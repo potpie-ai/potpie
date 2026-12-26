@@ -39,7 +39,7 @@ A managed host still imports the Python engine from this repository. Until it ru
 - `interfaces.md`: The CLI, the home directory, the engine and the rules for a store.
 - `protocol.md`: The frozen v3 wire contract, its serving rules, and the recorded reference decisions behind them.
 - `core-invariants.md` — Formal algebraic and edge-case invariants for `potpie-core` (mapped 1:1 to Kani harnesses and `proptest` properties).
-- `tla/IdempotencyKeyV2.tla` — Resolves the two open findings in `spec/graph-write/IdempotencyKey.tla` (`FailedRequestCanBeRetried` for content-derived keys and `RecordedOnce` via `WriteDisposition::Applied | Replayed`).
+- `tla/IdempotencyKeyV2.tla` — Resolves the two open findings in `spec/graph-write/IdempotencyKey.tla` (`FailedRequestCanBeRetried` for content-derived keys and `RecordedOnce` via `WriteDisposition::Applied | Replayed`), and frees the key of a write that a reset or a restore took back (`DuplicateMeansPresent`).
 - `tla/OperationCoordinator.tla` — Deadlock freedom, mutual exclusion, writer progress, and graceful shutdown drain for `OperationCoordinator`.
 - `tla/ClaimIndex.tla` — Claim vectors that stay true to their claims through process death, power failure and a second process.
 - `tla/Retrieval.tla`: An answer whose claims were all true and allowed at one moment, while claims change.
