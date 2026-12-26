@@ -311,6 +311,7 @@ def test_the_whole_graph_is_the_graph_slice_operation(reference_explorer) -> Non
     managed = {p["id"]: p for p in pots["pots"] if p["origin"] == "managed"}
     assert managed["pot_shop"]["counts"] == {"claims": 0}
     assert managed["pot_shop"]["active"] is True
+    assert pots["counts_complete"] is True
     # One host.pot_list with counts, not one call per pot.
     assert _operations(explorer.seen).count("host.pot_list") >= 1
     assert "host.source_list" not in _operations(explorer.seen)

@@ -15,6 +15,8 @@ from potpie.runtime.commit_access import _SCOPE
 from potpie_context_engine.core.repository_identity import normalize_repo_ref
 from potpie_context_engine.core.repository_visibility import (
     MAX_ALLOWED_SOURCES,
+    NoteAuthor,
+    checked_author,
     checked_source_id,
 )
 
@@ -66,6 +68,76 @@ def scoped_source_id(pot_id: str) -> int | None:
     return checked_source_id(scope.attributes.get("source_id"))
 
 
+def scoped_note_author(pot_id: str) -> NoteAuthor | None:
+    """Who the running operation's note in ``pot_id`` is by, if the host says.
+
+    The ``note_author`` callback for an embedding host's graph runtime, read
+    from the scope's ``note_author`` attribute (the actor the host verified)
+    and ``note_complete`` (``True`` only when the run that wrote it recorded
+    every source it used). A malformed author refuses the write.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    actor = scope.attributes.get("note_author")
+    if actor is None:
+        return None
+    if not isinstance(actor, str):
+        raise ValueError("the scope's note_author must be an actor id")
+    return checked_author(
+        NoteAuthor(actor, complete=scope.attributes.get("note_complete") is True)
+    )
+
+
+def scoped_viewer(pot_id: str) -> str | None:
+    """Who is reading ``pot_id``, when notes are their authors' own.
+
+    The ``viewer`` callback for an embedding host's graph runtime, read from
+    the scope's ``viewer`` attribute; absent, notes are shown as before.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    viewer = scope.attributes.get("viewer")
+    if viewer is None:
+        return None
+    if not isinstance(viewer, str) or not viewer:
+        raise ValueError("the scope's viewer must be an actor id")
+    return viewer
+
+
+def scoped_whole_pot(pot_id: str) -> bool:
+    """Whether the running operation may read every source of ``pot_id``.
+
+    The ``whole_pot`` callback for an embedding host's graph runtime, read
+    from the scope's ``whole_pot`` attribute; only ``True`` counts.
+    """
+
+    scope = _SCOPE.get()
+    return (
+        scope is not None
+        and scope.context.value == pot_id
+        and scope.attributes.get("whole_pot") is True
+    )
+
+
+def scoped_reuse(pot_id: str) -> bool:
+    """Whether the running operation's read of ``pot_id`` feeds new work.
+
+    The ``reuse`` callback for an embedding host's graph runtime, read from
+    the scope's ``reuse`` attribute; only ``True`` counts.
+    """
+
+    scope = _SCOPE.get()
+    return (
+        scope is not None
+        and scope.context.value == pot_id
+        and scope.attributes.get("reuse") is True
+    )
+
+
 def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:
     """The source ids the running operation's scope may read in ``pot_id``.
 
@@ -83,6 +155,18 @@ def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:
         if checked_source_id(source_id) is None:
             raise ValueError("an allowed source id must be a positive integer")
     return frozenset(ids)
+
+
+def scoped_opened(pot_id: str) -> Collection | None:
+    """The sources the running operation's reader may not open in ``pot_id``
+    whose admin opened some predicates to them, as
+    ``(source id, repository, predicates)``.
+
+    The ``opened`` callback for an embedding host's graph runtime, read from
+    the scope's ``opened_sources`` attribute; the runtime checks each entry.
+    """
+
+    return _scoped_collection(pot_id, "opened_sources")
 
 
 def _scoped_collection(pot_id: str, name: str) -> Collection | None:

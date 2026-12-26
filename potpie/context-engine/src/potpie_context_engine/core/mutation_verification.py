@@ -11,6 +11,7 @@ from typing import Any, Callable
 from .definition import GraphDefinition
 from .errors import CapabilityNotImplemented
 from .graph_plans import GraphIngestionVerificationResult, GraphMutationPlanRecord
+from .ports.claim_query import AllowedSources
 from .ports.graph.backend import GraphBackend
 from .mutation_state import (
     _claim_keys_from_record,
@@ -20,8 +21,17 @@ from .mutation_state import (
     _unsupported_from_exception,
 )
 from .mutation_verification_content import claim_content_readback
+from .repository_visibility import documents_hidden
 
 _LOG = logging.getLogger(__name__)
+
+_MAX_READS = 5
+
+_QUALITY_NOT_CHECKED: Mapping[str, Any] = {
+    "status": "not_checked",
+    "unsupported": (),
+    "checked_reports": (),
+}
 
 
 def inconclusive_verification(*, plan_id, pot_id, detail, unsupported=(), status=None):
@@ -39,7 +49,9 @@ def inconclusive_verification(*, plan_id, pot_id, detail, unsupported=(), status
     )
 
 
-def verify_completed_execution(verify_receipt, backend, *, pot_id, record, definition):
+def verify_completed_execution(
+    verify_receipt, backend, *, pot_id, record, definition, allowed
+):
     """Contain only post-receipt checks; execution success remains authoritative."""
     try:
         return verify_receipt(
@@ -48,6 +60,7 @@ def verify_completed_execution(verify_receipt, backend, *, pot_id, record, defin
             record=record,
             before_quality=record.verification_quality_before,
             definition=definition,
+            allowed=allowed,
         )
     except CapabilityNotImplemented as exc:
         return inconclusive_verification(
@@ -88,51 +101,73 @@ def _verify_ingestion_commit(
     before_quality: Mapping[str, Any] | None,
     definition: GraphDefinition,
     quality_snapshot: Callable[..., Mapping[str, Any]],
+    allowed: AllowedSources | None,
 ) -> GraphIngestionVerificationResult:
-    query_time = datetime.now(timezone.utc)
-    before_versions = _subgraph_versions(backend, pot_id)
-    if (
-        record.execution is not None
-        and before_versions["_global"] < record.execution.version_after
-    ):
-        return inconclusive_verification(
-            plan_id=record.plan_id,
+    # Findings and revisions over the whole pot move with what any source writes.
+    whole_pot = not documents_hidden(allowed)
+    # A reader of part of the pot is not told that someone wrote during the
+    # check: it reads again, until nothing is written in between or what it
+    # checks reads the same twice.
+    previous = None
+    for _ in range(1 if whole_pot else _MAX_READS):
+        query_time = datetime.now(timezone.utc)
+        before_versions = _subgraph_versions(backend, pot_id)
+        if (
+            record.execution is not None
+            and before_versions["_global"] < record.execution.version_after
+        ):
+            return inconclusive_verification(
+                plan_id=record.plan_id,
+                pot_id=pot_id,
+                detail="current revision contradicts the authoritative execution receipt",
+            )
+        claim_keys = _claim_keys_from_record(record)
+        content = claim_content_readback(
+            backend,
             pot_id=pot_id,
-            detail="current revision contradicts the authoritative execution receipt",
+            record=record,
+            query_time=query_time,
+            allowed=allowed,
         )
-    claim_keys = _claim_keys_from_record(record)
-    content = claim_content_readback(
-        backend, pot_id=pot_id, record=record, query_time=query_time
-    )
-    if "protocols" in definition.extensions:
-        from .protocol_validation import protocol_content_readback
+        if "protocols" in definition.extensions:
+            from .protocol_validation import protocol_content_readback
 
-        protocol = protocol_content_readback(backend, pot_id=pot_id, record=record)
-        content["mismatches"] = tuple(content.get("mismatches", ())) + tuple(
-            protocol.get("mismatches", ())
-        )
-        content["checked_protocol_entities"] = tuple(
-            protocol.get("checked_entities", ())
-        )
-        if content["mismatches"]:
-            content["outcome"] = "mismatched"
-    after_quality = quality_snapshot(backend, pot_id=pot_id, definition=definition)
-    after_versions = _subgraph_versions(backend, pot_id)
-    if before_versions != after_versions:
+            protocol = protocol_content_readback(backend, pot_id=pot_id, record=record)
+            content["mismatches"] = tuple(content.get("mismatches", ())) + tuple(
+                protocol.get("mismatches", ())
+            )
+            content["checked_protocol_entities"] = tuple(
+                protocol.get("checked_entities", ())
+            )
+            if content["mismatches"]:
+                content["outcome"] = "mismatched"
+        if whole_pot:
+            after_quality = quality_snapshot(
+                backend, pot_id=pot_id, definition=definition
+            )
+        else:
+            before_quality, after_quality = None, _QUALITY_NOT_CHECKED
+        after_versions = _subgraph_versions(backend, pot_id)
+        if before_versions == after_versions or content == previous:
+            break
+        previous = content
+    else:
         return inconclusive_verification(
             plan_id=record.plan_id,
             pot_id=pot_id,
             detail="graph revision changed during verification; no coherent result was established",
         )
     before_counts = _quality_count_map(before_quality)
-    after_counts = _quality_count_map(after_quality)
+    after_counts = _quality_count_map(after_quality) if whole_pot else {}
     deltas = _quality_count_delta(before_counts, after_counts) if before_quality else {}
     regressions = _quality_regressions(
         before_quality=before_quality, after_quality=after_quality, deltas=deltas
     )
     unsupported = tuple(after_quality["unsupported"])
     warnings = []
-    if before_quality is None:
+    if not whole_pot:
+        warnings.append("graph quality covers the whole pot and was not checked")
+    elif before_quality is None:
         warnings.append(
             "pre-commit quality baseline unavailable; quality regression comparison skipped"
         )
@@ -164,7 +199,7 @@ def _verify_ingestion_commit(
         status = "partial"
         warnings.append("some verification checks are unavailable for this backend")
         recommended = "Use graph status to inspect backend capabilities."
-    elif after_quality["status"] not in {"ok", "empty"}:
+    elif whole_pot and after_quality["status"] not in {"ok", "empty"}:
         status = "watch"
         warnings.append(f"graph quality status is {after_quality['status']}")
     elif outcome == "superseded_retracted":
@@ -185,7 +220,7 @@ def _verify_ingestion_commit(
         plan_id=record.plan_id,
         pot_id=pot_id,
         claim_keys=claim_keys,
-        checked_revision=after_versions["_global"],
+        checked_revision=after_versions["_global"] if whole_pot else None,
         verified_at=query_time,
         readback_claim_keys=content.get("readback_claim_keys", ()),
         missing_claim_keys=content.get("missing_claim_keys", ()),
@@ -200,7 +235,7 @@ def _verify_ingestion_commit(
         unsupported=unsupported,
         detail=detail,
         recommended_next_action=recommended,
-        subgraph_versions=after_versions,
+        subgraph_versions=after_versions if whole_pot else {},
     )
 
 
