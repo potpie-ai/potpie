@@ -304,6 +304,43 @@ fn a_write_during_the_upgrade_is_never_lost_in_silence() {
     assert_eq!(fs::read(report.backup.join("graph.json")).unwrap(), b"{}");
 }
 
+/// UPG-5: the write can be the first one to its file.
+#[test]
+fn a_file_that_is_new_during_the_upgrade_is_never_lost_in_silence() {
+    let outside = tempfile::tempdir().unwrap();
+    let outside = fs::canonicalize(outside.path()).unwrap().join("falkor.db");
+    let named = outside.to_str().unwrap().to_owned();
+    let at_outside = |name: &str| (name == "FALKORDB_LITE_PATH").then(|| named.clone());
+    let falkor = br#"{"backend":"falkordb_lite"}"#;
+    let cases: [(&str, bool, Env<'_>); 3] = [
+        ("graph_inbox.json", false, &no_env),
+        ("context_graph/falkordb.db", true, &no_env),
+        (&named, true, &at_outside),
+    ];
+    for (name, is_graph, env) in cases {
+        let dir = home("2.1.0");
+        let home = &fs::canonicalize(dir.path()).unwrap();
+        let file = home.join(name);
+        remove(&home.join("graph_inbox.json")).unwrap();
+        if is_graph {
+            remove(&home.join("graph.json")).unwrap();
+            fs::write(home.join(CONFIG_FILENAME), falkor).unwrap();
+        }
+        for is_late in [false, true] {
+            let attempt = Attempt::convert(home, 3, None, env).unwrap();
+            attempt.check().unwrap();
+            if is_late {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, b"{}").unwrap();
+            }
+            let late = attempt.switch().unwrap().late_writes;
+            assert_eq!(late.len(), usize::from(is_late), "{name}: {late:?}");
+            assert!(late.iter().all(|one| one.ends_with(name)), "{late:?}");
+            restore(home).unwrap();
+        }
+    }
+}
+
 /// UPG-8.
 #[test]
 fn a_restore_gives_the_old_home_until_there_is_a_new_write() {
@@ -434,6 +471,24 @@ fn a_home_without_its_marker_keeps_its_new_stores() {
     }
 }
 
+/// UPG-10: a home that never had old stores can lose `format.json` too.
+#[test]
+fn a_new_home_without_its_marker_keeps_its_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = serde_json::json!({ "summary": "Something new" });
+    ask(dir.path(), POT_1, "inbox_add", payload);
+    fs::remove_file(dir.path().join(FORMAT_FILE)).unwrap();
+    let before = files(dir.path());
+    for refused in [
+        upgrade(dir.path(), None, &no_env).unwrap_err(),
+        restore(dir.path()).unwrap_err(),
+        stores_folder(dir.path()).unwrap_err(),
+    ] {
+        assert_eq!(refused.code, "home_format_lost");
+    }
+    assert_eq!(files(dir.path()), before);
+}
+
 /// UPG-4: an upgrade that stops between its stores and its marker starts again.
 #[test]
 fn stores_that_were_never_used_are_made_again() {
@@ -473,6 +528,30 @@ fn a_restore_needs_every_file_of_the_backup() {
             assert_eq!(files(dir.path()), before, "{name} is {what}");
             assert!(stores_folder(dir.path()).is_ok());
         }
+    }
+}
+
+/// UPG-10: a settings file that the old home did not have is damage too.
+#[test]
+fn a_restore_refuses_settings_that_the_old_home_did_not_have() {
+    // Without settings, only the environment says where the graph is.
+    let env = |name: &str| (name == "CONTEXT_ENGINE_BACKEND").then(|| "embedded".to_owned());
+    for (name, added) in [
+        (FORMAT_FILE, &br#"{"format":4}"#[..]),
+        (CONFIG_FILENAME, b"{}"),
+    ] {
+        let dir = home("2.0.0");
+        remove(&dir.path().join(name)).unwrap();
+        let old = files(dir.path());
+        let backup = upgrade(dir.path(), None, &env).unwrap().unwrap().backup;
+        fs::write(backup.join(name), added).unwrap();
+        let before = files(dir.path());
+        let refused = restore(dir.path()).unwrap_err();
+        assert_eq!(refused.code, "backup_damaged", "{name}");
+        assert_eq!(files(dir.path()), before, "{name}");
+        fs::remove_file(backup.join(name)).unwrap();
+        restore(dir.path()).unwrap();
+        assert_eq!(files(dir.path()), old, "{name}");
     }
 }
 
