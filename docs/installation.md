@@ -60,7 +60,7 @@ To install an extra, put its name in brackets:
 uv tool install "potpie[embeddings]"
 ```
 
-Without `embeddings`, Potpie uses its built-in hashing embedder, `local-hashing-v1`, which downloads no model. Semantic matches are weaker, but every command works.
+Without `embeddings`, Potpie uses its built-in hashing embedder, `local-hashing-v2`, which downloads no model. Semantic matches are weaker, but every command works.
 
 ## Platform notes
 

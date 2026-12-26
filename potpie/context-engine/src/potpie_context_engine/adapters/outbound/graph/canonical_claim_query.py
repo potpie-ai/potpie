@@ -5,10 +5,11 @@ from __future__ import annotations
 import dataclasses
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
 
 from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
+from potpie_context_engine.domain.words import words as split_words
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimRow,
@@ -132,9 +133,18 @@ def embedding_score(fact: str | None, query: str) -> float:
     """Token-overlap stand-in for native vector similarity."""
     if not fact:
         return 0.0
-    a = set(query.lower().split())
-    b = set(fact.lower().split())
-    if not a or not b:
+    # Whole words, so "login," in a query still matches "login" in a fact.
+    a = set(split_words(query))
+    if not a:
+        # A query of symbols alone, such as "->" or "::", has no words; it
+        # matches a fact by the share of its symbols the fact contains.
+        symbols = query.casefold().split()
+        if not symbols:
+            return 0.0
+        text = fact.casefold()
+        return math.sqrt(sum(symbol in text for symbol in symbols) / len(symbols))
+    b = set(split_words(fact))
+    if not b:
         return 0.0
     base = len(a & b) / len(a | b)
     if a & b:
@@ -152,12 +162,22 @@ def stamp_similarity(rows: Iterable[ClaimRow], query: str) -> list[ClaimRow]:
     return stamp_scored_rows(scored)
 
 
+def usable_query_vector(vector: Sequence[float]) -> bool:
+    """Whether a query embedding has a direction a vector search can use."""
+    return all(math.isfinite(x) for x in vector) and any(vector)
+
+
 def stamp_scored_rows(scored: Iterable[tuple[float, ClaimRow]]) -> list[ClaimRow]:
-    """Stamp precomputed scores onto rows, preserving score order."""
+    """Stamp precomputed scores onto rows, preserving score order.
+
+    A non-finite score (NaN from a degenerate vector) is stamped as 0.0.
+    """
     out: list[ClaimRow] = []
     for score, row in scored:
         props = dict(row.properties)
-        props["semantic_similarity"] = float(score)
+        props["semantic_similarity"] = (
+            float(score) if math.isfinite(float(score)) else 0.0
+        )
         out.append(dataclasses.replace(row, properties=props))
     return out
 
