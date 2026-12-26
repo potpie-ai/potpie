@@ -73,6 +73,8 @@ class ResolveRequest:
     """Search code too (``True``), never (``False``), or as configured (``None``)."""
     code_roots: tuple[str, ...] = ()
     """Checkouts the ``code`` family may read. A host fills or checks these."""
+    timeline_verb_classes: frozenset[str] = frozenset()
+    scan_all_timeline_candidates: bool = False
 
 
 @dataclass(frozen=True, slots=True)

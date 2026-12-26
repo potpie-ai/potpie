@@ -89,6 +89,13 @@ class TimelineReader:
 
         candidates: list[Candidate] = []
         for row, corroboration in grouped_rows:
+            if req.timeline_verb_classes:
+                kind = row.properties.get("verb_class")
+                if (
+                    not isinstance(kind, str)
+                    or kind.lower() not in req.timeline_verb_classes
+                ):
+                    continue
             event_time = _event_datetime(row)
             overlap = (
                 1.0
@@ -141,11 +148,16 @@ class TimelineReader:
         window_after: datetime | None,
         window_before: datetime | None,
     ) -> list[ClaimRow]:
-        query_limit = max(req.max_items * 20, 200)
         anchor_keys = tuple(_timeline_anchor_keys(scope_filters))
         identity = exact_identity(req.query)
-        # An identifier is a lookup key, not prose for the ANN.  Fetch the
-        # bounded scoped timeline first, then compare the hydrated activity.
+        # Event kind and source time can depend on hydrated activity edges.
+        # A seed cap would let unrelated edges hide matches before those checks.
+        query_limit = (
+            None
+            if identity or req.timeline_verb_classes or req.scan_all_timeline_candidates
+            else max(req.max_items * 20, 200)
+        )
+        # An identifier is a lookup key, not prose for the ANN.
         fetch_req = dataclasses.replace(req, query=None) if identity else req
 
         if anchor_keys:
@@ -155,7 +167,7 @@ class TimelineReader:
                 self.claim_query,
                 req=fetch_req,
                 anchor_keys=anchor_keys,
-                limit=None if identity else query_limit,
+                limit=query_limit,
                 exact_text_in=exact_text_needles(identity) if identity else (),
             )
         elif scope_filters:
@@ -170,7 +182,7 @@ class TimelineReader:
                         as_of=fetch_req.as_of,
                         source_ref_in=fetch_req.source_refs,
                         subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
-                        limit=None if identity else query_limit,
+                        limit=query_limit,
                         fact_query=fetch_req.query,
                         exact_text_in=exact_text_needles(identity) if identity else (),
                     )
@@ -190,7 +202,7 @@ class TimelineReader:
                         # have occurred_at only in properties with valid_at set to
                         # ingestion time, so filter after hydration with
                         # _event_datetime().
-                        limit=None if identity else query_limit,
+                        limit=query_limit,
                         fact_query=fetch_req.query,
                         exact_text_in=exact_text_needles(identity) if identity else (),
                     )
