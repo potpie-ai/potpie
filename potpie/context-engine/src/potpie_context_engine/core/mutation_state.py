@@ -45,6 +45,13 @@ from potpie_context_engine.core.reconciliation_config import (
     ReconciliationConfig,
     reconciliation_config_scope,
 )
+from potpie_context_engine.core.mutation_workflow import MutationWorkflow
+from potpie_context_engine.core.repository_identity import normalize_repo_ref
+from potpie_context_engine.core.repository_visibility import (
+    checked_author,
+    checked_source_id,
+    plan_hidden,
+)
 from potpie_context_engine.core.semantic_mutations import (
     LoweredOperation,
     SemanticMutationValidationIssue,
@@ -123,6 +130,36 @@ def _plan_for_idempotency_key(
     return None
 
 
+def _writer_of(
+    self: MutationWorkflow, pot_id: str
+) -> tuple[int | None, str | None, str | None]:
+    """The source id and repository the host names for the running write, or for
+    one tied to no source, its author: what its plan is hidden by."""
+    source_id = checked_source_id(self.source_id(pot_id)) if self.source_id else None
+    repository = (
+        normalize_repo_ref(self.source_repository(pot_id) or "") or None
+        if self.source_repository
+        else None
+    )
+    if source_id is not None or repository is not None or self.note_author is None:
+        return source_id, repository, None
+    author = checked_author(self.note_author(pot_id))
+    return None, None, author.actor if author else None
+
+
+def _hidden_from_writer(
+    self: MutationWorkflow, record: GraphMutationPlanRecord
+) -> bool:
+    """Whether a write must not use ``record``: its caller may not see the plan,
+    and it is not the caller's own. An import may resume its own plan whatever
+    its caller may read."""
+    allowed = self.allowed_sources(record.pot_id) if self.allowed_sources else None
+    plan = (record.source_id, record.source_repository, record.note_author)
+    return plan_hidden(allowed, *plan) and (
+        not any(plan) or plan != _writer_of(self, record.pot_id)
+    )
+
+
 def _expected_versions(
     payload: Mapping[str, Any],
     current_versions: Mapping[str, int],
@@ -181,21 +218,22 @@ def _conflict_message(
 
 
 def _commits_landed_since(
-    plan_store: GraphPlanStorePort,
+    self: MutationWorkflow,
     *,
     pot_id: str,
     since: datetime,
     exclude_plan_id: str,
     limit: int = _CONFLICT_LANDED_SHOWN,
 ) -> tuple[tuple[str, ...], int]:
-    """Plan ids committed to ``pot_id`` at or after ``since``, oldest first.
+    """Plan ids committed to ``pot_id`` at or after ``since``, oldest first,
+    without those of plans the caller may not see.
 
     Best effort: the conflict is already decided and this only makes its
     message specific, so a store that cannot list answers "unknown" rather
     than failing the commit.
     """
     try:
-        records = plan_store.list(pot_id=pot_id)
+        records = self.plan_store.list(pot_id=pot_id)
         landed = sorted(
             (
                 record
@@ -204,6 +242,7 @@ def _commits_landed_since(
                 and record.status == GraphMutationPlanStatus.committed.value
                 and record.committed_at is not None
                 and record.committed_at >= since
+                and not _hidden_from_writer(self, record)
             ),
             key=lambda record: record.committed_at or since,
         )

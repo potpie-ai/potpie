@@ -2,6 +2,7 @@
 
 import os
 import uuid
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import pytest
@@ -21,7 +22,11 @@ from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
 )
-from potpie_context_engine.core.repository_visibility import is_hidden
+from potpie_context_engine.core.repository_visibility import (
+    NoteAuthor,
+    is_hidden,
+    provenance_of,
+)
 from potpie_context_engine.core.runtime import build_graph_runtime_with_sources
 from potpie_context_engine.testing import (
     InMemoryGraphInboxStore,
@@ -117,6 +122,17 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
             repositories=frozenset({"a/b/c", "a/b/d"}),
             hidden_repositories=frozenset({"a/b/d"}),
         ),
+        # A host that names sources by id: a repository with no id is an
+        # untagged import, hidden.
+        AllowedSources(
+            ids=frozenset({1, 2}),
+            repositories=frozenset({"a/b/c"}),
+            require_source_ids=True,
+        ),
+        # Notes their authors' own: only u1's, and nothing without an author.
+        AllowedSources(ids=frozenset({1, 2}), viewer="u1"),
+        # Read for new work: u1's note from a partially tracked run is left out.
+        AllowedSources(ids=frozenset({1, 2}), viewer="u1", complete_notes_only=True),
     ]
     cases = [
         {},
@@ -151,6 +167,11 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         {"prov_sources": "[true]"},
         {"prov_repositories": "[a/b/c]"},
         {"prov_repositories": '["NONE"]', "prov_sources": '[1, "x"]'},
+        # Notes by verified authors, alone and on an import.
+        {"prov_authors": ["u1"], "prov_partial": True},
+        {"prov_authors": ["u1"], "prov_sources": [3], "prov_repositories": ["a/b/c"]},
+        # An untagged import a write tied to no source touched later.
+        {"prov_repositories": ["NONE", "a/b/c"]},
     ]
     for index, props in enumerate(cases):
         graph.query(
@@ -172,13 +193,27 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
     assert [
         index for index, props in enumerate(cases) if is_hidden(props, readers[4])
     ] == [4, 6, 11, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
-    # Only what records every source allowed, no source, or the NONE marker.
+    # Only what records no source, or every source it records allowed: the
+    # NONE marker no longer shows an element that records a source (8, 30).
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[0])
-    ] == [0, 1, 3, 5, 8, 9, 10, 12, 14, 15, 16]
+    ] == [0, 1, 3, 5, 9, 10, 12, 14, 15, 16, 28, 30]
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[3])
-    ] == [0, 8, 9, 14, 15]
+    ] == [0, 9, 14, 15, 28]
+    # With notes their authors' own, u1 sees its own note (28) and the imports
+    # every source of which is allowed (1); records with no verified author
+    # (0, 9, 14, 15) show to no one.
+    assert [
+        index for index, props in enumerate(cases) if not is_hidden(props, readers[7])
+    ] == [1, 28]
+    assert [
+        index for index, props in enumerate(cases) if not is_hidden(props, readers[8])
+    ] == [1]
+    # Naming sources by id hides the untagged imports among those (3, 10, 16, 30).
+    assert [
+        index for index, props in enumerate(cases) if not is_hidden(props, readers[6])
+    ] == [0, 1, 5, 9, 12, 14, 15, 28]
 
 
 def test_reads_fill_their_page_from_the_one_allowed_source(graph):
@@ -282,3 +317,299 @@ def test_reads_fill_their_page_from_the_one_allowed_source(graph):
         "around": set(),
         "entities": {"service:n", "service:m"},
     }
+
+
+def test_falkordb_keeps_each_kind_of_provenance_and_filters_by_it(graph):
+    backend = FalkorDBGraphBackend(
+        Settings(), graph_provider=lambda _pot: graph, embedder=_Embedder()
+    )
+    ensure_pot_indexes(
+        graph, vector_dimensions=_Embedder.dimensions, vector_min_facts=0
+    )
+    host: dict = {"id": None, "repo": None, "author": None, "ids": None, "repos": None}
+    stores = (backend, InMemoryGraphPlanStore(), InMemoryGraphInboxStore())
+    runtime = build_graph_runtime_with_sources(
+        *stores,
+        source_repository=lambda pot_id: host["repo"],
+        source_id=lambda pot_id: host["id"],
+        allowed_repositories=lambda pot_id: host["repos"],
+        allowed_source_ids=lambda pot_id: host["ids"],
+        note_author=lambda pot_id: host["author"],
+    )
+
+    def write(object_: str, *, id_=None, repo=None, author=None, runtime=runtime):
+        host.update(id=id_, repo=repo, author=author)
+        proposal = runtime.propose(
+            {
+                "operations": [
+                    {
+                        "op": "link_entities",
+                        "subgraph": "infra_topology",
+                        "subject": {"key": f"service:{object_}x", "type": "Service"},
+                        "predicate": "DEPENDS_ON",
+                        "object": {"key": f"service:{object_}", "type": "Service"},
+                        "truth": "source_observation",
+                        "evidence": [{"source_ref": "repo:manifest"}],
+                        "description": f"{object_}x depends on {object_}",
+                    }
+                ]
+            },
+            pot_id=POT,
+        )
+        assert proposal.ok, proposal
+        assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+
+    # One fact from two sources; a complete note, then a partial one; an
+    # untagged import; a legacy note.
+    write("b", id_=5, repo="github.com/acme/a")
+    write("b", id_=9, repo="github.com/acme/b")
+    write("c", author=NoteAuthor("alice", complete=True))
+    write("c", author=NoteAuthor("bob"))
+    write("d", repo="github.com/acme/a")
+    write("e", runtime=build_graph_runtime_with_sources(*stores))
+
+    def found() -> dict:
+        rows = runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+        return {row.object_key: provenance_of(row.properties) for row in rows}
+
+    stored = found()
+    assert stored["service:b"].kind == "import"
+    assert stored["service:b"].source_ids == (5, 9)
+    assert (stored["service:c"].kind, stored["service:c"].authors) == (
+        "note",
+        ("alice", "bob"),
+    )
+    assert not stored["service:c"].complete
+    assert stored["service:d"].kind == "untagged_import"
+    assert stored["service:e"].kind == "legacy_note"
+    # Filtered inside the query: an id allow list hides the untagged import,
+    # even with its repository allowed, and what is known from a source not
+    # allowed; notes stay.
+    host["ids"], host["repos"] = [5], ["github.com/acme/a", "github.com/acme/b"]
+    assert set(found()) == {"service:c", "service:e"}
+    host["ids"] = [5, 9]
+    assert set(found()) == {"service:b", "service:c", "service:e"}
+    searched = runtime.backend.semantic.search(pot_id=POT, query="depends on", k=10)
+    assert {row.object_key for row in searched} == set(found())
+
+
+def test_an_opened_predicate_passes_the_in_query_rule_only_on_claim_edges(graph):
+    readers = [
+        AllowedSources(ids=frozenset({1}), repositories=frozenset({"a/b/c"})),
+        AllowedSources(
+            ids=frozenset({1}),
+            repositories=frozenset({"a/b/c"}),
+            opened_ids=frozenset({(2, "DEPENDS_ON")}),
+            opened_repositories=frozenset({("a/b/d", "DEPENDS_ON")}),
+            require_source_ids=True,
+        ),
+        # Opened by id alone: a claim that also records the repository's
+        # name is not shown through it.
+        AllowedSources(
+            ids=frozenset({1}),
+            repositories=frozenset({"a/b/c"}),
+            opened_ids=frozenset({(2, "DEPENDS_ON")}),
+        ),
+    ]
+    cases = [
+        ("DEPENDS_ON", {"prov_sources": [1], "prov_repositories": ["a/b/c"]}),
+        ("DEPENDS_ON", {"prov_sources": [2], "prov_repositories": ["a/b/d"]}),
+        ("OWNED_BY", {"prov_sources": [2], "prov_repositories": ["a/b/d"]}),
+        (
+            "DEPENDS_ON",
+            {"prov_sources": [1, 2], "prov_repositories": ["a/b/c", "a/b/d"]},
+        ),
+        (
+            "DEPENDS_ON",
+            {"prov_sources": [2, 3], "prov_repositories": ["a/b/d", "a/b/e"]},
+        ),
+        ("DEPENDS_ON", {"prov_sources": "[2]", "prov_repositories": '["a/b/d"]'}),
+    ]
+    for index, (predicate, props) in enumerate(cases):
+        graph.query(
+            "CREATE (:Case {index: $index})-[r:RELATES_TO {name: $name}]->(:Case)"
+            " SET r += $props",
+            {"props": props, "index": index, "name": predicate},
+        )
+        graph.query(
+            "CREATE (n:Node {index: $index}) SET n += $props",
+            {"props": props, "index": index},
+        )
+    for allowed in readers:
+        edges = graph.query(
+            f"MATCH (a:Case)-[r:RELATES_TO]->() WHERE {visible_cypher('r')} "
+            "RETURN a.index ORDER BY a.index",
+            allowed_params(allowed),
+        ).result_set
+        assert [row[0] for row in edges] == [
+            index
+            for index, (predicate, props) in enumerate(cases)
+            if not is_hidden(props, allowed, predicate)
+        ], allowed
+        # An entity never passes through an opening.
+        nodes = graph.query(
+            f"MATCH (n:Node) WHERE {visible_cypher('n')} RETURN n.index ORDER BY n.index",
+            allowed_params(allowed),
+        ).result_set
+        assert [row[0] for row in nodes] == [
+            index
+            for index, (_, props) in enumerate(cases)
+            if not is_hidden(props, allowed)
+        ], allowed
+    assert [
+        index
+        for index, (predicate, props) in enumerate(cases)
+        if not is_hidden(props, readers[1], predicate)
+    ] == [0, 1, 3, 5]
+    assert [
+        index
+        for index, (predicate, props) in enumerate(cases)
+        if not is_hidden(props, readers[2], predicate)
+    ] == [0]
+
+
+def test_a_read_through_an_opened_source_shows_claims_by_structure_alone(graph):
+    backend = FalkorDBGraphBackend(
+        Settings(), graph_provider=lambda _pot: graph, embedder=_Embedder()
+    )
+    ensure_pot_indexes(
+        graph, vector_dimensions=_Embedder.dimensions, vector_min_facts=0
+    )
+    host: dict = {"id": None, "repo": None, "ids": None, "names": None, "opened": None}
+    runtime = build_graph_runtime_with_sources(
+        backend,
+        InMemoryGraphPlanStore(),
+        InMemoryGraphInboxStore(),
+        source_id=lambda pot_id: host["id"],
+        source_repository=lambda pot_id: host["repo"],
+        allowed_source_ids=lambda pot_id: host["ids"],
+        allowed_repositories=lambda pot_id: host["names"],
+        opened=lambda pot_id: host["opened"],
+    )
+
+    def write(source, repo, predicate, obj, text, obj_type="Service"):
+        host["id"], host["repo"] = source, repo
+        proposal = runtime.propose(
+            {
+                "operations": [
+                    {
+                        "op": "link_entities",
+                        "subgraph": "infra_topology",
+                        "subject": {"key": "service:invoices", "type": "Service"},
+                        "predicate": predicate,
+                        "object": {"key": obj, "type": obj_type},
+                        "truth": "source_observation",
+                        "evidence": [{"source_ref": "repo:manifest"}],
+                        "description": text,
+                    }
+                ]
+            },
+            pot_id=POT,
+        )
+        assert proposal.ok, proposal
+        assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+
+    write(1, "github.com/acme/a", "DEPENDS_ON", "service:auth", "invoices calls auth")
+    write(
+        2,
+        "github.com/acme/b",
+        "DEPENDS_ON",
+        "service:ledger",
+        "since the Dec 12 outage",
+    )
+    write(
+        2,
+        "github.com/acme/b",
+        "USES",
+        "datastore:vault",
+        "reads the vault token",
+        "DataStore",
+    )
+    host.update(ids=[1], names=["github.com/acme/a"])
+    reads = runtime.backend
+
+    def shown():
+        claims = reads.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+        found = reads.semantic.search(pot_id=POT, query="invoices ledger", k=10)
+        around = reads.inspection.neighborhood(
+            pot_id=POT, entity_key="service:invoices"
+        )
+        return claims, found, around
+
+    claims, found, around = shown()
+    assert {row.object_key for row in claims} == {"service:auth"}
+    assert {edge.to_key for edge in around.edges} == {"service:auth"}
+
+    host["opened"] = [(2, "github.com/acme/b", ["DEPENDS_ON"])]
+    claims, found, around = shown()
+    by_object = {row.object_key: row for row in claims}
+    assert set(by_object) == {"service:auth", "service:ledger"}
+    assert (
+        by_object["service:ledger"].fact == "service:invoices depends on service:ledger"
+    )
+    assert by_object["service:ledger"].description is None
+    assert {row.object_key for row in found} <= {"service:auth", "service:ledger"}
+    edges = {edge.to_key: edge for edge in around.edges}
+    assert set(edges) == {"service:auth", "service:ledger"}
+    assert edges["service:ledger"].properties["opened"] is True
+    for text in ("outage", "vault"):
+        assert text not in repr((claims, found, around))
+    assert by_object["service:ledger"].claim_key.startswith("opened:")
+    # A search meets the structure, never the words its source wrote, and one
+    # over dates or evidence meets no opened claim at all.
+    search = reads.semantic.search
+    assert "service:ledger" in {
+        row.object_key for row in search(pot_id=POT, query="what is the ledger", k=5)
+    }
+    assert "service:ledger" not in {
+        row.object_key for row in search(pot_id=POT, query="december outage", k=5)
+    }
+    dated = ClaimQueryFilter(
+        pot_id=POT, valid_at_after=datetime(2000, 1, 1, tzinfo=timezone.utc)
+    )
+    assert {row.object_key for row in reads.claim_query.find_claims(dated)} == {
+        "service:auth"
+    }
+    # Neither does a slice that asks about the words, nor one that includes
+    # what has ended, once the claim no longer holds.
+    slice_ = reads.inspection.slice
+    for asked in (
+        {"exact_text_in": ("since the dec 12 outage",)},
+        {"fact_query": "december outage"},
+    ):
+        edges = slice_(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, **asked)).edges
+        assert "service:ledger" not in {edge.to_key for edge in edges}, asked
+    ledger = "MATCH ()-[r:RELATES_TO]->(o:Entity {entity_key: 'service:ledger'}) "
+    ended = ClaimQueryFilter(pot_id=POT, include_invalidated=True)
+
+    def ledger_edges() -> int:
+        edges = slice_(pot_id=POT, filter_=ended).edges
+        return sum(edge.to_key == "service:ledger" for edge in edges)
+
+    assert ledger_edges() == 1
+    graph.query(ledger + "SET r.valid_until = '2020-01-01T00:00:00+00:00'")
+    assert ledger_edges() == 0
+    graph.query(ledger + "SET r.valid_until = null")
+    # One the reader's own source knows too needs both: their own and the
+    # opened. Every read finds it alike.
+    graph.query(
+        ledger + "SET r.prov_sources = [1, 2], "
+        "r.prov_repositories = ['github.com/acme/a', 'github.com/acme/b']"
+    )
+    claims, found, around = shown()
+    assert {row.object_key for row in claims} == {"service:auth", "service:ledger"}
+    assert "service:ledger" in {row.object_key for row in found}
+    assert "service:ledger" in {edge.to_key for edge in around.edges}
+    assert "outage" not in repr((claims, found, around))
+    # Who may see a claim is judged by its sources however many they are.
+    many = list(range(100, 150))
+    graph.query(
+        "MATCH ()-[r:RELATES_TO]->(o:Entity {entity_key: 'service:ledger'}) "
+        "SET r.prov_sources = $ids",
+        {"ids": [2, *many]},
+    )
+    host["opened"] = [
+        (source, "github.com/acme/b", ["DEPENDS_ON"]) for source in (2, *many)
+    ]
+    assert "outage" not in repr(shown())
+    assert "service:ledger" not in {node.key for node in around.nodes}
