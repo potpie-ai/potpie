@@ -390,14 +390,38 @@ impl PotVectors {
         k: usize,
         memory_budget_mb: Option<usize>,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
-        let mut found: Vec<(u32, u32)> = candidates
-            .iter()
-            .filter_map(|id| Some((*self.slot_of.get(&id)?, id)))
-            .collect();
-        if k == 0 || found.is_empty() {
+        if k == 0 || candidates.is_empty() || self.slot_of.is_empty() {
             return Ok(Vec::new());
         }
-        found.sort_unstable();
+        let mut found = Vec::with_capacity(self.slot_of.len().min(candidates.len() as usize));
+        if candidates.len() * 8 < u64::from(self.slots) {
+            // A sparse filter can skip most of the slot file.
+            found.extend(
+                candidates
+                    .iter()
+                    .filter_map(|id| Some((*self.slot_of.get(&id)?, id))),
+            );
+            found.sort_unstable();
+        } else {
+            // Read IDs in slot order under the same generation lock as the
+            // scores. This avoids a hash probe per candidate and a large sort.
+            let mut bytes = vec![0; (self.slots as usize).min(64 * 1024) * 4];
+            let mut slot = 0;
+            while slot < self.slots {
+                bytes.truncate((self.slots - slot) as usize * 4);
+                read_exact_at(&self.slots_file, u64::from(slot) * 4, &mut bytes)?;
+                for raw in bytes.as_chunks::<4>().0 {
+                    let id = u32::from_le_bytes(*raw);
+                    if id != FREE && candidates.contains(id) {
+                        found.push((slot, id));
+                    }
+                    slot += 1;
+                }
+            }
+        }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
         let dims = query.len();
         let (unit, quantized) = normalize_and_quantize_sq8(query);
         let size = u64::from(self.slots) * dims as u64;
@@ -645,6 +669,31 @@ mod tests {
         assert_eq!(best(&two, 4, &[4, 10, 11]), None);
         put(&two, &pot, [(12, 12)]);
         assert_eq!(best(&one, 12, &[4, 12]), Some((12, true)));
+    }
+
+    #[test]
+    fn tied_hits_keep_id_order_across_free_and_reused_slots() {
+        let dir = TempDir::new().unwrap();
+        let pot = PotId::from("pot");
+        let writer = files(&dir, None);
+        let readers = [files(&dir, None), files(&dir, Some(0))];
+        let embedder = HashEmbedder::new(64).embedder_id().to_owned();
+        put(&writer, &pot, (2..=150).rev().map(|id| (id, 1)));
+        let check = |among: RoaringBitmap, expected: &[u32]| {
+            for reader in &readers {
+                let hits = reader
+                    .search(&pot, &embedder, &vector(1), &among, 3)
+                    .unwrap();
+                assert_eq!(hits.iter().map(|hit| hit.0).collect::<Vec<_>>(), expected);
+                assert!(hits.iter().all(|hit| hit.1 > 0.999));
+            }
+        };
+        check((0..=150).collect(), &[2, 3, 4]);
+        writer.change(&pot, |files| files.remove(2)).unwrap();
+        writer.change(&pot, |files| files.remove(4)).unwrap();
+        put(&writer, &pot, [(1, 1)]);
+        check((0..=150).filter(|&id| id != 3).collect(), &[1, 5, 6]);
+        check([0, 1, 2, 4, 5, 6].into_iter().collect(), &[1, 5, 6]);
     }
 
     #[test]

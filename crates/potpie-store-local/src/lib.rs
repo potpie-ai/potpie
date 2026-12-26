@@ -1164,11 +1164,15 @@ impl LmdbStore {
 }
 
 impl ClaimIndex for LmdbStore {
-    fn claim_index_status(&self, pot_id: &PotId) -> Result<ClaimIndexStatus, StoreError> {
+    fn pending_claim_count(&self, pot_id: &PotId) -> Result<usize, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         let pending = db.read_txn(|rtxn| db.claim_pending.len(rtxn).map_err(map_heed_err))?;
+        Ok(pending as usize)
+    }
+
+    fn claim_index_status(&self, pot_id: &PotId) -> Result<ClaimIndexStatus, StoreError> {
         Ok(ClaimIndexStatus {
-            pending: pending as usize,
+            pending: self.pending_claim_count(pot_id)?,
             embedder: self.vectors.embedder(pot_id)?,
         })
     }
@@ -1256,11 +1260,14 @@ impl ClaimIndex for LmdbStore {
             }
             let mut picked = with_words(&db, rtxn, lookup.words, &allowed, lookup.by_words)?;
             picked.extend(allowed.iter().rev().take(lookup.newest));
-            let mut waiting = RoaringBitmap::new();
-            for mark in db.claim_pending.iter(rtxn).map_err(map_heed_err)? {
-                waiting.insert(mark.map_err(map_heed_err)?.0);
+            let mut measured = RoaringBitmap::new();
+            if lookup.near.is_some() {
+                let mut waiting = RoaringBitmap::new();
+                for mark in db.claim_pending.iter(rtxn).map_err(map_heed_err)? {
+                    waiting.insert(mark.map_err(map_heed_err)?.0);
+                }
+                measured = &allowed - waiting;
             }
-            let measured = &allowed - waiting;
             Ok(Some((picked, measured, allowed, db.read_revision(rtxn)?)))
         })?;
         let Some((mut picked, measured, allowed, revision)) = picked else {
@@ -1299,6 +1306,9 @@ impl ClaimIndex for LmdbStore {
             picked &= &allowed;
             // A claim that changed since does not have the similarity it had.
             for ordinal in &picked {
+                if !similarity.contains_key(&ordinal) {
+                    continue;
+                }
                 let mark = db.claim_pending.get(rtxn, &ordinal);
                 if mark.map_err(map_heed_err)?.is_some() {
                     similarity.remove(&ordinal);

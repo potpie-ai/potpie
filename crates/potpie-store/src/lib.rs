@@ -782,6 +782,11 @@ impl Candidates {
 pub trait ClaimIndex: Send + Sync {
     fn claim_index_status(&self, pot_id: &PotId) -> Result<ClaimIndexStatus, StoreError>;
 
+    /// A search needs the backlog, not the identity of the stored embedder.
+    fn pending_claim_count(&self, pot_id: &PotId) -> Result<usize, StoreError> {
+        Ok(self.claim_index_status(pot_id)?.pending)
+    }
+
     /// Brings up to `budget` pending claims up to date, and returns how many it
     /// did and how many are left.
     fn embed_claims(

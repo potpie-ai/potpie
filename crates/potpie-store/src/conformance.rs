@@ -1187,7 +1187,11 @@ where
         found.sort_by(|a, b| b.0.total_cmp(&a.0));
         found.into_iter().map(|(_, key)| key).collect::<Vec<_>>()
     };
-    let pending = || store.claim_index_status(&pot).unwrap().pending;
+    let pending = || {
+        let count = store.pending_claim_count(&pot).unwrap();
+        assert_eq!(count, store.claim_index_status(&pot).unwrap().pending);
+        count
+    };
 
     assert_eq!(
         store.claim_index_status(&pot).unwrap(),

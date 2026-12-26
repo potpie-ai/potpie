@@ -735,8 +735,10 @@ impl ScopedPot {
         if self.embedder().is_none() || self.is_restricted() {
             return Ok(None);
         }
-        let status = self.graph().claim_index_status(self.pot_id());
-        let pending = status.map_err(store_to_proto)?.pending;
+        let pending = self
+            .graph()
+            .pending_claim_count(self.pot_id())
+            .map_err(store_to_proto)?;
         Ok((pending > 0).then(|| format!("{pending} claims wait for their vectors")))
     }
 
@@ -790,8 +792,10 @@ impl ScopedPot {
             None => Default::default(),
         };
         if self.embedder().is_some() && !query.is_empty() && !self.is_restricted() {
-            let status = self.graph().claim_index_status(self.pot_id());
-            pool.pending = status.map_err(store_to_proto)?.pending;
+            pool.pending = self
+                .graph()
+                .pending_claim_count(self.pot_id())
+                .map_err(store_to_proto)?;
         }
         if let Some(least) = question.min_similarity {
             claims.retain(|claim| {
