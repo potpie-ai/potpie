@@ -1017,16 +1017,20 @@ def test_plan_history_never_names_a_hidden_plan_to_continue_from(tmp_path, store
     host.write(REPO_B, "service:b")
     visible = plans.list(pot_id=POT)[0]
     host.allowed = [REPO_B]
+    # History orders plans by commit time, so the hidden plans must be newer
+    # than the visible plan's commit, however long that commit took.
+    newest = visible.committed_at or visible.created_at
 
     def hide_newer(start: int, stop: int) -> None:
         for n in range(start, stop):
+            at = newest + timedelta(milliseconds=n + 1)
             plans.save(
                 replace(
                     visible,
                     plan_id=f"mutation-plan:hidden-{n:04d}",
                     source_repository=REPO_A,
-                    created_at=visible.created_at + timedelta(milliseconds=n + 1),
-                    committed_at=visible.created_at + timedelta(milliseconds=n + 1),
+                    created_at=at,
+                    committed_at=at,
                 )
             )
 
