@@ -789,6 +789,12 @@ pub fn verify_inspection_contract<S: GraphMutationDoor + GraphInspection>(store:
         walk("a", 2, "both", &["owned_by"], 50),
         "a core | a>core | false"
     );
+    assert_eq!(walk("b", 1, "both", &["OwNeD_By"], 0), "b |  | false");
+    assert_eq!(walk("a", 1, "out", &["OwNeD_By"], 0), "a |  | true");
+    assert_eq!(
+        walk("b", 2, "in", &["missing", "dEpEnDs_On"], 1),
+        "a b | a>b | false"
+    );
     assert_eq!(walk("b", 1, "both", &[], 2), "a b c | a>b b>c | false");
     assert_eq!(walk("b", 1, "both", &[], 1), "a b | a>b | true");
     assert_eq!(walk("b", 1, "both", &[], 0), "b |  | true");

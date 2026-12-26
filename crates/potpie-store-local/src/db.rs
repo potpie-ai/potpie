@@ -6,7 +6,7 @@ use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use heed::byteorder::BE;
 use heed::types::{Bytes, Str, I64, U32, U64};
@@ -142,9 +142,8 @@ impl PotDb {
             }
         }
 
-        // SAFETY: Each pot directory is owned by this `LmdbStore` instance and
-        // never opened twice concurrently within the same process (enforced by
-        // the `PotPool` mutex + bounded LRU cache).
+        // SAFETY: PotPool reserves one slot per pot before opening it and
+        // never evicts a slot while an opener or a user holds it.
         let env = unsafe { opts.open(dir) }
             .map_err(|e| StoreError::Internal(format!("open lmdb {}: {e}", dir.display())))?;
 
@@ -293,6 +292,10 @@ impl PotDb {
             return Ok(());
         }
         self.write_txn(|wtxn| {
+            // Another opener may have finished while we waited for the writer.
+            if self.has_every_end(wtxn)? {
+                return Ok(());
+            }
             let mut ends = BTreeMap::new();
             for ordinal in &read_bitmap(&self.idx_minority, wtxn, "_invalidated")? {
                 let stored = self.claims.get(wtxn, &ordinal);
@@ -639,11 +642,14 @@ pub fn write_bitmap(
     db.put(wtxn, key, &buf).map_err(TxnErr::from_heed)
 }
 
+/// Callers waiting on the same open share its result, including a failure.
+type Slot = OnceLock<Result<Arc<PotDb>, StoreError>>;
+
 /// Bounded LRU pool of per-pot `PotDb` handles (LMDB uses 3 FDs per open pot).
 pub struct PotPool {
     root: PathBuf,
     options: LocalStoreOptions,
-    open: Mutex<BTreeMap<String, Arc<PotDb>>>,
+    open: Mutex<BTreeMap<String, Arc<Slot>>>,
     clock: AtomicU64,
 }
 
@@ -659,22 +665,22 @@ impl PotPool {
         })
     }
 
-    pub fn get_or_open(&self, pot_id: &PotId) -> Result<Arc<PotDb>, StoreError> {
-        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+    fn slot(&self, pot_id: &PotId) -> Result<Arc<Slot>, StoreError> {
         let mut guard = self
             .open
             .lock()
             .map_err(|_| StoreError::Internal("poisoned pool lock".into()))?;
         if let Some(existing) = guard.get(pot_id.as_str()) {
-            existing.last_used.store(tick, Ordering::Relaxed);
             return Ok(Arc::clone(existing));
         }
 
-        // Evict least-recently-used unreferenced pot when at capacity.
+        // An opener holds the slot. A transaction holds the database itself.
         let max_open = self.options.max_open_pots.max(1);
         while guard.len() >= max_open {
             let victim = guard
                 .iter()
+                .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+                .filter_map(|(key, slot)| Some((key, slot.get()?.as_ref().ok()?)))
                 .filter(|(_, db)| Arc::strong_count(db) == 1)
                 .min_by_key(|(_, db)| db.last_used.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone());
@@ -685,11 +691,32 @@ impl PotPool {
                 None => break,
             }
         }
+        let slot = Arc::new(Slot::new());
+        guard.insert(pot_id.0.clone(), Arc::clone(&slot));
+        Ok(slot)
+    }
 
-        let dir = self.root.join(pot_dir_name(pot_id.as_str()));
-        let db = Arc::new(PotDb::open(pot_id.as_str(), &dir, self.options)?);
-        db.last_used.store(tick, Ordering::Relaxed);
-        guard.insert(pot_id.0.clone(), Arc::clone(&db));
-        Ok(db)
+    pub fn get_or_open(&self, pot_id: &PotId) -> Result<Arc<PotDb>, StoreError> {
+        // Opening can wait for another process, grow the map and backfill
+        // claim_ends. None of those should block a different pot.
+        let slot = self.slot(pot_id)?;
+        let opened = slot.get_or_init(|| {
+            let dir = self.root.join(pot_dir_name(pot_id.as_str()));
+            PotDb::open(pot_id.as_str(), &dir, self.options).map(Arc::new)
+        });
+        if let Ok(db) = opened {
+            let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+            db.last_used.store(tick, Ordering::Relaxed);
+        } else {
+            // Allow a retry without removing a newer slot for the same pot.
+            let mut guard = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard
+                .get(&pot_id.0)
+                .is_some_and(|one| Arc::ptr_eq(one, &slot))
+            {
+                guard.remove(&pot_id.0);
+            }
+        }
+        opened.clone()
     }
 }

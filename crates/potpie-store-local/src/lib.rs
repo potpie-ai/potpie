@@ -1380,6 +1380,20 @@ impl GraphInspection for LmdbStore {
             if seen_entity(&db, rtxn, reader, &walk.root)?.is_none() {
                 return Ok(GraphSlice::default());
             }
+            // The index keeps the original spellings, including imported ones.
+            let matching = if let Some(accept) = walk.predicate_filter() {
+                let mut matching = RoaringBitmap::new();
+                for item in db.idx_predicate.iter(rtxn).map_err(map_heed_err)? {
+                    let (name, bytes) = item.map_err(map_heed_err)?;
+                    if accept(name) {
+                        matching |= RoaringBitmap::deserialize_from(bytes)
+                            .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    }
+                }
+                Some(matching)
+            } else {
+                None
+            };
             // Claims that were returned before, and those that never are.
             let mut done = read_bitmap(&db.idx_minority, rtxn, "_retired")?;
             let (keys, drawn) = walk.run(|frontier| {
@@ -1391,6 +1405,9 @@ impl GraphInspection for LmdbStore {
                     if walk.inward {
                         touching |= read_bitmap(&db.idx_object, rtxn, key)?;
                     }
+                }
+                if let Some(matching) = &matching {
+                    touching &= matching;
                 }
                 touching -= &done;
                 done |= &touching;

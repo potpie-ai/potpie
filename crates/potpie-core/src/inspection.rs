@@ -101,13 +101,18 @@ impl Walk {
         }
     }
 
+    /// Stores can apply the walk's case-insensitive filter to indexed names
+    /// before reading any claims. No filter means every predicate.
+    pub fn predicate_filter(&self) -> Option<impl Fn(&str) -> bool + '_> {
+        (!self.predicates.is_empty())
+            .then_some(|name: &str| self.predicates.contains(&name.to_uppercase()))
+    }
+
     fn follows(&self, claim: &ClaimRow) -> bool {
         is_current(claim, self.now)
-            && (self.predicates.is_empty()
-                || self
-                    .predicates
-                    .iter()
-                    .any(|name| *name == claim.predicate.to_uppercase()))
+            && self
+                .predicate_filter()
+                .is_none_or(|accept| accept(&claim.predicate))
     }
 
     /// Walks breadth first. Returns the entities it reached and the claims.
