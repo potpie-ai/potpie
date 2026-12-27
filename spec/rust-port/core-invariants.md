@@ -175,7 +175,7 @@ Three differences from the reference are deliberate:
 - **QLT-2 (Stable Finding):** The ID of a finding is a hash of its kind, entities, claims, predicates, subgraph and summary. The same problem has the same ID in every report, and the same ID as in Potpie 2.1.0.
 - **QLT-3 (Conflicts):** A subject has one owner, and a section has one document. Two live claims that name different ones conflict. If they start at the same time, the conflict is an error that a person must settle. If one is newer, it is a warning, and the newer claim should supersede the older one. If a start is unknown, it is a warning for a person.
 - **QLT-4 (Honest Status):** A report is `degraded` with an error, `watch` with only warnings, `partial` if it could not check something, and otherwise `ok`. The summary of an empty pot is `empty`.
-- **QLT-5 (One Read):** The summary runs its seven reports over one read of the claims.
+- **QLT-5 (One Read):** The summary runs its seven reports over one read of the claims. It counts from the start of each stored row, and reads a whole row only if that claim can be among the newest ones.
 
 Kani proves the bounds of QLT-1 for every limit, and that the outcome of QLT-3 does not depend on the order of the two claims. Random comparison with the reference covers the reports.
 

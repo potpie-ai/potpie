@@ -165,18 +165,25 @@ pub(crate) fn quality(
     let mut other = BinaryHeap::<Recent>::new();
     graph
         .store
-        .visit_claims(graph.reader, &filter, &mut |claim| {
+        .visit_facts(graph.reader, &filter, &mut |facts, read| {
             if let Some(counts) = &mut counts {
-                counts.observe(&claim);
-                if subgraph.is_some() && claim.subgraph != subgraph {
-                    return;
-                }
+                counts.observe(facts);
             }
-            let keep = if claim.interval.is_active_at(now) {
+            let keep = if facts.interval.is_active_at(now) {
                 &mut current
             } else {
                 &mut other
             };
+            // The start decides first, so the facts alone rule out most rows.
+            let start = facts.interval.valid_at;
+            let is_older = |oldest: &Recent| start < oldest.0.interval.valid_at;
+            if keep.len() == size && keep.peek().is_some_and(is_older) {
+                return Ok(());
+            }
+            let claim = read()?;
+            if summary && subgraph.is_some() && claim.subgraph != subgraph {
+                return Ok(());
+            }
             if keep.len() < size {
                 keep.push(Recent(Box::new(claim)));
             } else if let Some(mut oldest) = keep.peek_mut() {
@@ -184,6 +191,7 @@ pub(crate) fn quality(
                     *oldest.0 = claim;
                 }
             }
+            Ok(())
         })
         .map_err(store_to_proto)?;
     let counts = counts.map(ClaimCounter::finish);

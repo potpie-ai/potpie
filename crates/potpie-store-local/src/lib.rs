@@ -63,11 +63,11 @@ use potpie_store::restore::{
 use potpie_store::{
     claim_text, AppliedMutation, Candidates, ClaimCounter, ClaimIndex, ClaimIndexStatus, ClaimPage,
     ClaimPaths, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, ExactLookup,
-    Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphInspection, GraphJournal,
-    GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange, InboxFilter, InboxItem,
-    InboxRefusal, InboxStore, LocalStoreOptions, Lookup, MutationExecutionLookup, MutationId,
-    MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
-    ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
+    FactVisitor, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphInspection,
+    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange, InboxFilter,
+    InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, Lookup, MutationExecutionLookup,
+    MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId,
+    PreparedMutation, ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::ser::{SerializeSeq, Serializer};
@@ -1230,6 +1230,38 @@ impl ClaimQuery for LmdbStore {
         })
     }
 
+    fn visit_facts(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        visit: &mut FactVisitor<'_>,
+    ) -> Result<(), StoreError> {
+        if filter.limit.is_some() {
+            for claim in self.find_claims(reader, filter)? {
+                visit(&(&claim).into(), &|| Ok(claim.clone()))?;
+            }
+            return Ok(());
+        }
+        let db = self.pool.get_or_open(&reader.pot_id)?;
+        db.read_txn(|rtxn| {
+            // Whoever looks for the newest claims finds most of them at the end,
+            // and then needs no other whole row.
+            for ord in allowed_claims(&db, rtxn, filter)?.iter().rev() {
+                let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? else {
+                    continue;
+                };
+                let facts = codec::claim_facts(bytes)?;
+                let read = || codec::decode_claim(&db.pot_id, bytes);
+                if filter.allows(facts.interval)
+                    && (reader.allowed.is_none() || reader.sees(&read()?.properties))
+                {
+                    visit(&facts, &read)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn claims_by_id(
         &self,
         reader: &Reader,
@@ -1775,7 +1807,7 @@ impl GraphAnalytics for LmdbStore {
                     let (_, bytes) = item.map_err(map_heed_err)?;
                     let claim = codec::decode_claim(&db.pot_id, bytes)?;
                     if reader.sees(&claim.properties) {
-                        counts.observe(&claim);
+                        counts.observe(&(&claim).into());
                     }
                 }
                 return Ok(counts.finish());

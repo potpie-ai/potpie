@@ -362,6 +362,31 @@ fn quality_counts_every_visible_claim_but_samples_current_ones_separately() {
     assert_eq!(reports["low-confidence"]["metrics"]["scanned_claims"], 1);
 }
 
+/// The sample of a report ends between claims that started at once. Their names
+/// say which ones are in it, and not when they were written.
+#[test]
+fn quality_samples_claims_of_one_moment_by_their_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+    let engine = engine_on(Arc::new(store));
+    let pot = from(&engine, 1);
+    let unsure = |object: String| {
+        let mut op = link("service:web", &object, &["pr-1"]);
+        op["valid_from"] = json!("2026-01-01T00:00:00Z");
+        op["confidence"] = json!(0.1);
+        op
+    };
+    write(&pot, unsure("service:a".to_owned()));
+    let later: Vec<_> = (0..100).map(|i| unsure(format!("service:b-{i}"))).collect();
+    write(&pot, json!({ "operations": later }));
+
+    let request = json!({"report": "low-confidence", "limit": 1});
+    let report = get(&pot, "quality", request);
+    assert_eq!(report["metrics"]["scanned_claims"], 100, "{report}");
+    let found = report["findings"][0].to_string();
+    assert!(found.contains("service:a\""), "{found}");
+}
+
 /// VIS-3 and VIS-8.
 #[test]
 fn a_restricted_writer_cannot_overrule_what_they_cannot_read() {

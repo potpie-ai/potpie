@@ -536,6 +536,10 @@ pub struct ClaimFacts<'a> {
     pub retired: bool,
 }
 
+/// Sees the facts of a claim, and can read the whole row.
+pub type FactVisitor<'a> = dyn FnMut(&ClaimFacts<'_>, &dyn Fn() -> Result<ClaimRow, StoreError>) -> Result<(), StoreError>
+    + 'a;
+
 impl<'a> From<&'a ClaimRow> for ClaimFacts<'a> {
     fn from(claim: &'a ClaimRow) -> Self {
         Self {
@@ -590,18 +594,19 @@ impl ClaimCounter<'_> {
     }
 
     /// Adds one non-retired claim to the running totals.
-    pub fn observe(&mut self, claim: &ClaimRow) {
+    pub fn observe(&mut self, claim: &ClaimFacts<'_>) {
         if claim.retired {
             return;
         }
         self.count(claim.interval);
         for key in [&claim.subject_key, &claim.object_key] {
-            if !self.entities.contains(key.as_str()) {
-                self.entities.insert(Cow::Owned(key.clone()));
+            if !self.entities.contains(key.as_ref()) {
+                self.entities.insert(Cow::Owned(key.to_string()));
             }
         }
-        if !self.predicates.contains(claim.predicate.as_str()) {
-            self.predicates.insert(Cow::Owned(claim.predicate.clone()));
+        if !self.predicates.contains(claim.predicate.as_ref()) {
+            let predicate = claim.predicate.to_string();
+            self.predicates.insert(Cow::Owned(predicate));
         }
     }
 
@@ -823,6 +828,21 @@ pub trait ClaimQuery: Send + Sync {
         self.find_claims(reader, filter)?
             .into_iter()
             .for_each(visit);
+        Ok(())
+    }
+
+    /// Visits the facts of the same rows, as [`ClaimQuery::visit_claims`] does.
+    /// The second argument of the visitor reads the whole row, which costs much
+    /// more than its facts.
+    fn visit_facts(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        visit: &mut FactVisitor<'_>,
+    ) -> Result<(), StoreError> {
+        for claim in self.find_claims(reader, filter)? {
+            visit(&(&claim).into(), &|| Ok(claim.clone()))?;
+        }
         Ok(())
     }
 
