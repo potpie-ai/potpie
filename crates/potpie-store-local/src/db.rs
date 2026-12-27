@@ -703,17 +703,20 @@ pub fn read_bitmap(
     }
 }
 
-/// Stores a set of ordinals or removes the key for an empty set.
+/// Stores a set of ordinals or removes the key for an empty set. Claims get
+/// their ordinals in order, so many sets hold long runs, which take a few bytes
+/// each when they are stored as runs.
 pub fn write_bitmap(
     db: &Database<Str, Bytes>,
     wtxn: &mut RwTxn<'_>,
     key: &str,
-    bm: &RoaringBitmap,
+    mut bm: RoaringBitmap,
 ) -> Result<(), TxnErr> {
     if bm.is_empty() {
         db.delete(wtxn, key).map_err(TxnErr::from_heed)?;
         return Ok(());
     }
+    bm.optimize();
     let mut buf = Vec::with_capacity(bm.serialized_size());
     bm.serialize_into(&mut buf)
         .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;

@@ -463,7 +463,7 @@ impl Broken {
 
     fn repair(&self, db: &PotDb, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
         for (index, key, claims) in &self.bitmaps {
-            write_bitmap(index.table(db), wtxn, key, claims)?;
+            write_bitmap(index.table(db), wtxn, key, claims.clone())?;
         }
         for (id, ordinal) in &self.record_ids {
             let table = &db.claim_by_record_id;
@@ -521,7 +521,7 @@ impl IndexMoves {
             let mut bitmap = read_bitmap(index, wtxn, &key)?;
             bitmap -= gone;
             bitmap |= new;
-            write_bitmap(index, wtxn, &key, &bitmap)?;
+            write_bitmap(index, wtxn, &key, bitmap)?;
         }
         Ok(())
     }
@@ -968,6 +968,9 @@ fn allowed_claims(
     if candidates.is_empty() {
         return Ok(candidates);
     }
+    // Walks and filters take claims out of the result one at a time, which is
+    // slow in runs.
+    candidates.remove_run_compression();
 
     // Subtract rare minority bitmaps first (served from revision-keyed hot cache).
     if !filter.include_retired {
@@ -1077,12 +1080,20 @@ fn incident(
     inward: bool,
 ) -> Result<RoaringBitmap, StoreError> {
     let mut touching = RoaringBitmap::new();
+    // One list of runs would turn the union into runs, and each claim of a later
+    // list would then be inserted among them on its own.
+    let mut add = |index, key| {
+        let mut claims = read_bitmap(index, rtxn, key)?;
+        claims.remove_run_compression();
+        touching |= claims;
+        Ok::<_, StoreError>(())
+    };
     for key in frontier {
         if outward {
-            touching |= read_bitmap(&db.idx_subject, rtxn, key)?;
+            add(&db.idx_subject, key)?;
         }
         if inward {
-            touching |= read_bitmap(&db.idx_object, rtxn, key)?;
+            add(&db.idx_object, key)?;
         }
     }
     Ok(touching)
@@ -2521,8 +2532,8 @@ mod tests {
             gone.map_err(TxnErr::from_heed)?;
             db.idx_word.clear(wtxn).map_err(TxnErr::from_heed)?;
             let ghost = RoaringBitmap::from_iter([9_999]);
-            write_bitmap(&db.idx_subject, wtxn, "service:ghost", &ghost)?;
-            write_bitmap(&db.idx_service, wtxn, "ghost", &ghost)?;
+            write_bitmap(&db.idx_subject, wtxn, "service:ghost", ghost.clone())?;
+            write_bitmap(&db.idx_service, wtxn, "ghost", ghost)?;
             let start = db::time_key(UtcMicros(-1), 9_999);
             db.claim_starts.put(wtxn, &start, &()).unwrap();
             let first = claim_ordinal(&db, wtxn, &before[0].record_id)?.unwrap();
@@ -2562,6 +2573,37 @@ mod tests {
         assert!(store.current_version(&pot).unwrap() > revision);
         assert_eq!(find(), before);
         store.write_snapshot(&pot, &mut std::io::sink()).unwrap();
+    }
+
+    /// An older build stored the same list without runs. Both are sound.
+    #[test]
+    fn a_list_of_claims_is_stored_as_runs() {
+        let (_dir, store) = temp_store();
+        let pot = PotId::from("pot-runs");
+        let change = |number| (number, None, Some([Some(1), None, None]));
+        let changes: Vec<_> = (0..5_000).map(change).collect();
+        set_times(&store, &pot, &changes, false);
+        let db = store.pool.get_or_open(&pot).unwrap();
+        let stored = |txn: &RoTxn<'_>| {
+            let bytes = lookup(&db.idx_object, txn, "service:hub")?;
+            Ok(bytes.unwrap().len())
+        };
+        assert!(db.read_txn(stored).unwrap() < 100);
+        db.write_txn(|wtxn| {
+            let mut plain = read_bitmap(&db.idx_object, wtxn, "service:hub")?;
+            assert_eq!(plain.len(), 5_000);
+            plain.remove_run_compression();
+            let mut bytes = Vec::new();
+            plain.serialize_into(&mut bytes).unwrap();
+            assert!(bytes.len() > 8_000);
+            let put = db.idx_object.put(wtxn, "service:hub", &bytes);
+            put.map_err(TxnErr::from_heed)
+        })
+        .unwrap();
+        assert_eq!(store.check_indexes(&pot, false).unwrap(), BTreeMap::new());
+        set_times(&store, &pot, &[change(5_000)], false);
+        assert!(db.read_txn(stored).unwrap() < 100);
+        assert_eq!(store.check_indexes(&pot, false).unwrap(), BTreeMap::new());
     }
 
     #[test]
