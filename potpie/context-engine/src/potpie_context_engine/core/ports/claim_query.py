@@ -17,7 +17,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
 from potpie_context_engine.core.claim_storage import StoredClaimSource
@@ -167,6 +167,14 @@ class ClaimQueryFilter:
     # Set only for a port that declares ``hides_in_query``: it leaves out,
     # inside its own query, claims these sources do not show.
     allowed: AllowedSources | None = None
+
+    def __post_init__(self) -> None:
+        # A bound without an offset means UTC. Entity search builds this filter
+        # from the caller's dates, and the time filter refuses naive ones.
+        for field_name in ("as_of", "valid_at_after", "valid_at_before"):
+            value = getattr(self, field_name)
+            if value is not None and value.tzinfo is None:
+                object.__setattr__(self, field_name, value.replace(tzinfo=timezone.utc))
 
 
 @runtime_checkable
