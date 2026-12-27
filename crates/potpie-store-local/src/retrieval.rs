@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use heed::types::SerdeBincode;
+use heed::types::{Bytes, SerdeBincode};
 use heed::{BytesDecode, BytesEncode, PutFlags, RoTxn, RwTxn};
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::include::{is_knowledge, Include, Reads};
@@ -22,6 +22,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{is_key, map_heed_err, read_bitmap, read_time_key, time_key, PotDb, TxnErr};
+use crate::upgrade::{in_parallel, Difference};
 use crate::vector::PotVectors;
 use crate::{allowed_claims, codec, incident, matching_names, Index, IndexMoves};
 
@@ -34,6 +35,8 @@ const FORMAT: u8 = 1;
 /// How many records of a family a kept page ranks again. A page of up to half
 /// as many leaves room for other records of the same claims.
 const SHORTLIST: usize = 128;
+/// How many claims the threads of a comparison share.
+const COMPARED_AT_ONCE: usize = 8 * 1024;
 /// How many pages a pot keeps. A question that names no family fills nine.
 const KEPT_PAGES: usize = 64;
 /// More than the arithmetic of two scores can differ.
@@ -312,6 +315,93 @@ impl PotDb {
             moves.write(self, txn)?;
             self.mark_retrieval(txn)
         })
+    }
+
+    /// Compares what the upgrade made in this pot with the claims (`UPG-15`). A
+    /// table without its mark is not used, and is made again.
+    pub(super) fn compare_made(&self, made_ends: bool) -> Result<Option<Difference>, StoreError> {
+        self.read_txn(|txn| {
+            if made_ends && self.has_every_end(txn)? {
+                let mut wanted = self.wanted_ends(txn)?;
+                let stored = self.claim_ends.remap_types::<Bytes, Bytes>();
+                for item in stored.iter(txn).map_err(map_heed_err)? {
+                    let (key, start) = item.map_err(map_heed_err)?;
+                    let wanted = wanted.remove(key).map(i64::to_be_bytes);
+                    if wanted.as_ref().map(<[u8; 8]>::as_slice) != Some(start) {
+                        return Ok(Some(Difference::at("claim_ends", key)));
+                    }
+                }
+                if let Some(key) = wanted.keys().next() {
+                    return Ok(Some(Difference::at("claim_ends", key)));
+                }
+            }
+            match self.has_retrieval(txn)? {
+                true => self.compare_retrieval(txn),
+                false => Ok(None),
+            }
+        })
+    }
+
+    fn compare_retrieval(&self, txn: &RoTxn<'_>) -> Result<Option<Difference>, StoreError> {
+        let differs = |table: &str, key: &[u8]| Ok(Some(Difference::at(table, key)));
+        let mut starts = Vec::new();
+        let mut services: BTreeMap<Vec<u8>, RoaringBitmap> = BTreeMap::new();
+        let mut claims = self.claims.iter(txn).map_err(map_heed_err)?;
+        let ranks = self.claim_ranks.remap_types::<Bytes, Bytes>();
+        let mut ranks = ranks.iter(txn).map_err(map_heed_err)?;
+        loop {
+            let some = claims.by_ref().take(COMPARED_AT_ONCE);
+            let some: Vec<_> = some.collect::<Result<_, _>>().map_err(map_heed_err)?;
+            if some.is_empty() {
+                break;
+            }
+            let made = in_parallel(&some, |(id, bytes)| {
+                let claim = codec::decode_claim(&self.pot_id, bytes)?;
+                let (names, rank) = entry(&claim)?;
+                let start = claim.interval.valid_at.map(|time| time_key(time, id));
+                Ok((id, names, rank, start))
+            })?;
+            for (id, names, rank, start) in made {
+                let wanted = id.to_be_bytes();
+                match ranks.next().transpose().map_err(map_heed_err)? {
+                    Some((key, stored)) if key == wanted && stored == rank => {}
+                    _ => return differs("claim_ranks", &wanted),
+                }
+                starts.extend(start);
+                for name in names {
+                    services.entry(name.into_bytes()).or_default().insert(id);
+                }
+            }
+        }
+        if let Some((key, _)) = ranks.next().transpose().map_err(map_heed_err)? {
+            return differs("claim_ranks", key);
+        }
+
+        starts.sort_unstable();
+        let mut starts = starts.iter();
+        let stored = self.claim_starts.remap_types::<Bytes, Bytes>();
+        for item in stored.iter(txn).map_err(map_heed_err)? {
+            let (key, value) = item.map_err(map_heed_err)?;
+            if starts.next().map(|key| key.as_slice()) != Some(key) || !value.is_empty() {
+                return differs("claim_starts", key);
+            }
+        }
+        if let Some(key) = starts.next() {
+            return differs("claim_starts", key);
+        }
+
+        let stored = self.idx_service.remap_types::<Bytes, Bytes>();
+        for item in stored.iter(txn).map_err(map_heed_err)? {
+            let (name, bytes) = item.map_err(map_heed_err)?;
+            let stored = RoaringBitmap::deserialize_from(bytes).ok();
+            if stored.is_none() || stored != services.remove(name) {
+                return differs("idx_service", name);
+            }
+        }
+        match services.keys().next() {
+            Some(name) => differs("idx_service", name),
+            None => Ok(None),
+        }
     }
 
     pub(super) fn index_claim(

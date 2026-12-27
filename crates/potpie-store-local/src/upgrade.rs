@@ -221,7 +221,7 @@ fn copy(
 }
 
 /// Runs `one` on each row, on all cores, and returns the results in order.
-fn in_parallel<R: Copy + Sync, T: Send>(
+pub(crate) fn in_parallel<R: Copy + Sync, T: Send>(
     rows: &[R],
     one: impl Fn(R) -> Result<T, StoreError> + Sync,
 ) -> Result<Vec<T>, StoreError> {
@@ -281,9 +281,11 @@ impl Difference {
         }
     }
 
-    fn at(table: &str, key: &[u8]) -> Self {
+    /// Names a claim by its number, also where the key starts with a time.
+    pub(crate) fn at(table: &str, key: &[u8]) -> Self {
         let number = match (table, key) {
-            ("claims" | "claim_pending", &[a, b, c, d]) => {
+            ("claims" | "claim_pending" | "claim_ranks", &[a, b, c, d])
+            | ("claim_ends" | "claim_starts", &[.., a, b, c, d]) => {
                 Some(u32::from_be_bytes([a, b, c, d]).into())
             }
             ("commits" | "commit_deltas", key) => key.try_into().ok().map(u64::from_be_bytes),
@@ -292,7 +294,10 @@ impl Difference {
         match (number, std::str::from_utf8(key)) {
             (Some(number), _) => Self::new(table, number),
             (None, Ok(text)) => Self::new(table, text),
-            (None, Err(_)) => Self::new(table, format!("{key:02x?}")),
+            (None, Err(_)) => {
+                let hex: Vec<_> = key.iter().map(|byte| format!("{byte:02x}")).collect();
+                Self::new(table, hex.concat())
+            }
         }
     }
 }
@@ -305,9 +310,9 @@ impl fmt::Display for Difference {
 
 /// Reads the pot that [`rewrite_pot`] wrote to `to` in a new environment, and
 /// compares each entry with the pot in `from`, by what a read makes of it
-/// (`UPG-15`). Only what a store can make again is left out: the indexes for
-/// exact questions, and the ends of claims if the old pot had not marked them
-/// as complete.
+/// (`UPG-15`). What the rewrite made itself is compared with the claims: the
+/// indexes for exact questions, and the ends of claims if the old pot had not
+/// marked them as complete.
 pub fn compare_pot(from: &Path, to: &Path) -> Result<Option<Difference>, StoreError> {
     let [old, new] = [from, to].map(|dir| open(dir, EnvFlags::READ_ONLY | EnvFlags::NO_LOCK, None));
     let (old, new) = (old?, new?);
@@ -321,15 +326,15 @@ pub fn compare_pot(from: &Path, to: &Path) -> Result<Option<Difference>, StoreEr
     names.sort_unstable();
     names.dedup();
 
-    let ends = |env: &Env<WithoutTls>, txn: &RoTxn<'_>| -> Result<Option<Vec<u8>>, StoreError> {
-        let meta = env.open_database::<Bytes, Bytes>(txn, Some("meta"));
-        let mark = match meta.map_err(map_heed_err)? {
-            Some(meta) => meta.get(txn, ENDS).map_err(map_heed_err)?,
-            None => None,
+    let made_ends = {
+        let meta = old.open_database::<Bytes, Bytes>(&old_txn, Some("meta"));
+        let meta = meta.map_err(map_heed_err)?;
+        let get = |key: &[u8]| match meta {
+            Some(meta) => meta.get(&old_txn, key).map_err(map_heed_err),
+            None => Ok(None),
         };
-        Ok(mark.map(<[u8]>::to_vec))
+        get(ENDS)? != Some(get(b"revision")?.unwrap_or(&[0; 8]))
     };
-    let made_ends = ends(&old, &old_txn)? != ends(&new, &new_txn)?;
 
     for name in names {
         if retrieval::TABLES.contains(&name) || (name == "claim_ends" && made_ends) {
@@ -378,7 +383,16 @@ pub fn compare_pot(from: &Path, to: &Path) -> Result<Option<Difference>, StoreEr
             }
         }
     }
-    Ok(None)
+    drop(new_txn);
+    // Only one environment of a pot can be open.
+    drop(new);
+    match pot_id {
+        Some(pot_id) => {
+            PotDb::open(pot_id, to, LocalStoreOptions::default())?.compare_made(made_ends)
+        }
+        // The rewrite made nothing for a pot that does not say whose it is.
+        None => Ok(None),
+    }
 }
 
 /// Whether two files hold the same bytes. A file that is not there is empty.
@@ -500,6 +514,40 @@ mod tests {
         .unwrap()
     }
 
+    fn change(dir: &Path, change: impl FnOnce(&Env<WithoutTls>, &mut heed::RwTxn<'_>)) {
+        let env = open(dir, EnvFlags::empty(), None).unwrap();
+        let mut txn = env.write_txn().unwrap();
+        change(&env, &mut txn);
+        txn.commit().unwrap();
+    }
+
+    /// `MAP-4`: a claim that nobody can read leaves a pot without the indexes
+    /// for exact questions. It still upgrades.
+    #[test]
+    fn a_pot_without_its_retrieval_mark_is_no_difference() {
+        let folder = tempfile::tempdir().unwrap();
+        let pot = PotId::from("pot-candidates");
+        let inner = pot_dir_name(pot.as_str());
+        let [old, new] = ["old", "new"].map(|name| folder.path().join(name));
+        {
+            let store = LmdbStore::open(&old, LocalStoreOptions::default()).unwrap();
+            conformance::verify_candidates_contract(&store);
+        }
+        let [old, new] = [old, new].map(|root| root.join(&inner));
+        change(&old, |env, txn| {
+            let claims = env.open_database::<Bytes, Bytes>(txn, Some("claims"));
+            let claims = claims.unwrap().unwrap();
+            let (last, _) = claims.last(txn).unwrap().unwrap();
+            let last = last.to_vec();
+            claims.put(txn, &last, b"{").unwrap();
+        });
+        let done = rewrite_pot(&old, &new, &journal::upgrade_v4).unwrap();
+        assert_eq!(done.kept, 1);
+        assert_eq!(compare_pot(&old, &new).unwrap(), None);
+        let db = PotDb::open(pot.as_str(), &new, LocalStoreOptions::default()).unwrap();
+        assert!(!db.read_txn(|txn| db.has_retrieval(txn)).unwrap());
+    }
+
     /// Damages one entry of each table in a copy of `new`, in three ways.
     fn finds_every_damage(old: &Path, new: &Path) {
         let folder = tempfile::tempdir().unwrap();
@@ -512,11 +560,8 @@ mod tests {
             let names = table_names(&env, &txn).unwrap();
             names.into_iter().map(str::to_owned).collect()
         };
-        for name in ["claims", "entities", "commits", "commit_deltas", "receipts"] {
-            assert!(names.iter().any(|one| one == name), "{name}");
-        }
-        let is_kept = |name: &&String| !retrieval::TABLES.contains(&name.as_str());
-        for name in names.iter().filter(is_kept) {
+        let mut damaged = std::collections::BTreeSet::new();
+        for name in &names {
             for damage in ["change", "remove", "add"] {
                 fs::copy(new.join("data.mdb"), copy.join("data.mdb")).unwrap();
                 {
@@ -527,6 +572,10 @@ mod tests {
                     let first = table.first(&txn).unwrap();
                     let first = first.map(|(key, value)| (key.to_vec(), value.to_vec()));
                     match (damage, first) {
+                        // The key is all that this table has.
+                        ("add", _) if name == "claim_starts" => {
+                            table.put(&mut txn, &[0xff; 12], b"").unwrap();
+                        }
                         ("add", _) => table.put(&mut txn, &[0xff; 4], b"more").unwrap(),
                         (_, None) => continue,
                         ("remove", Some((key, _))) => {
@@ -545,7 +594,23 @@ mod tests {
                 let found = compare_pot(old, &copy).unwrap();
                 let table = found.map(|found| found.table);
                 assert_eq!(table.as_ref(), Some(name), "{damage}");
+                damaged.insert((name.as_str(), damage));
             }
+        }
+        // The pot of this test has an entry in each of these.
+        for name in [
+            "claims",
+            "entities",
+            "commits",
+            "commit_deltas",
+            "receipts",
+            "claim_ends",
+            "legacy",
+        ] {
+            assert!(damaged.contains(&(name, "change")), "{name}");
+        }
+        for name in retrieval::TABLES {
+            assert!(damaged.contains(&(name, "change")), "{name}");
         }
     }
 
@@ -594,6 +659,27 @@ mod tests {
             assert_eq!(found.unwrap(), None);
         }
         finds_every_damage(&old.join(&inner), &new.join(&inner));
+
+        // An older build does not mark the ends of claims, so they are made too.
+        let [unmarked, made] = ["unmarked", "made"].map(|name| folder.path().join(name));
+        fs::create_dir_all(unmarked.join(&inner)).unwrap();
+        fs::copy(
+            old.join(&inner).join("data.mdb"),
+            unmarked.join(&inner).join("data.mdb"),
+        )
+        .unwrap();
+        change(&unmarked.join(&inner), |env, txn| {
+            let table = |name| {
+                env.open_database::<Bytes, Bytes>(txn, Some(name))
+                    .unwrap()
+                    .unwrap()
+            };
+            let (meta, ends) = (table("meta"), table("claim_ends"));
+            assert!(meta.delete(txn, ENDS).unwrap());
+            ends.clear(txn).unwrap();
+        });
+        rewrite_pot(&unmarked.join(&inner), &made.join(&inner), &convert).unwrap();
+        finds_every_damage(&unmarked.join(&inner), &made.join(&inner));
 
         for root in [new, again] {
             let store = LmdbStore::open(root, options).unwrap();

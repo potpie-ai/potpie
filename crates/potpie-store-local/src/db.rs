@@ -342,6 +342,20 @@ impl PotDb {
             .map_err(TxnErr::from_heed)
     }
 
+    /// What `claim_ends` has to hold.
+    pub(crate) fn wanted_ends(
+        &self,
+        txn: &RoTxn<'_>,
+    ) -> Result<BTreeMap<TimeKey, i64>, StoreError> {
+        let mut ends = BTreeMap::new();
+        for ordinal in &read_bitmap(&self.idx_minority, txn, "_invalidated")? {
+            if let Some(bytes) = self.claims.get(txn, &ordinal).map_err(map_heed_err)? {
+                ends.extend(end_entry(read_interval(ordinal, bytes)?, ordinal));
+            }
+        }
+        Ok(ends)
+    }
+
     /// Makes `claim_ends` again if an older build wrote to the pot.
     fn complete_ends(&self) -> Result<(), StoreError> {
         if self.read_txn(|rtxn| self.has_every_end(rtxn))? {
@@ -352,13 +366,7 @@ impl PotDb {
             if self.has_every_end(wtxn)? {
                 return Ok(());
             }
-            let mut ends = BTreeMap::new();
-            for ordinal in &read_bitmap(&self.idx_minority, wtxn, "_invalidated")? {
-                let stored = self.claims.get(wtxn, &ordinal);
-                if let Some(bytes) = stored.map_err(TxnErr::from_heed)? {
-                    ends.extend(end_entry(read_interval(ordinal, bytes)?, ordinal));
-                }
-            }
+            let ends = self.wanted_ends(wtxn)?;
             self.claim_ends.clear(wtxn).map_err(TxnErr::from_heed)?;
             for (key, start) in &ends {
                 self.claim_ends
@@ -631,7 +639,7 @@ pub fn map_heed_err(err: heed::Error) -> StoreError {
 }
 
 /// Sorts by the time, and then by the claim.
-type TimeKey = [u8; 12];
+pub(crate) type TimeKey = [u8; 12];
 
 pub(crate) fn time_key(at: UtcMicros, ordinal: u32) -> TimeKey {
     let mut key = [0; 12];
