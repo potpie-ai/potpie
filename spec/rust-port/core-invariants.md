@@ -246,8 +246,9 @@ Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
 - **PLN-9 (Grants of Now):** The grants of the caller who commits decide, and not those of whoever proposed. A plan that this caller may not see (VIS-6) does not exist for them.
 - **PLN-10 (Approved Content):** The plan names the fingerprint of its frozen change. A change that does not have it is never written, so an approval always means the content that was approved.
 - **PLN-11 (Refused by the Store):** A validation or lifecycle error of the store means that nothing was written, now or earlier, because the store looks for the receipt first. The caller gets that error, and the plan ends as `conflict`, which frees its key.
+- **PLN-12 (At Once):** If one store keeps the graph and the plans, `mutate` and `record` add the plan, do what PLN-3 says and mark the plan as committed in one transaction. If that transaction does not land, for whatever reason, nothing of it is stored, and the separate steps start with the same plan. They give every answer other than a success, so a conflict, a refusal and an unknown outcome are the same in both ways. If the transaction landed and only its answer was lost, the steps find the plan by its key or the write by its receipt, and write nothing again.
 
-`mutate` and `record` plan again, up to three times, if another write comes first. They store their plan as started, which saves one transaction.
+`mutate` and `record` plan again, up to three times, if another write comes first. In separate steps they store their plan as started, which saves one transaction.
 
 The status and the change of a plan are separate records. The change is written once, so a step of the status costs the same for every size of change.
 
@@ -324,7 +325,7 @@ A claim and an entity are stored as binary records (`potpie_store_local::codec`)
 
 ### What a write costs
 
-A commit syncs LMDB once, and its drain syncs the vector files once and LMDB once more. A commit writes each bitmap that it changes once, however many claims it has. On the development machine, with the hash embedder and strict durability:
+A commit syncs LMDB once, with its plan (PLN-12), and its drain syncs the vector files once and LMDB once more. A commit writes each bitmap that it changes once, however many claims it has. On the development machine, with the hash embedder and strict durability:
 
 | Claims in the pot | Import in one batch | Embed all of them | One more claim | The same with its vector |
 | --- | --- | --- | --- | --- |

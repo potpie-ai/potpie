@@ -65,10 +65,11 @@ use potpie_store::{
     claim_text, AppliedMutation, Candidates, ClaimCounter, ClaimIndex, ClaimIndexStatus, ClaimPage,
     ClaimPaths, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, ExactLookup,
     FactVisitor, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphInspection,
-    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange, InboxFilter,
-    InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, Lookup, MutationExecutionLookup,
-    MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
+    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, GraphStore, InboxChange,
+    InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, Lookup,
+    MutationExecutionLookup, MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord,
+    PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, Revision, StoreError,
+    WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::ser::{SerializeSeq, Serializer};
@@ -739,6 +740,74 @@ fn commit(
     Ok((revision, header))
 }
 
+/// The door of `GraphWrite.tla`, inside the transaction of its caller.
+fn apply(
+    db: &PotDb,
+    wtxn: &mut RwTxn<'_>,
+    pot_id: &PotId,
+    expected_version: Revision,
+    prepared: &PreparedMutation,
+    provenance: Option<&ProvenanceContext>,
+) -> Result<AppliedMutation, TxnErr> {
+    // Step 1 (GraphWrite.tla): Check receipt BEFORE expected_version CAS.
+    if let Some(mid) = &prepared.mutation_id {
+        if let Some(before) = replay(db, wtxn, mid, &prepared.batch_fingerprint)? {
+            return Ok(before);
+        }
+    }
+
+    // Step 2: Optimistic concurrency version check.
+    let current_rev = db.read_revision(wtxn).map_err(TxnErr::Store)?;
+    if current_rev != expected_version {
+        return Err(TxnErr::Store(StoreError::VersionConflict {
+            expected: expected_version,
+            actual: current_rev,
+        }));
+    }
+
+    if !prepared.batch.has_work() {
+        let result = MutationResult::default();
+        if let Some(mid) = &prepared.mutation_id {
+            keep_receipt(
+                db,
+                wtxn,
+                mid,
+                &prepared.batch_fingerprint,
+                current_rev,
+                &result,
+            )?;
+        }
+        return Ok(AppliedMutation {
+            disposition: WriteDisposition::Applied,
+            revision: current_rev,
+            result,
+        });
+    }
+
+    let mut view = TxnView { db, txn: wtxn };
+    let mutation_id = prepared.mutation_id.as_ref();
+    let (delta, mut result) = Delta::of_batch(&mut view, pot_id, mutation_id, &prepared.batch)?;
+    let fingerprint = prepared.batch_fingerprint.as_str();
+    let (next_rev, header) = commit(db, wtxn, &delta, provenance, true, fingerprint)?;
+    result.commit_id = Some(header.commit_id);
+    if let Some(mid) = &prepared.mutation_id {
+        keep_receipt(
+            db,
+            wtxn,
+            mid,
+            &prepared.batch_fingerprint,
+            next_rev,
+            &result,
+        )?;
+    }
+
+    Ok(AppliedMutation {
+        disposition: WriteDisposition::Applied,
+        revision: next_rev,
+        result,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // GraphMutationDoor
 // ---------------------------------------------------------------------------
@@ -781,66 +850,7 @@ impl GraphMutationDoor for LmdbStore {
         provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
-        db.write_txn(|wtxn| {
-            // Step 1 (GraphWrite.tla): Check receipt BEFORE expected_version CAS.
-            if let Some(mid) = &prepared.mutation_id {
-                if let Some(before) = replay(&db, wtxn, mid, &prepared.batch_fingerprint)? {
-                    return Ok(before);
-                }
-            }
-
-            // Step 2: Optimistic concurrency version check.
-            let current_rev = db.read_revision(wtxn).map_err(TxnErr::Store)?;
-            if current_rev != expected_version {
-                return Err(TxnErr::Store(StoreError::VersionConflict {
-                    expected: expected_version,
-                    actual: current_rev,
-                }));
-            }
-
-            if !prepared.batch.has_work() {
-                let result = MutationResult::default();
-                if let Some(mid) = &prepared.mutation_id {
-                    keep_receipt(
-                        &db,
-                        wtxn,
-                        mid,
-                        &prepared.batch_fingerprint,
-                        current_rev,
-                        &result,
-                    )?;
-                }
-                return Ok(AppliedMutation {
-                    disposition: WriteDisposition::Applied,
-                    revision: current_rev,
-                    result,
-                });
-            }
-
-            let mut view = TxnView { db: &db, txn: wtxn };
-            let mutation_id = prepared.mutation_id.as_ref();
-            let (delta, mut result) =
-                Delta::of_batch(&mut view, pot_id, mutation_id, &prepared.batch)?;
-            let fingerprint = prepared.batch_fingerprint.as_str();
-            let (next_rev, header) = commit(&db, wtxn, &delta, provenance, true, fingerprint)?;
-            result.commit_id = Some(header.commit_id);
-            if let Some(mid) = &prepared.mutation_id {
-                keep_receipt(
-                    &db,
-                    wtxn,
-                    mid,
-                    &prepared.batch_fingerprint,
-                    next_rev,
-                    &result,
-                )?;
-            }
-
-            Ok(AppliedMutation {
-                disposition: WriteDisposition::Applied,
-                revision: next_rev,
-                result,
-            })
-        })
+        db.write_txn(|wtxn| apply(&db, wtxn, pot_id, expected_version, prepared, provenance))
     }
 
     fn reset_pot(
@@ -2191,6 +2201,59 @@ fn decode_plan(bytes: &[u8]) -> Result<PlanRecord, StoreError> {
     serde_json::from_slice(bytes).map_err(|e| StoreError::Internal(format!("corrupt plan: {e}")))
 }
 
+/// What [`PlanStore::add`] does, inside the transaction of its caller.
+fn add_plan(
+    db: &PotDb,
+    wtxn: &mut RwTxn<'_>,
+    plan: &PlanRecord,
+    change: &MutationBatch,
+) -> Result<Option<PlanRecord>, TxnErr> {
+    let id = plan.plan_id.as_str();
+    if let Some(key) = plan.idempotency_key.as_deref() {
+        if !is_key(key) {
+            let message = "an idempotency key has 1 to 511 bytes".to_owned();
+            return Err(TxnErr::Store(StoreError::Validation(message)));
+        }
+        let owner = match db
+            .plan_reservations
+            .get(wtxn, key)
+            .map_err(TxnErr::from_heed)?
+        {
+            Some(owner) => db.plans.get(wtxn, owner).map_err(TxnErr::from_heed)?,
+            None => None,
+        };
+        let owner = owner.map(decode_plan).transpose().map_err(TxnErr::Store)?;
+        if let Some(mut owner) = owner {
+            if owner.request_fingerprint != plan.request_fingerprint {
+                return Err(TxnErr::Store(StoreError::IdempotencyConflict {
+                    key: key.to_owned(),
+                }));
+            }
+            if !owner.status.has_failed() {
+                return Ok(Some(owner));
+            }
+            owner.reserves_idempotency = false;
+            db.plans
+                .put(
+                    wtxn,
+                    owner.plan_id.as_str(),
+                    &encode(&owner).map_err(TxnErr::Store)?,
+                )
+                .map_err(TxnErr::from_heed)?;
+        }
+        db.plan_reservations
+            .put(wtxn, key, id)
+            .map_err(TxnErr::from_heed)?;
+    }
+    db.plans
+        .put(wtxn, id, &encode(plan).map_err(TxnErr::Store)?)
+        .map_err(TxnErr::from_heed)?;
+    db.plan_changes
+        .put(wtxn, id, &journal::pack(&encode(change)?)?)
+        .map_err(TxnErr::from_heed)?;
+    Ok(None)
+}
+
 impl PlanStore for LmdbStore {
     fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
@@ -2228,51 +2291,31 @@ impl PlanStore for LmdbStore {
         change: &MutationBatch,
     ) -> Result<Option<PlanRecord>, StoreError> {
         let db = self.pool.get_or_open(&plan.pot_id)?;
-        let id = plan.plan_id.as_str();
+        db.write_txn(|wtxn| add_plan(&db, wtxn, plan, change))
+    }
+
+    fn add_and_apply(
+        &self,
+        graph: &dyn GraphStore,
+        plan: &PlanRecord,
+        mutation: &PreparedMutation,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        if !std::ptr::addr_eq(graph, self) {
+            return Ok(None);
+        }
+        let db = self.pool.get_or_open(&plan.pot_id)?;
+        let provenance = plan.write_provenance();
         db.write_txn(|wtxn| {
-            if let Some(key) = plan.idempotency_key.as_deref() {
-                if !is_key(key) {
-                    let message = "an idempotency key has 1 to 511 bytes".to_owned();
-                    return Err(TxnErr::Store(StoreError::Validation(message)));
-                }
-                let owner = match db
-                    .plan_reservations
-                    .get(wtxn, key)
-                    .map_err(TxnErr::from_heed)?
-                {
-                    Some(owner) => db.plans.get(wtxn, owner).map_err(TxnErr::from_heed)?,
-                    None => None,
-                };
-                let owner = owner.map(decode_plan).transpose().map_err(TxnErr::Store)?;
-                if let Some(mut owner) = owner {
-                    if owner.request_fingerprint != plan.request_fingerprint {
-                        return Err(TxnErr::Store(StoreError::IdempotencyConflict {
-                            key: key.to_owned(),
-                        }));
-                    }
-                    if !owner.status.has_failed() {
-                        return Ok(Some(owner));
-                    }
-                    owner.reserves_idempotency = false;
-                    db.plans
-                        .put(
-                            wtxn,
-                            owner.plan_id.as_str(),
-                            &encode(&owner).map_err(TxnErr::Store)?,
-                        )
-                        .map_err(TxnErr::from_heed)?;
-                }
-                db.plan_reservations
-                    .put(wtxn, key, id)
-                    .map_err(TxnErr::from_heed)?;
+            if let Some(owner) = add_plan(&db, wtxn, plan, &mutation.batch)? {
+                return Ok(Some(owner));
             }
+            let (pot_id, expected) = (&plan.pot_id, plan.expected_revision);
+            let applied = apply(&db, wtxn, pot_id, expected, mutation, Some(&provenance))?;
+            let landed = plan.landed_at(applied.revision);
             db.plans
-                .put(wtxn, id, &encode(plan).map_err(TxnErr::Store)?)
+                .put(wtxn, plan.plan_id.as_str(), &encode(&landed)?)
                 .map_err(TxnErr::from_heed)?;
-            db.plan_changes
-                .put(wtxn, id, &journal::pack(&encode(change)?)?)
-                .map_err(TxnErr::from_heed)?;
-            Ok(None)
+            Ok(Some(landed))
         })
     }
 
@@ -2414,7 +2457,7 @@ mod tests {
     use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
     use potpie_store::memory::MemoryGraphStore;
     use potpie_store::HashEmbedder;
-    use potpie_store::{conformance, ResourceIndex};
+    use potpie_store::{conformance, PlanStatus, ResourceIndex};
     use proptest::prelude::*;
     use tempfile::TempDir;
 
@@ -2435,6 +2478,84 @@ mod tests {
     fn lmdb_passes_plan_store_conformance() {
         let (_dir, store) = temp_store();
         conformance::verify_plan_store_contract(&store);
+    }
+
+    /// PLN-12.
+    #[test]
+    fn a_plan_lands_with_its_change_or_not_at_all() {
+        let (_dir, store) = temp_store();
+        let pot = PotId::from("pot-at-once");
+        let write = |id: &str, expected: u64, entity: &str| {
+            let entity = EntityUpsert {
+                entity_key: entity.to_owned(),
+                labels: vec![EntityLabel::Service],
+                properties: BTreeMap::new(),
+            };
+            let batch = MutationBatch {
+                entity_upserts: vec![entity],
+                ..MutationBatch::default()
+            };
+            let mutation = PreparedMutation::from_batch(Some(MutationId::from(id)), batch);
+            let plan = PlanRecord {
+                plan_id: PlanId::from(id),
+                pot_id: pot.clone(),
+                mutation_id: MutationId::from(id),
+                idempotency_key: Some(id.to_owned()),
+                reserves_idempotency: true,
+                request_fingerprint: Fingerprint::from("request"),
+                batch_fingerprint: mutation.batch_fingerprint.clone(),
+                status: PlanStatus::Committing,
+                risk: potpie_core::mutations::MutationRisk::Low,
+                approval: None,
+                expected_revision: Revision(expected),
+                committed_revision: None,
+                provenance: ProvenanceContext::default(),
+                created_at: UtcMicros(1),
+                expires_at: UtcMicros(9),
+                updated_at: UtcMicros(1),
+            };
+            (plan, mutation)
+        };
+        let transactions = || {
+            let db = store.pool.get_or_open(&pot).unwrap();
+            db.env.info().last_txn_id
+        };
+        let (plan, mutation) = write("one", 0, "service:a");
+        let elsewhere = temp_store();
+        let apart = store.add_and_apply(&elsewhere.1, &plan, &mutation);
+        assert_eq!(apart.unwrap(), None);
+
+        let before = transactions();
+        let landed = store.add_and_apply(&store, &plan, &mutation).unwrap();
+        assert_eq!(transactions(), before + 1);
+        assert_eq!(landed, Some(plan.landed_at(Revision(1))));
+        assert_eq!(store.get(&pot, &plan.plan_id).unwrap(), landed);
+        assert_eq!(
+            store.change(&pot, &plan.plan_id).unwrap(),
+            Some(mutation.batch.clone())
+        );
+        let found = store.lookup_execution(&pot, &plan.mutation_id, &plan.batch_fingerprint);
+        assert!(matches!(found.unwrap(), MutationExecutionLookup::Found(_)));
+
+        // The owner of the key is the answer, and nothing else is written.
+        let (mut other, change) = write("two", 1, "service:b");
+        other.idempotency_key = plan.idempotency_key;
+        let owner = store.add_and_apply(&store, &other, &change).unwrap();
+        assert_eq!(owner, landed);
+
+        let refused = [
+            write("late", 0, "service:b"),
+            write("long", 1, &format!("service:{}", "n".repeat(600))),
+        ];
+        let refused = refused.map(|(plan, mutation)| {
+            let error = store.add_and_apply(&store, &plan, &mutation).unwrap_err();
+            assert_eq!(store.owner_of(&pot, plan.plan_id.as_str()).unwrap(), None);
+            error
+        });
+        assert!(matches!(refused[0], StoreError::VersionConflict { .. }));
+        assert!(matches!(refused[1], StoreError::Validation(_)));
+        assert_eq!(store.list(&pot).unwrap().len(), 1);
+        assert_eq!(store.current_version(&pot).unwrap(), Revision(1));
     }
 
     #[test]

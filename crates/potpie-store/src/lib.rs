@@ -714,6 +714,26 @@ pub struct PlanRecord {
     pub updated_at: UtcMicros,
 }
 
+impl PlanRecord {
+    /// What the journal says about the write of the plan. Its time is the start
+    /// of the plan, also for a caller that takes it over.
+    pub fn write_provenance(&self) -> ProvenanceContext {
+        ProvenanceContext {
+            committed_at: Some(self.updated_at),
+            ..self.provenance.clone()
+        }
+    }
+
+    /// The plan after its change landed.
+    pub fn landed_at(&self, revision: Revision) -> Self {
+        Self {
+            status: PlanStatus::Committed,
+            committed_revision: Some(revision),
+            ..self.clone()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Storage Traits
 // ---------------------------------------------------------------------------
@@ -998,6 +1018,22 @@ pub trait PlanStore: Send + Sync {
         plan: &PlanRecord,
         change: &MutationBatch,
     ) -> Result<Option<PlanRecord>, StoreError>;
+
+    /// Adds a new plan, writes its change to `graph` and marks the plan as
+    /// committed, all in one transaction (`PLN-12`). It returns the plan as it
+    /// landed, or the owner of its key as [`PlanStore::add`] does.
+    ///
+    /// `None` means that this store does not keep `graph` too, and nothing is
+    /// stored. The errors are those of [`PlanStore::add`] and of
+    /// [`GraphMutationDoor::compare_and_apply`]. A refusal stores nothing either.
+    fn add_and_apply(
+        &self,
+        _graph: &dyn GraphStore,
+        _plan: &PlanRecord,
+        _mutation: &PreparedMutation,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        Ok(None)
+    }
 
     /// The plan that owns an idempotency key.
     fn owner_of(
