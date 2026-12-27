@@ -525,5 +525,14 @@ fn every_page_together_holds_each_visible_commit_once() {
             assert_eq!(written.unwrap().revision, Revision(revision + 1));
         }
         assert_eq!(check(json!({ "origin": "mutation" })), [33, 2, 1]);
+
+        // JRN-10: so many commits later, the first one can still be undone.
+        let (first, head) = ("commit-gen-1-1", "commit-gen-1-10040");
+        let show = get(&open, "commit_show", json!({ "commit_id": first }));
+        assert_eq!(show["document"]["changes"].as_array().unwrap().len(), 3);
+        let revert = json!({ "commit_id": first, "expected_head": head });
+        let preview = get(&open, "revert_preview", revert);
+        assert_eq!(preview["document"]["ok"], true, "{preview}");
+        assert_eq!(store.journal_status(&pot_id).unwrap().coverage_start, 1);
     }
 }
