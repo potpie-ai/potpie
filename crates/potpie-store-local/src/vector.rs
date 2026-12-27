@@ -14,7 +14,7 @@
 //! and maps nothing.
 
 mod upgrade;
-pub use upgrade::upgrade_v4;
+pub use upgrade::{compare_v4, upgrade_v4};
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -1003,12 +1003,42 @@ mod tests {
             let files = VectorFiles::new(root, LocalStoreOptions::default());
             assert!(files.embedder(&pot).is_err());
         }
+        let before = TempDir::new().unwrap();
+        for root in roots {
+            let dir = home.path().join(root).join(pot_dir_name(pot.as_str()));
+            let to = before.path().join(root);
+            fs::create_dir_all(&to).unwrap();
+            for file in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                fs::copy(file.path(), to.join(file.file_name())).unwrap();
+            }
+        }
         upgrade_v4(home.path()).unwrap();
         upgrade_v4(home.path()).unwrap();
         for root in roots {
+            let old = before.path().join(root);
             let root = home.path().join(root);
             let dir = root.join(pot_dir_name(pot.as_str()));
             assert!(!dir.join("vectors.f32").exists());
+            for from in [&old, &dir] {
+                assert_eq!(compare_v4(from, &dir).unwrap(), None);
+            }
+            for name in [
+                "vectors.slots",
+                "vectors.sq8",
+                "vectors.r8",
+                "vectors.meta.json",
+            ] {
+                let file = dir.join(name);
+                let whole = fs::read(&file).unwrap();
+                // Two steps of a number are too far, and so is a file that ends.
+                let mut other = whole.clone();
+                other[0] = other[0].wrapping_add(2);
+                for damaged in [&other[..], &whole[..whole.len() - 1]] {
+                    fs::write(&file, damaged).unwrap();
+                    assert!(compare_v4(&old, &dir).unwrap().is_some(), "{name}");
+                }
+                fs::write(&file, whole).unwrap();
+            }
             let meta = fs::read(dir.join("vectors.meta.json")).unwrap();
             assert!(serde_json::from_slice::<Option<Binding>>(&meta).is_err());
             let files = VectorFiles::new(root, LocalStoreOptions::default());

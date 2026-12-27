@@ -1,18 +1,20 @@
 //! Rewriting a pot of home format 4 for the upgrade to format 5 (`UPG-15` in
 //! `spec/rust-port/core-invariants.md`).
 
-use std::fs;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::Path;
 
 use heed::types::Bytes;
-use heed::{Env, EnvFlags, EnvOpenOptions, PutFlags, WithoutTls};
+use heed::{Env, EnvFlags, EnvOpenOptions, PutFlags, RoTxn, WithoutTls};
 use potpie_core::claims::ClaimRow;
 use potpie_core::identity::pot_dir_name;
 use potpie_core::journal::JournalState;
 use potpie_store::{DurabilityMode, LocalStoreOptions, StoreError};
 
 use crate::db::{map_heed_err, PotDb, MAX_NAMED_DBS};
-use crate::{codec, retrieval};
+use crate::{codec, journal, retrieval};
 
 /// Converts an entry of the old pot. It gets the name of the table and the
 /// value, and it cannot drop the entry.
@@ -99,6 +101,49 @@ fn open(
 
 type Row<'a> = (&'a [u8], &'a [u8]);
 
+fn table_names<'a>(env: &Env<WithoutTls>, txn: &'a RoTxn<'_>) -> Result<Vec<&'a str>, StoreError> {
+    let main = env.open_database::<Bytes, Bytes>(txn, None);
+    let mut names = Vec::new();
+    if let Some(main) = main.map_err(map_heed_err)? {
+        for item in main.iter(txn).map_err(map_heed_err)? {
+            let (name, _) = item.map_err(map_heed_err)?;
+            let name = std::str::from_utf8(name);
+            names.push(name.map_err(|e| StoreError::Internal(format!("a table name: {e}")))?);
+        }
+    }
+    Ok(names)
+}
+
+/// Whose pot the old one in `from` is, if it says so.
+fn pot_id(
+    old: &Env<WithoutTls>,
+    rtxn: &RoTxn<'_>,
+    from: &Path,
+) -> Result<Option<String>, StoreError> {
+    let table = |name| {
+        old.open_database::<Bytes, Bytes>(rtxn, Some(name))
+            .map_err(map_heed_err)
+    };
+    let journal = match table("meta")? {
+        Some(meta) => meta.get(rtxn, b"journal_state").map_err(map_heed_err)?,
+        None => None,
+    };
+    let journal: Option<JournalState> = journal
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|e| StoreError::Internal(format!("corrupt journal_state: {e}")))?;
+    let first = match table("claims")? {
+        Some(claims) => claims.first(rtxn).map_err(map_heed_err)?,
+        None => None,
+    };
+    let first = first.and_then(|(_, bytes)| codec::decode_claim("", bytes).ok());
+    // A record leaves out the ID of its own pot, so a wrong one must not get in.
+    let ids = journal.map(|journal| journal.pot_id).into_iter();
+    let mut ids = ids.chain(first.map(|claim| claim.pot_id));
+    let folder = from.file_name().unwrap_or_default();
+    Ok(ids.find(|id| folder == pot_dir_name(id).as_str()))
+}
+
 fn copy(
     old: &Env<WithoutTls>,
     new: &Env<WithoutTls>,
@@ -110,35 +155,9 @@ fn copy(
         old.open_database::<Bytes, Bytes>(&rtxn, name)
             .map_err(map_heed_err)
     };
-    let mut names = Vec::new();
-    if let Some(main) = table(None)? {
-        for item in main.iter(&rtxn).map_err(map_heed_err)? {
-            let (name, _) = item.map_err(map_heed_err)?;
-            let name = std::str::from_utf8(name);
-            names.push(name.map_err(|e| StoreError::Internal(format!("a table name: {e}")))?);
-        }
-    }
-    let journal = match table(Some("meta"))? {
-        Some(meta) => meta.get(&rtxn, b"journal_state").map_err(map_heed_err)?,
-        None => None,
-    };
-    let journal: Option<JournalState> = journal
-        .map(serde_json::from_slice)
-        .transpose()
-        .map_err(|e| StoreError::Internal(format!("corrupt journal_state: {e}")))?;
-    let first = match table(Some("claims"))? {
-        Some(claims) => claims.first(&rtxn).map_err(map_heed_err)?,
-        None => None,
-    };
-    let first = first.and_then(|(_, bytes)| codec::decode_claim("", bytes).ok());
-    // A record leaves out the ID of its own pot, so a wrong one must not get in.
-    let ids = journal.map(|journal| journal.pot_id).into_iter();
-    let ids = ids.chain(first.map(|claim| claim.pot_id));
-    let folder = from.file_name().unwrap_or_default();
+    let names = table_names(old, &rtxn)?;
     let mut done = Rewritten {
-        pot_id: ids
-            .into_iter()
-            .find(|id| folder == pot_dir_name(id).as_str()),
+        pot_id: pot_id(old, &rtxn, from)?,
         ..Rewritten::default()
     };
 
@@ -202,13 +221,13 @@ fn copy(
 }
 
 /// Runs `one` on each row, on all cores, and returns the results in order.
-fn in_parallel<'a, T: Send>(
-    rows: &[Row<'a>],
-    one: impl Fn(Row<'a>) -> Result<T, StoreError> + Sync,
+fn in_parallel<R: Copy + Sync, T: Send>(
+    rows: &[R],
+    one: impl Fn(R) -> Result<T, StoreError> + Sync,
 ) -> Result<Vec<T>, StoreError> {
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let share = rows.len().div_ceil(workers).max(1);
-    let some = |rows: &[Row<'a>]| {
+    let some = |rows: &[R]| {
         rows.iter()
             .map(|row| one(*row))
             .collect::<Result<Vec<_>, _>>()
@@ -245,6 +264,181 @@ fn entity_record(key: &[u8], bytes: &[u8]) -> Option<Vec<u8>> {
     let entity = codec::decode_entity(key, bytes).ok()?;
     let record = codec::encode_entity(&entity).ok()?;
     (codec::decode_entity(key, &record).ok()? == entity).then_some(record)
+}
+
+/// The first entry that the new stores do not give back as the old ones do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Difference {
+    pub table: String,
+    pub key: String,
+}
+
+impl Difference {
+    pub(crate) fn new(table: &str, key: impl fmt::Display) -> Self {
+        Self {
+            table: table.to_owned(),
+            key: key.to_string(),
+        }
+    }
+
+    fn at(table: &str, key: &[u8]) -> Self {
+        let number = match (table, key) {
+            ("claims" | "claim_pending", &[a, b, c, d]) => {
+                Some(u32::from_be_bytes([a, b, c, d]).into())
+            }
+            ("commits" | "commit_deltas", key) => key.try_into().ok().map(u64::from_be_bytes),
+            _ => None,
+        };
+        match (number, std::str::from_utf8(key)) {
+            (Some(number), _) => Self::new(table, number),
+            (None, Ok(text)) => Self::new(table, text),
+            (None, Err(_)) => Self::new(table, format!("{key:02x?}")),
+        }
+    }
+}
+
+impl fmt::Display for Difference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "table {}, key {}", self.table, self.key)
+    }
+}
+
+/// Reads the pot that [`rewrite_pot`] wrote to `to` in a new environment, and
+/// compares each entry with the pot in `from`, by what a read makes of it
+/// (`UPG-15`). Only what a store can make again is left out: the indexes for
+/// exact questions, and the ends of claims if the old pot had not marked them
+/// as complete.
+pub fn compare_pot(from: &Path, to: &Path) -> Result<Option<Difference>, StoreError> {
+    let [old, new] = [from, to].map(|dir| open(dir, EnvFlags::READ_ONLY | EnvFlags::NO_LOCK, None));
+    let (old, new) = (old?, new?);
+    let old_txn = old.read_txn().map_err(map_heed_err)?;
+    let new_txn = new.read_txn().map_err(map_heed_err)?;
+    let pot_id = pot_id(&old, &old_txn, from)?;
+    let pot_id = pot_id.as_deref();
+    let old_names = table_names(&old, &old_txn)?;
+    let mut names = table_names(&new, &new_txn)?;
+    names.extend(old_names);
+    names.sort_unstable();
+    names.dedup();
+
+    let ends = |env: &Env<WithoutTls>, txn: &RoTxn<'_>| -> Result<Option<Vec<u8>>, StoreError> {
+        let meta = env.open_database::<Bytes, Bytes>(txn, Some("meta"));
+        let mark = match meta.map_err(map_heed_err)? {
+            Some(meta) => meta.get(txn, ENDS).map_err(map_heed_err)?,
+            None => None,
+        };
+        Ok(mark.map(<[u8]>::to_vec))
+    };
+    let made_ends = ends(&old, &old_txn)? != ends(&new, &new_txn)?;
+
+    for name in names {
+        if retrieval::TABLES.contains(&name) || (name == "claim_ends" && made_ends) {
+            continue;
+        }
+        let is_made = |key: &[u8]| {
+            name == "meta" && (key == retrieval::REVISION.as_bytes() || (key == ENDS && made_ends))
+        };
+        let tables = [(&old, &old_txn), (&new, &new_txn)].map(|(env, txn)| {
+            let table = env.open_database::<Bytes, Bytes>(txn, Some(name));
+            let rows = table.and_then(|table| table.map(|table| table.iter(txn)).transpose());
+            rows.map(|rows| {
+                let rows = rows.into_iter().flatten();
+                rows.filter(|row| !row.as_ref().is_ok_and(|(key, _)| is_made(key)))
+            })
+        });
+        let [olds, news] = tables;
+        let (mut olds, mut news) = (olds.map_err(map_heed_err)?, news.map_err(map_heed_err)?);
+        loop {
+            let (mut batch, mut size) = (Vec::new(), 0);
+            let (mut alone, mut is_over) = (None, false);
+            while !is_over && batch.len() < BATCH_ROWS && size < BATCH_BYTES {
+                let old = olds.next().transpose().map_err(map_heed_err)?;
+                let new = news.next().transpose().map_err(map_heed_err)?;
+                match (old, new) {
+                    (Some((key, old)), Some((other, new))) if key == other => {
+                        size += old.len();
+                        batch.push((key, old, new));
+                    }
+                    // The key that comes first is in one of them only.
+                    (old, new) => {
+                        alone = old.into_iter().chain(new).map(|(key, _)| key).min();
+                        is_over = true;
+                    }
+                }
+            }
+            let same = in_parallel(&batch, |(key, old, new)| {
+                Ok(is_same(name, pot_id, key, old, new))
+            })?;
+            let changed = same.iter().position(|same| !same).map(|at| batch[at].0);
+            if let Some(key) = changed.or(alone) {
+                return Ok(Some(Difference::at(name, key)));
+            }
+            if is_over {
+                break;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether two files hold the same bytes. A file that is not there is empty.
+pub fn same_bytes(old: &Path, new: &Path) -> io::Result<bool> {
+    let open = |path: &Path| match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let (mut old, mut new) = (open(old)?, open(new)?);
+    let mut parts = [vec![0; 1 << 20], vec![0; 1 << 20]];
+    let fill = |file: &mut Option<File>, part: &mut [u8]| {
+        let mut size = 0;
+        while let Some(file) = file.as_mut().filter(|_| size < part.len()) {
+            match file.read(&mut part[size..])? {
+                0 => break,
+                read => size += read,
+            }
+        }
+        io::Result::Ok(size)
+    };
+    loop {
+        let [left, right] = &mut parts;
+        let sizes = (fill(&mut old, left)?, fill(&mut new, right)?);
+        if sizes.0 != sizes.1 || left[..sizes.0] != right[..sizes.0] {
+            return Ok(false);
+        }
+        if sizes.0 == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// The mark that `claim_ends` is complete (`MAP-3`).
+const ENDS: &[u8] = b"ends_revision";
+
+/// Whether a read of `new` gives what a read of `old` gave.
+fn is_same(table: &str, pot_id: Option<&str>, key: &[u8], old: &[u8], new: &[u8]) -> bool {
+    // Most old rows are the JSON of what they hold, byte for byte.
+    fn as_json<T: serde::Serialize>(
+        old: &[u8],
+        new: &[u8],
+        read: impl Fn(&[u8]) -> Option<T>,
+    ) -> bool {
+        let json = |stored| serde_json::to_vec(&read(stored)?).ok();
+        json(new).is_some_and(|new| new == old || json(old) == Some(new))
+    }
+    old == new
+        || match table {
+            "claims" => pot_id.is_some_and(|pot_id| {
+                as_json(old, new, |stored| codec::decode_claim(pot_id, stored).ok())
+            }),
+            "entities" => std::str::from_utf8(key).is_ok_and(|key| {
+                as_json(old, new, |stored| codec::decode_entity(key, stored).ok())
+            }),
+            "commits" | "commit_deltas" | "plan_changes" => {
+                matches!((journal::unpack(old), journal::unpack(new)), (Ok(old), Ok(new)) if old == new)
+            }
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -306,6 +500,55 @@ mod tests {
         .unwrap()
     }
 
+    /// Damages one entry of each table in a copy of `new`, in three ways.
+    fn finds_every_damage(old: &Path, new: &Path) {
+        let folder = tempfile::tempdir().unwrap();
+        // The folder of a pot says whose it is.
+        let copy = folder.path().join(new.file_name().unwrap());
+        fs::create_dir(&copy).unwrap();
+        let names: Vec<String> = {
+            let env = open(new, EnvFlags::READ_ONLY | EnvFlags::NO_LOCK, None).unwrap();
+            let txn = env.read_txn().unwrap();
+            let names = table_names(&env, &txn).unwrap();
+            names.into_iter().map(str::to_owned).collect()
+        };
+        for name in ["claims", "entities", "commits", "commit_deltas", "receipts"] {
+            assert!(names.iter().any(|one| one == name), "{name}");
+        }
+        let is_kept = |name: &&String| !retrieval::TABLES.contains(&name.as_str());
+        for name in names.iter().filter(is_kept) {
+            for damage in ["change", "remove", "add"] {
+                fs::copy(new.join("data.mdb"), copy.join("data.mdb")).unwrap();
+                {
+                    let env = open(&copy, EnvFlags::empty(), None).unwrap();
+                    let mut txn = env.write_txn().unwrap();
+                    let table = env.open_database::<Bytes, Bytes>(&txn, Some(name));
+                    let table = table.unwrap().unwrap();
+                    let first = table.first(&txn).unwrap();
+                    let first = first.map(|(key, value)| (key.to_vec(), value.to_vec()));
+                    match (damage, first) {
+                        ("add", _) => table.put(&mut txn, &[0xff; 4], b"more").unwrap(),
+                        (_, None) => continue,
+                        ("remove", Some((key, _))) => {
+                            assert!(table.delete(&mut txn, &key).unwrap());
+                        }
+                        (_, Some((key, mut value))) => {
+                            match value.last_mut() {
+                                Some(last) => *last ^= 1,
+                                None => value.push(1),
+                            }
+                            table.put(&mut txn, &key, &value).unwrap();
+                        }
+                    }
+                    txn.commit().unwrap();
+                }
+                let found = compare_pot(old, &copy).unwrap();
+                let table = found.map(|found| found.table);
+                assert_eq!(table.as_ref(), Some(name), "{damage}");
+            }
+        }
+    }
+
     /// UPG-15.
     #[test]
     fn a_rewrite_changes_the_form_of_the_rows_and_nothing_else() {
@@ -346,6 +589,11 @@ mod tests {
         // The rows are records now, and a second rewrite accepts them.
         let twice = rewrite_pot(&new.join(&inner), &again.join(&inner), &convert).unwrap();
         assert_eq!((twice.claims, twice.kept), (done.claims, 1));
+        for (from, to) in [(&old, &new), (&new, &again)] {
+            let found = compare_pot(&from.join(&inner), &to.join(&inner));
+            assert_eq!(found.unwrap(), None);
+        }
+        finds_every_damage(&old.join(&inner), &new.join(&inner));
 
         for root in [new, again] {
             let store = LmdbStore::open(root, options).unwrap();

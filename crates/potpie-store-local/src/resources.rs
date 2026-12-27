@@ -28,6 +28,7 @@ use rusqlite::{
     params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 
+use crate::upgrade::Difference;
 use crate::vector::VectorFiles;
 
 const RRF_K: f64 = 60.0;
@@ -305,32 +306,44 @@ fn decode_text_chain(conn: &Connection, text_id: i64) -> Result<String, StoreErr
     chain.reverse();
     let mut current = Vec::new();
     for (id, blob, raw_len, codec) in chain {
-        current = match codec {
-            CODEC_RAW => blob,
-            CODEC_ZSTD => zstd::bulk::decompress(&blob, raw_len)
-                .map_err(|e| StoreError::Internal(format!("text zstd decompress {id}: {e}")))?,
-            CODEC_REV_DELTA_RAW => decode_line_delta(&current, &blob)?,
-            CODEC_REV_DELTA_ZSTD => {
-                // Stream decode avoids assuming an upper bound on patch length.
-                let patch = zstd::stream::decode_all(Cursor::new(&blob)).map_err(|e| {
-                    StoreError::Internal(format!("text delta zstd decompress {id}: {e}"))
-                })?;
-                decode_line_delta(&current, &patch)?
-            }
-            other => {
-                return Err(StoreError::Internal(format!(
-                    "unknown text codec {other} for text_id {id}"
-                )));
-            }
-        };
-        if current.len() != raw_len {
-            return Err(StoreError::Internal(format!(
-                "text length mismatch for text_id {id}: got {} expected {raw_len}",
-                current.len()
-            )));
-        }
+        current = decode_text(&current, id, blob, raw_len, codec)?;
     }
     String::from_utf8(current).map_err(|e| StoreError::Internal(format!("text utf8: {e}")))
+}
+
+/// Decodes one stored text. `base` is the text that a delta is against.
+fn decode_text(
+    base: &[u8],
+    id: i64,
+    blob: Vec<u8>,
+    raw_len: usize,
+    codec: i64,
+) -> Result<Vec<u8>, StoreError> {
+    let text = match codec {
+        CODEC_RAW => blob,
+        CODEC_ZSTD => zstd::bulk::decompress(&blob, raw_len)
+            .map_err(|e| StoreError::Internal(format!("text zstd decompress {id}: {e}")))?,
+        CODEC_REV_DELTA_RAW => decode_line_delta(base, &blob)?,
+        CODEC_REV_DELTA_ZSTD => {
+            // Stream decode avoids assuming an upper bound on patch length.
+            let patch = zstd::stream::decode_all(Cursor::new(&blob)).map_err(|e| {
+                StoreError::Internal(format!("text delta zstd decompress {id}: {e}"))
+            })?;
+            decode_line_delta(base, &patch)?
+        }
+        other => {
+            return Err(StoreError::Internal(format!(
+                "unknown text codec {other} for text_id {id}"
+            )));
+        }
+    };
+    if text.len() != raw_len {
+        return Err(StoreError::Internal(format!(
+            "text length mismatch for text_id {id}: got {} expected {raw_len}",
+            text.len()
+        )));
+    }
+    Ok(text)
 }
 
 fn is_fts_token_char(ch: char) -> bool {
@@ -1826,6 +1839,183 @@ fn convert_v4_to_tmp(old: &Connection, tmp_path: &Path) -> Result<(), StoreError
     Ok(())
 }
 
+/// Compares the documents that [`upgrade_v4`] wrote with the old ones, row by
+/// row and as a read gives them (`UPG-15`). `old` can have its last writes in a
+/// WAL, so it has to be a copy that may change.
+pub fn compare_v4(old: &Path, new: &Path) -> Result<Option<Difference>, StoreError> {
+    let open = |path: &Path| {
+        Connection::open(path)
+            .map_err(|e| StoreError::Internal(format!("open {}: {e}", path.display())))
+    };
+    let (old, new) = (open(old)?, open(new)?);
+    let plain = [
+        ("pot", "SELECT id, purged FROM pot"),
+        (
+            "documents",
+            "SELECT slug, current, highest, changed, source_ref FROM documents ORDER BY slug",
+        ),
+        (
+            "chunks",
+            "SELECT chunk_id, slug, section, seq, title, label, text_id, safe
+             FROM chunks ORDER BY chunk_id",
+        ),
+        (
+            "windows",
+            "SELECT window_id, chunk_id, ordinal, embedded FROM windows ORDER BY window_id",
+        ),
+        (
+            "sqlite_sequence",
+            "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+        ),
+        // Each word with its places, which is all that the index knows.
+        ("words", "SELECT term, doc, col, offset FROM temp.places"),
+    ];
+    for conn in [&old, &new] {
+        let sql = "CREATE VIRTUAL TABLE temp.places USING fts5vocab(main, words, instance)";
+        conn.execute_batch(sql).map_err(map_sql_err)?;
+    }
+    for (table, sql) in plain {
+        let found = first_difference(table, &old, &new, [sql, sql], Ok, Ok)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    let was_plain = needs_v4_upgrade(&old)?;
+    let manifests = [
+        "SELECT slug || ' ' || revision, manifest, length(CAST(manifest AS BLOB)) FROM revisions
+         ORDER BY slug, revision",
+        "SELECT slug || ' ' || revision, manifest, raw_len FROM revisions
+         ORDER BY slug, revision",
+    ];
+    // A text comes right after the newer one that its delta is against.
+    let texts = [
+        "SELECT slug || ' ' || section || ' ' || seq || ' ' || since, text_id, body,
+                length(CAST(body AS BLOB)), 0, NULL
+         FROM texts ORDER BY slug, section, seq, since DESC",
+        "SELECT slug || ' ' || section || ' ' || seq || ' ' || since, text_id, body, raw_len,
+                codec, base_id
+         FROM texts ORDER BY slug, section, seq, since DESC",
+    ];
+    let form = |sql: [&'static str; 2]| if was_plain { sql } else { [sql[1]; 2] };
+    let found = first_difference(
+        "revisions",
+        &old,
+        &new,
+        form(manifests),
+        plain_manifest,
+        plain_manifest,
+    )?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    let (mut before_old, mut before_new) = Default::default();
+    first_difference(
+        "texts",
+        &old,
+        &new,
+        form(texts),
+        |row| plain_text(&old, &mut before_old, row),
+        |row| plain_text(&new, &mut before_new, row),
+    )
+}
+
+type SqlRow = Vec<rusqlite::types::Value>;
+
+/// The first row that differs. The first column of a row is its key, and `sql`
+/// puts both sides in the same order.
+fn first_difference(
+    table: &str,
+    old: &Connection,
+    new: &Connection,
+    sql: [&str; 2],
+    mut read_old: impl FnMut(SqlRow) -> Result<SqlRow, StoreError>,
+    mut read_new: impl FnMut(SqlRow) -> Result<SqlRow, StoreError>,
+) -> Result<Option<Difference>, StoreError> {
+    use rusqlite::types::Value;
+    let mut old = old.prepare(sql[0]).map_err(map_sql_err)?;
+    let mut new = new.prepare(sql[1]).map_err(map_sql_err)?;
+    let width = old.column_count();
+    let row = |row: &rusqlite::Row<'_>| (0..width).map(|at| row.get(at)).collect();
+    let mut old = old.query_map([], row).map_err(map_sql_err)?;
+    let mut new = new.query_map([], row).map_err(map_sql_err)?;
+    loop {
+        let old: Option<SqlRow> = old.next().transpose().map_err(map_sql_err)?;
+        let new: Option<SqlRow> = new.next().transpose().map_err(map_sql_err)?;
+        let Some(first) = old.as_ref().or(new.as_ref()) else {
+            return Ok(None);
+        };
+        let key = match &first[0] {
+            Value::Text(key) => key.clone(),
+            Value::Integer(key) => key.to_string(),
+            other => format!("{other:?}"),
+        };
+        let is_same = match (old, new) {
+            (Some(old), Some(new)) if old[0] == new[0] => {
+                let old = read_old(old)?;
+                // What cannot be read any more is not what was there.
+                read_new(new).is_ok_and(|new| new == old)
+            }
+            _ => false,
+        };
+        if !is_same {
+            return Ok(Some(Difference::new(table, key)));
+        }
+    }
+}
+
+fn bytes_of(value: rusqlite::types::Value) -> Result<Vec<u8>, StoreError> {
+    use rusqlite::types::Value;
+    match value {
+        Value::Text(text) => Ok(text.into_bytes()),
+        Value::Blob(bytes) => Ok(bytes),
+        other => Err(StoreError::Internal(format!("{other:?} is no text"))),
+    }
+}
+
+fn size_of(value: &rusqlite::types::Value) -> Result<usize, StoreError> {
+    use rusqlite::types::Value;
+    let size = match value {
+        Value::Integer(size) => usize::try_from(*size).ok(),
+        _ => None,
+    };
+    size.ok_or_else(|| StoreError::Internal(format!("{value:?} is no size")))
+}
+
+/// Puts the JSON of a manifest in the place of its stored form.
+fn plain_manifest(mut row: SqlRow) -> Result<SqlRow, StoreError> {
+    let size = size_of(&row[2])?;
+    let stored = bytes_of(std::mem::replace(&mut row[1], rusqlite::types::Value::Null))?;
+    row[1] = decode_manifest(&stored, size)?.into();
+    Ok(row)
+}
+
+/// Puts a text in the place of its stored form. `before` is the text of the row
+/// before this one, and its ID.
+fn plain_text(
+    conn: &Connection,
+    before: &mut (i64, Vec<u8>),
+    mut row: SqlRow,
+) -> Result<SqlRow, StoreError> {
+    use rusqlite::types::Value;
+    let (Value::Integer(id), Value::Integer(codec)) = (&row[1], &row[4]) else {
+        return Err(StoreError::Internal("a text without its ID".into()));
+    };
+    let (id, codec, size) = (*id, *codec, size_of(&row[3])?);
+    let text = match &row[5] {
+        // A read follows the deltas from the newest text. That is the same,
+        // because each text was compared before the next one is made of it.
+        Value::Integer(base) if *base != before.0 => decode_text_chain(conn, id)?.into_bytes(),
+        _ => {
+            let blob = bytes_of(std::mem::replace(&mut row[2], Value::Null))?;
+            decode_text(&before.1, id, blob, size, codec)?
+        }
+    };
+    *before = (id, text.clone());
+    row[2] = text.into();
+    row.truncate(3);
+    Ok(row)
+}
+
 fn read_sqlite_sequences(conn: &Connection) -> Result<Vec<(String, i64)>, StoreError> {
     let exists = conn
         .query_row(
@@ -2127,6 +2317,49 @@ mod tests {
         CREATE INDEX windows_by_chunk ON windows (chunk_id);
         CREATE INDEX windows_pending ON windows (window_id) WHERE embedded = 0;";
 
+    /// Damages one thing at a time in a copy of `new`.
+    fn finds_every_damage(old: &Path, new: &Path) {
+        assert_eq!(compare_v4(old, new).unwrap(), None);
+        assert_eq!(compare_v4(new, new).unwrap(), None);
+        let folder = tempfile::tempdir().unwrap();
+        let copy = folder.path().join("documents.sqlite");
+        for (table, sql) in [
+            ("pot", "UPDATE pot SET purged = 8"),
+            ("documents", "DELETE FROM documents WHERE slug = 'gone'"),
+            (
+                "documents",
+                "UPDATE documents SET changed = 12 WHERE slug = 'guide'",
+            ),
+            ("chunks", "UPDATE chunks SET safe = safe || '.'"),
+            ("windows", "UPDATE windows SET embedded = 0"),
+            (
+                "sqlite_sequence",
+                "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'windows'",
+            ),
+            ("words", "DELETE FROM words WHERE rowid = 42"),
+            ("revisions", "DELETE FROM revisions WHERE revision = 1"),
+            (
+                "revisions",
+                "UPDATE revisions SET manifest = x'00' WHERE revision = 2",
+            ),
+            ("texts", "DELETE FROM texts WHERE since = 1"),
+            ("texts", "UPDATE texts SET body = x'00' WHERE since = 1"),
+            ("texts", "UPDATE texts SET since = 4 WHERE since = 3"),
+        ] {
+            fs::copy(new, &copy).unwrap();
+            let conn = Connection::open(&copy).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            conn.execute_batch(sql).unwrap();
+            drop(conn);
+            let found = compare_v4(old, &copy).unwrap();
+            assert_eq!(
+                found.map(|found| found.table).as_deref(),
+                Some(table),
+                "{sql}"
+            );
+        }
+    }
+
     #[test]
     fn upgrade_v4_preserves_bytes_bm25_sequences_wal_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
@@ -2251,6 +2484,10 @@ mod tests {
                 .into();
             assert!(fs::copy(from, to).unwrap() > 0);
         }
+        let before = tempfile::tempdir().unwrap();
+        for name in ["documents.sqlite", "documents.sqlite-wal"] {
+            fs::copy(pot_dir.join(name), before.path().join(name)).unwrap();
+        }
 
         // Convert once: no stale WAL/SHM sidecars remain after the swap.
         upgrade_v4(dir.path()).unwrap();
@@ -2264,6 +2501,7 @@ mod tests {
             fs::metadata(sidecar_path(&db_path, "-wal")).map_or(0, |m| m.len()),
             0
         );
+        finds_every_damage(&before.path().join("documents.sqlite"), &db_path);
 
         let store = SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
         for (rev, expected) in [(1u32, &v1), (2, &v2), (3, &v3)] {
