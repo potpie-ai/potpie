@@ -435,12 +435,13 @@ def keep_relevant_rows(
 
     A vector query returns its k nearest rows however far away they are.
     With a query, a scored row stays only at or above the caller's
-    ``query_threshold`` or, without one, :func:`relative_relevance_floor`. An
-    unscored row (a neighbour fetched to explain a match, such as a bug's fix)
-    stays only when it belongs to the same ``group`` as a scored row that
-    stayed: by default the same subject, such as one decision. It does not
-    spread through a shared object, so a person or service two decisions both
-    touch does not bring back the decision that was cut. Order is preserved.
+    ``query_threshold`` or, without one, :func:`relative_relevance_floor`.
+    Any other row, scored or not, stays only when it belongs to the same
+    ``group`` as a row that stayed: by default the same subject, such as one
+    decision, so a decision that matched keeps the link placing it in scope
+    and a bug keeps its fix. It does not spread through a shared object, so a
+    person or service two decisions both touch does not bring back the
+    decision that was cut. Order is preserved.
     """
     if not (req.query and req.query.strip()):
         return rows
@@ -457,12 +458,7 @@ def keep_relevant_rows(
         for row in rows
     ]
     kept_groups = {group(row) for row, kept in zip(rows, keep) if kept} - {None}
-    return [
-        row
-        for row, kept in zip(rows, keep)
-        if kept
-        or (claim_semantic_similarity(row) is None and group(row) in kept_groups)
-    ]
+    return [row for row, kept in zip(rows, keep) if kept or group(row) in kept_groups]
 
 
 def best_similarity(rows: Iterable[ClaimRow]) -> float | None:

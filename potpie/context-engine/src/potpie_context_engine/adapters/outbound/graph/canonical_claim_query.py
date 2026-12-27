@@ -128,12 +128,16 @@ def claim_matches_post_filter(
     return True
 
 
+_WORD = re.compile(r"\w+")
+
+
 def embedding_score(fact: str | None, query: str) -> float:
     """Token-overlap stand-in for native vector similarity."""
     if not fact:
         return 0.0
-    a = set(query.lower().split())
-    b = set(fact.lower().split())
+    # Words, not whitespace runs, so "Postgres." still matches "postgres".
+    a = set(_WORD.findall(query.casefold()))
+    b = set(_WORD.findall(fact.casefold()))
     if not a or not b:
         return 0.0
     base = len(a & b) / len(a | b)

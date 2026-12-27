@@ -376,10 +376,14 @@ def derive_overall_confidence(*, coverage: Sequence[CoverageReport]) -> str:
     """
     if not coverage:
         return "unknown"
-    # Page fill, not query match: one weak hit for an uncalibrated index
-    # "matches", and nothing measured lowers the band below it.
+    # The weaker of query match and page fill: a full page with no match is
+    # not an answer, and one match on a short page may not be all of it.
     worst_status = min(
-        _STATUS_RANKS.get(c.page_status or c.status, 0) for c in coverage
+        min(
+            _STATUS_RANKS.get(c.status, 0),
+            _STATUS_RANKS.get(c.page_status or c.status, 0),
+        )
+        for c in coverage
     )
     confidence = _RANK_TO_CONFIDENCE[worst_status]
 

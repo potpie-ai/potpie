@@ -121,22 +121,21 @@ class DecisionsReader:
         rows = self.claim_query.find_claims(
             ClaimQueryFilter(**base, object_key_in=anchors)
         )
-        decision_keys = sorted({row.subject_key for row in rows})
+        decision_keys = tuple(sorted({row.subject_key for row in rows}))
         if decision_keys:
-            rows.extend(
-                self.claim_query.find_claims(
-                    ClaimQueryFilter(
-                        pot_id=req.pot_id,
-                        predicate_in=_DECISION_PREDICATES,
-                        subject_key_in=tuple(decision_keys),
-                        include_invalidated=req.include_invalidated,
-                        as_of=req.as_of,
-                        source_ref_in=req.source_refs,
-                        subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
-                        limit=max(req.max_items * 8, 64),
+            # A decision's other records can hold the answer, so they are
+            # scored against the query too. The unscored pass after it keeps
+            # records a vector backend leaves out of a scored page, such as
+            # ones stored without an embedding; dedupe keeps the scored copy.
+            for fact_query in (req.query, None) if req.query else (None,):
+                rows.extend(
+                    self.claim_query.find_claims(
+                        ClaimQueryFilter(
+                            **{**base, "fact_query": fact_query},
+                            subject_key_in=decision_keys,
+                        )
                     )
                 )
-            )
         return dedupe_claim_rows(rows)
 
 

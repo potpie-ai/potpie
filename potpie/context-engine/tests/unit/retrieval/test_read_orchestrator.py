@@ -239,3 +239,40 @@ def test_a_short_query_page_is_not_reported_as_full_or_high_confidence() -> None
     # One hit answers the query, but the page holds 1 of 12 requested rows.
     assert (coverage["status"], coverage["page_status"]) == ("complete", "sparse")
     assert env.overall_confidence == "low"
+
+
+def test_a_full_page_with_no_match_is_not_high_confidence() -> None:
+    from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
+        HashingEmbedder,
+    )
+
+    store = InMemoryClaimQueryStore(embedder=HashingEmbedder())
+    for key, fact in (
+        ("tabs", "always use tabs in Makefiles"),
+        ("button", "the primary button colour is blue"),
+        ("friday", "no deploys on Friday afternoons"),
+        ("composition", "prefer composition over inheritance"),
+    ):
+        store.add(
+            ClaimRow(
+                pot_id="p1",
+                predicate="DECIDED",
+                subject_key=f"decision:{key}",
+                object_key="service:ledger",
+                evidence_strength="attested",
+                fact=fact,
+            )
+        )
+    orch = ReadOrchestrator(claim_query=store)
+
+    env = orch.resolve(
+        pot_id="p1",
+        include=["decisions"],
+        query="how do we rotate kafka consumer offsets",
+        max_items=1,
+    )
+
+    (coverage,) = env.to_dict()["coverage"]
+    # The page is full, but nothing on it answers the query.
+    assert (coverage["status"], coverage["page_status"]) == ("sparse", "complete")
+    assert env.overall_confidence == "low"

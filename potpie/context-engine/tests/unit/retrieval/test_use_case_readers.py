@@ -190,7 +190,8 @@ def test_coding_preferences_reader_query_filters_out_non_matching_preferences() 
         ReadRequest(
             pot_id="pot-1",
             scope={"language": "python"},
-            query="does-not-exist-12345",
+            # Hyphens split words, so the query must share no word with a rule.
+            query="qwzx-vbnm-12345",
             max_items=5,
         )
     )
@@ -2687,6 +2688,128 @@ def test_features_reader_query_drops_a_far_feature() -> None:
     assert [r.candidate.payload["object_key"] for r in response.items] == [
         "feature:search"
     ]
+
+
+def test_decisions_reader_scoped_query_finds_the_answer_in_a_sibling_record() -> None:
+    store = InMemoryClaimQueryStore()
+    for predicate, subject, obj, fact in (
+        ("AFFECTS", "decision:db", "service:ledger", "database upgrade"),
+        ("DECIDED", "decision:db", "repo:acme/api", "use postgres"),
+        ("AFFECTS", "decision:ui", "service:ledger", "frontend colours"),
+        ("DECIDED", "decision:ui", "repo:acme/web", "adopt react"),
+    ):
+        store.add(
+            _row(predicate=predicate, subject_key=subject, object_key=obj, fact=fact)
+        )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"services": ["ledger"]}, query="postgres")
+    )
+
+    # The scoped link holds no query word; the decision's other record does.
+    assert sorted(
+        (r.candidate.payload["subject_key"], r.candidate.payload["object_key"])
+        for r in response.items
+    ) == [("decision:db", "repo:acme/api"), ("decision:db", "service:ledger")]
+    assert response.coverage_status == "complete"
+
+
+def test_owners_reader_scoped_query_keeps_the_teams_of_owners_that_match() -> None:
+    store = InMemoryClaimQueryStore()
+    for predicate, subject, obj, fact in (
+        ("OWNED_BY", "service:ledger", "person:alice", "alice runs the ledger"),
+        ("MEMBER_OF", "person:alice", "team:payments", "alice is in payments"),
+        ("OWNED_BY", "service:ledger", "team:ops", "ops is on call for the ledger"),
+        ("MEMBER_OF", "person:carol", "team:ops", "carol is in ops"),
+        ("OWNED_BY", "service:ledger", "person:bob", "bob picks button colours"),
+        ("MEMBER_OF", "person:bob", "team:web", "bob is in web"),
+        ("OWNED_BY", "service:ledger", "team:design", "design reviews mockups"),
+        ("MEMBER_OF", "person:dan", "team:design", "dan is in design"),
+    ):
+        store.add(
+            _row(predicate=predicate, subject_key=subject, object_key=obj, fact=fact)
+        )
+    reader = OwnersReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"services": ["ledger"]},
+            query="ledger",
+            max_items=12,
+        )
+    )
+
+    assert sorted(
+        (r.candidate.payload["subject_key"], r.candidate.payload["object_key"])
+        for r in response.items
+    ) == [
+        ("person:alice", "team:payments"),
+        ("person:carol", "team:ops"),
+        ("service:ledger", "person:alice"),
+        ("service:ledger", "team:ops"),
+    ]
+
+
+def test_features_reader_scoped_query_keeps_where_a_matching_feature_lives() -> None:
+    store = InMemoryClaimQueryStore()
+    for predicate, subject, obj, fact in (
+        ("PROVIDES", "service:ledger", "feature:billing", "ledger provides billing"),
+        ("IMPLEMENTED_IN", "feature:billing", "repo:acme/api", "billing code"),
+        ("PROVIDES", "service:ledger", "feature:export", "csv downloads"),
+        ("IMPLEMENTED_IN", "feature:export", "repo:acme/export", "export code"),
+    ):
+        store.add(
+            _row(predicate=predicate, subject_key=subject, object_key=obj, fact=fact)
+        )
+    reader = FeaturesReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"services": ["ledger"]},
+            query="ledger",
+            max_items=12,
+        )
+    )
+
+    assert sorted(
+        (r.candidate.payload["subject_key"], r.candidate.payload["object_key"])
+        for r in response.items
+    ) == [
+        ("feature:billing", "repo:acme/api"),
+        ("service:ledger", "feature:billing"),
+    ]
+
+
+@pytest.mark.parametrize("fact", ("Use Postgres", "Use Postgres."))
+def test_decisions_reader_word_match_ignores_punctuation(fact: str) -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:db",
+            object_key="service:ledger",
+            fact=fact,
+        )
+    )
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:ui",
+            object_key="service:ledger",
+            fact="adopt react hooks",
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(ReadRequest(pot_id="pot-1", query="postgres"))
+
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "decision:db"
+    ]
+    assert response.coverage_status == "complete"
 
 
 def test_scoring_metadata_is_not_searchable_claim_text() -> None:

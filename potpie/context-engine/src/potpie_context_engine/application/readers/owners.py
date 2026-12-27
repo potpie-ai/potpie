@@ -51,7 +51,7 @@ class OwnersReader:
         )
         rows = self._rows(req, anchor_keys=anchor_keys)
         best = best_similarity(rows)
-        rows = keep_relevant_rows(rows, req)
+        rows = _keep_relevant_owners(rows, req)
 
         candidates: list[Candidate] = []
         for row in rows:
@@ -132,6 +132,31 @@ class OwnersReader:
                 )
             )
         return dedupe_claim_rows(rows)
+
+
+def _keep_relevant_owners(rows: list[ClaimRow], req: ReadRequest) -> list[ClaimRow]:
+    """Rows relevant to the query, plus the memberships of owners that stayed.
+
+    An ownership row and the membership explaining it have different
+    subjects (the service, then the person), so they share no group. Each
+    row is judged on its own first; then a membership whose person or team
+    owns something that stayed comes back with it.
+    """
+    kept = {id(row) for row in keep_relevant_rows(rows, req, group=lambda _: None)}
+    owners = {
+        row.object_key
+        for row in rows
+        if id(row) in kept and row.predicate == "OWNED_BY"
+    }
+    return [
+        row
+        for row in rows
+        if id(row) in kept
+        or (
+            row.predicate == "MEMBER_OF"
+            and (row.subject_key in owners or row.object_key in owners)
+        )
+    ]
 
 
 def _scope_overlap(row: ClaimRow, *, anchor_keys: Iterable[str]) -> float:

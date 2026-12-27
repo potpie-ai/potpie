@@ -52,7 +52,7 @@ class FeaturesReader:
         )
         rows, budget_reached = self._rows(req, anchor_keys=anchor_keys)
         best = best_similarity(rows)
-        rows = keep_relevant_rows(rows, req)
+        rows = keep_relevant_rows(rows, req, group=_feature_key)
 
         candidates: list[Candidate] = []
         for row in rows:
@@ -181,14 +181,17 @@ class FeaturesReader:
         return dedupe_claim_rows(rows), budget_reached
 
 
+def _feature_key(row: ClaimRow) -> str | None:
+    """The feature a row is about, so a matching feature keeps its location."""
+    if row.predicate == "PROVIDES":
+        return row.object_key
+    if row.predicate == "IMPLEMENTED_IN":
+        return row.subject_key
+    return None
+
+
 def _feature_keys(rows: Iterable[ClaimRow]) -> list[str]:
-    keys: set[str] = set()
-    for row in rows:
-        if row.predicate == "PROVIDES":
-            keys.add(row.object_key)
-        elif row.predicate == "IMPLEMENTED_IN":
-            keys.add(row.subject_key)
-    return sorted(keys)
+    return sorted({key for row in rows if (key := _feature_key(row))})
 
 
 def _scope_overlap(row: ClaimRow, *, anchor_keys: Iterable[str]) -> float:
