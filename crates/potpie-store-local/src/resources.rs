@@ -48,9 +48,13 @@ const ZSTD_LEVEL: i32 = 3;
 const ZSTD_MIN_BYTES: usize = 64;
 /// How long a statement waits for another process.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-/// WAL pages buffered before an automatic checkpoint in `DurabilityMode::Bulk`.
-/// At 4 KiB pages this holds about 40 MiB before checkpointing; callers make
-/// Bulk writes durable by calling [`SqliteResourceStore::sync_pot`].
+/// Page size for newly created and upgraded `documents.sqlite` files.
+/// Compressed bodies leave less unused space in the B-tree of `texts` on 16 KiB
+/// pages than on 4 KiB ones.
+const DB_PAGE_SIZE: i64 = 16_384;
+/// WAL pages buffered before an automatic checkpoint in `DurabilityMode::Bulk`
+/// on 4 KiB databases (~40 MiB). Scaled down proportionally on 16 KiB pages
+/// (`2_500` pages = ~40 MiB) so WAL growth and checkpoint time stay bounded.
 const BULK_WAL_AUTOCHECKPOINT: i64 = 10_000;
 
 /// Window lookup for a document-scoped semantic search. Kept separate from the
@@ -444,19 +448,35 @@ impl PotSqlite {
             StoreError::Internal(format!("create resource dir {}: {e}", dir.display()))
         })?;
         let db_path = dir.join("documents.sqlite");
+        let is_new = !db_path.exists() || fs::metadata(&db_path).is_ok_and(|m| m.len() == 0);
         let conn = Connection::open(&db_path)
             .map_err(|e| StoreError::Internal(format!("open {}: {e}", db_path.display())))?;
 
         conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
+        if is_new {
+            // Must run before WAL mode and before creating any tables.
+            conn.execute_batch(&format!("PRAGMA page_size = {DB_PAGE_SIZE};"))
+                .map_err(map_sql_err)?;
+        }
         use_wal(&conn).map_err(map_sql_err)?;
         let pragmas = match durability {
             DurabilityMode::Strict => {
                 "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;".to_owned()
             }
-            DurabilityMode::Bulk => format!(
-                "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; \
-                 PRAGMA wal_autocheckpoint = {BULK_WAL_AUTOCHECKPOINT};"
-            ),
+            DurabilityMode::Bulk => {
+                let page_size: i64 = conn
+                    .query_row("PRAGMA page_size", [], |r| r.get(0))
+                    .map_err(map_sql_err)?;
+                let wal_auto = if page_size >= DB_PAGE_SIZE {
+                    BULK_WAL_AUTOCHECKPOINT / 4
+                } else {
+                    BULK_WAL_AUTOCHECKPOINT
+                };
+                format!(
+                    "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; \
+                     PRAGMA wal_autocheckpoint = {wal_auto};"
+                )
+            }
         };
         conn.execute_batch(&pragmas).map_err(map_sql_err)?;
         // A pot that has its tables opens with reads only, so it does not wait
@@ -506,8 +526,9 @@ fn lock(handle: &Handle) -> MutexGuard<'_, PotSqlite> {
 /// The documents of each pot in SQLite, with BM25 and SQ8 search.
 ///
 /// In [`DurabilityMode::Bulk`], connections run with `synchronous = NORMAL` and
-/// `wal_autocheckpoint = 10000`, so writes become durable only after
-/// [`Self::sync_pot`] returns `Ok(())`.
+/// `wal_autocheckpoint` sized for ~40 MiB (`10000` on 4 KiB pages, `2500` on
+/// 16 KiB pages), so writes become durable only after [`Self::sync_pot`]
+/// returns `Ok(())`.
 pub struct SqliteResourceStore {
     root: PathBuf,
     options: LocalStoreOptions,
@@ -624,8 +645,9 @@ impl SqliteResourceStore {
     /// failure.
     ///
     /// In [`DurabilityMode::Bulk`], imports commit with `synchronous = NORMAL`
-    /// and `wal_autocheckpoint = 10000`; they are visible to other connections
-    /// immediately but are **not** durable until this call returns `Ok(())`.
+    /// and a ~40 MiB `wal_autocheckpoint` (`10000` on 4 KiB pages, `2500` on
+    /// 16 KiB pages); they are visible to other connections immediately but are
+    /// **not** durable until this call returns `Ok(())`.
     /// Vectors are synced first so `windows.embedded = 1` marks never point
     /// past unsynced vectors (`IDX-4`), then `PRAGMA wal_checkpoint(TRUNCATE)`
     /// checkpoints and truncates the SQLite WAL. Returns an error if another
@@ -715,8 +737,9 @@ fn manifest(
         .map_err(map_sql_err)?;
     stored
         .map(|(blob, raw_len)| {
-            let raw_len = usize::try_from(raw_len)
-                .map_err(|_| StoreError::Internal(format!("negative manifest raw_len for {slug}")))?;
+            let raw_len = usize::try_from(raw_len).map_err(|_| {
+                StoreError::Internal(format!("negative manifest raw_len for {slug}"))
+            })?;
             let bytes = decode_manifest(&blob, raw_len)?;
             serde_json::from_slice(&bytes)
                 .map_err(|error| StoreError::Internal(format!("manifest of {slug}: {error}")))
@@ -1325,38 +1348,39 @@ fn hit(
     found: Candidate,
     query: &str,
 ) -> Result<ResourceHit, StoreError> {
+    struct HitRow {
+        doc: String,
+        section: String,
+        seq: u32,
+        current: Option<u32>,
+        section_title: String,
+        label: String,
+        source_ref: Option<String>,
+        text_id: i64,
+        safe: Option<String>,
+    }
     let sql = "SELECT slug, section, seq, current, chunks.title, chunks.label, source_ref,
                       chunks.text_id, chunks.safe
                FROM chunks JOIN documents USING (slug)
                WHERE chunk_id = ?1";
-    let (doc, section, seq, current, section_title, label, source_ref, text_id, safe): (
-        String,
-        String,
-        u32,
-        Option<u32>,
-        String,
-        String,
-        Option<String>,
-        i64,
-        Option<String>,
-    ) = conn
+    let row = conn
         .query_row(sql, [chunk], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-            ))
+            Ok(HitRow {
+                doc: row.get(0)?,
+                section: row.get(1)?,
+                seq: row.get(2)?,
+                current: row.get(3)?,
+                section_title: row.get(4)?,
+                label: row.get(5)?,
+                source_ref: row.get(6)?,
+                text_id: row.get(7)?,
+                safe: row.get(8)?,
+            })
         })
         .map_err(map_sql_err)?;
-    let body = match safe {
+    let body = match row.safe {
         Some(s) => s,
-        None => decode_text_chain(conn, text_id)?,
+        None => decode_text_chain(conn, row.text_id)?,
     };
     let chars = body.chars().count();
     let snippet = if found.lexical_rank.is_some() {
@@ -1366,14 +1390,14 @@ fn hit(
     };
     Ok(ResourceHit {
         id: ResourceId {
-            doc,
-            section,
-            seq,
-            revision: current,
+            doc: row.doc,
+            section: row.section,
+            seq: row.seq,
+            revision: row.current,
         },
-        section_title,
-        label,
-        source_ref,
+        section_title: row.section_title,
+        label: row.label,
+        source_ref: row.source_ref,
         snippet,
         chars,
         score: found.score(),
@@ -1461,8 +1485,9 @@ fn upgrade_v4_file(db_path: &Path) -> Result<(), StoreError> {
     let shm_path = sidecar_path(db_path, "-shm");
     if wal_path.exists() {
         if fs::metadata(&wal_path).map_or(0, |m| m.len()) > 0 {
-            let conn = Connection::open(db_path)
-                .map_err(|e| StoreError::Internal(format!("open {} for checkpoint: {e}", db_path.display())))?;
+            let conn = Connection::open(db_path).map_err(|e| {
+                StoreError::Internal(format!("open {} for checkpoint: {e}", db_path.display()))
+            })?;
             conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
             let (busy, log, checkpointed): (i64, i64, i64) = conn
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
@@ -1558,9 +1583,10 @@ fn convert_v4_to_tmp(old: &Connection, tmp_path: &Path) -> Result<(), StoreError
         .map_err(|e| StoreError::Internal(format!("create {}: {e}", tmp_path.display())))?;
     // Disable journaling and fsync only for the unlinked temp build; we switch
     // to WAL + FULL and fsync the file before renaming it over the old one.
-    new.execute_batch(
-        "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF;",
-    )
+    new.execute_batch(&format!(
+        "PRAGMA page_size = {DB_PAGE_SIZE}; PRAGMA journal_mode = OFF; \
+         PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF;"
+    ))
     .map_err(map_sql_err)?;
     new.execute_batch(SCHEMA).map_err(map_sql_err)?;
 
@@ -1678,9 +1704,7 @@ fn convert_v4_to_tmp(old: &Connection, tmp_path: &Path) -> Result<(), StoreError
     // 5. chunks (preserve exact chunk_id)
     {
         let mut sel = old
-            .prepare(
-                "SELECT chunk_id, slug, section, seq, title, label, text_id, safe FROM chunks",
-            )
+            .prepare("SELECT chunk_id, slug, section, seq, title, label, text_id, safe FROM chunks")
             .map_err(map_sql_err)?;
         let mut ins = tx
             .prepare(
@@ -1908,15 +1932,19 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sync, 1); // NORMAL
-        assert_eq!(wal_auto, BULK_WAL_AUTOCHECKPOINT);
+        assert_eq!(wal_auto, BULK_WAL_AUTOCHECKPOINT / 4);
 
-        let db_path = bulk_dir.join(pot_dir_name(pot.as_str())).join("documents.sqlite");
+        let db_path = bulk_dir
+            .join(pot_dir_name(pot.as_str()))
+            .join("documents.sqlite");
         let wal_path = db_path.with_file_name("documents.sqlite-wal");
         assert!(fs::metadata(&wal_path).map_or(0, |m| m.len()) > 0);
 
         // An open read transaction holding the pre-write snapshot blocks TRUNCATE.
         let reader = Connection::open(&db_path).unwrap();
-        reader.execute_batch("BEGIN; SELECT COUNT(*) FROM documents;").unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM documents;")
+            .unwrap();
         bulk.import(&pot, "doc-b", sample_source("second bulk"), Revision(2))
             .unwrap();
         let err = bulk.sync_pot(&pot).unwrap_err();
@@ -1977,7 +2005,12 @@ mod tests {
             lines[(rev * 5) as usize] = format!("Changed line at revision {}", rev + 1);
             let body = lines.join("\n");
             let (imported, _) = store
-                .import(&pot, "guide", sample_source(&body), Revision(u64::from(rev + 1)))
+                .import(
+                    &pot,
+                    "guide",
+                    sample_source(&body),
+                    Revision(u64::from(rev + 1)),
+                )
                 .unwrap();
             assert_eq!(imported.revision.manifest.revision, rev + 1);
             versions.push(body);
@@ -1991,7 +2024,10 @@ mod tests {
                 seq: 0,
                 revision: Some((idx + 1) as u32),
             };
-            assert_eq!(store.texts(&pot, &[id]).unwrap(), vec![Some(expected.clone())]);
+            assert_eq!(
+                store.texts(&pot, &[id]).unwrap(),
+                vec![Some(expected.clone())]
+            );
         }
 
         // Newest row stays full (base_id IS NULL); older rows use reverse deltas.
@@ -2024,7 +2060,10 @@ mod tests {
 
     #[test]
     fn make_snippet_respects_token_boundaries_prefixes_and_windows() {
-        let filler: String = (0..35).map(|i| format!("filler{i}")).collect::<Vec<_>>().join(" ");
+        let filler: String = (0..35)
+            .map(|i| format!("filler{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         // Short token (< 4 chars) must not match inside "catalog" when "log" exists later.
         let body = format!("catalog {filler} exact log entry here");
         let snip = make_snippet(&body, "log");
@@ -2042,7 +2081,10 @@ mod tests {
         assert!(snip3.contains("résumé"), "got: {snip3}");
 
         // Match absent from body falls back to the first 24 tokens.
-        let body4 = (0..30).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let body4 = (0..30)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let snip4 = make_snippet(&body4, "absent");
         assert!(snip4.starts_with("word0 "), "got: {snip4}");
         assert!(snip4.ends_with("word23..."), "got: {snip4}");
@@ -2140,8 +2182,11 @@ mod tests {
                 [],
             )
             .unwrap();
-            conn.execute("INSERT INTO documents VALUES ('gone', NULL, 9, 10, NULL)", [])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO documents VALUES ('gone', NULL, 9, 10, NULL)",
+                [],
+            )
+            .unwrap();
             for (rev, body) in [(1u32, &v1), (2, &v2), (3, &v3)] {
                 conn.execute(
                     "INSERT INTO revisions VALUES ('guide', ?1, ?2)",
@@ -2172,10 +2217,16 @@ mod tests {
             )
             .unwrap();
             // Simulate higher deleted chunk_id / window_id values.
-            conn.execute("UPDATE sqlite_sequence SET seq = 90 WHERE name = 'chunks'", [])
-                .unwrap();
-            conn.execute("UPDATE sqlite_sequence SET seq = 250 WHERE name = 'windows'", [])
-                .unwrap();
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = 90 WHERE name = 'chunks'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = 250 WHERE name = 'windows'",
+                [],
+            )
+            .unwrap();
 
             let match_expr = build_fts5_match_expression("checkpoint alpha").unwrap();
             old_bm25 = rows(
@@ -2187,7 +2238,8 @@ mod tests {
             .unwrap();
             // Keep WAL active with an uncheckpointed write by opening a reader first?
             // Even without one, flush a second doc row in WAL mode via NO checkpoint.
-            conn.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+            conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
             conn.execute("UPDATE documents SET changed = 15 WHERE slug = 'guide'", [])
                 .unwrap();
         }
@@ -2200,7 +2252,10 @@ mod tests {
         // Calling again is idempotent (SQLite may create an empty WAL on open).
         upgrade_v4(dir.path()).unwrap();
         assert_eq!(fs::read(&marker).unwrap(), b"untouched");
-        assert_eq!(fs::metadata(sidecar_path(&db_path, "-wal")).map_or(0, |m| m.len()), 0);
+        assert_eq!(
+            fs::metadata(sidecar_path(&db_path, "-wal")).map_or(0, |m| m.len()),
+            0
+        );
 
         let store = SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
         for (rev, expected) in [(1u32, &v1), (2, &v2), (3, &v3)] {
@@ -2210,7 +2265,10 @@ mod tests {
                 seq: 0,
                 revision: Some(rev),
             };
-            assert_eq!(store.texts(&pot, &[id]).unwrap(), vec![Some(expected.clone())]);
+            assert_eq!(
+                store.texts(&pot, &[id]).unwrap(),
+                vec![Some(expected.clone())]
+            );
         }
 
         // Check sequences, purged, deleted highest, WAL-updated changed, and exact BM25.
