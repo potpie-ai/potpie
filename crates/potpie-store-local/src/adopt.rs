@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::db::{is_key, map_heed_err, TxnErr};
 use crate::resources::{run, SqliteResourceStore};
-use crate::{decode, encode, write_claim, IndexMoves, LmdbStore};
+use crate::{codec, decode, encode, write_claim, IndexMoves, LmdbStore};
 
 /// Everything that a graph store keeps of one pot, except what it can make
 /// again. Each list is in the order of its IDs.
@@ -111,7 +111,7 @@ impl LmdbStore {
             }
             for entity in &pot.entities {
                 db.entities
-                    .put(wtxn, entity.key.as_str(), &encode(entity)?)
+                    .put(wtxn, entity.key.as_str(), &codec::encode_entity(entity)?)
                     .map_err(TxnErr::from_heed)?;
             }
             let mut moves = IndexMoves::default();
@@ -180,10 +180,20 @@ impl LmdbStore {
         let mut pot = db.read_txn(|txn| {
             let plans: Vec<PlanRecord> = all(&db.plans, txn)?;
             let changes: Vec<MutationBatch> = all(&db.plan_changes, txn)?;
+            let entities = db.entities.iter(txn).map_err(map_heed_err)?;
+            let entities = entities.map(|item| {
+                let (key, bytes) = item.map_err(map_heed_err)?;
+                codec::decode_entity(key, bytes)
+            });
+            let claims = db.claims.iter(txn).map_err(map_heed_err)?;
+            let claims = claims.map(|item| {
+                let (_, bytes) = item.map_err(map_heed_err)?;
+                codec::decode_claim(&db.pot_id, bytes)
+            });
             Ok(WholePot {
                 revision: db.read_revision(txn)?,
-                entities: all(&db.entities, txn)?,
-                claims: all(&db.claims, txn)?,
+                entities: entities.collect::<Result<_, _>>()?,
+                claims: claims.collect::<Result<_, _>>()?,
                 receipts: all(&db.receipts, txn)?,
                 plans: plans.into_iter().zip(changes).collect(),
                 inbox: all(&db.inbox, txn)?,

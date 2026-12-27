@@ -30,6 +30,7 @@
 //! ```
 
 pub mod adopt;
+mod codec;
 pub mod db;
 pub mod resources;
 mod retrieval;
@@ -116,9 +117,7 @@ fn load_all_entities(
     let iter = db.entities.iter(txn).map_err(map_heed_err)?;
     for item in iter {
         let (k, bytes) = item.map_err(map_heed_err)?;
-        let ent: GraphEntity = serde_json::from_slice(bytes)
-            .map_err(|e| StoreError::Internal(format!("corrupt entity {k:?}: {e}")))?;
-        out.insert(k.to_string(), ent);
+        out.insert(k.to_string(), codec::decode_entity(k, bytes)?);
     }
     Ok(out)
 }
@@ -128,8 +127,7 @@ fn load_all_claims(db: &PotDb, txn: &RoTxn<'_>) -> Result<BTreeMap<String, Claim
     let iter = db.claims.iter(txn).map_err(map_heed_err)?;
     for item in iter {
         let (_ord, bytes) = item.map_err(map_heed_err)?;
-        let row: ClaimRow = serde_json::from_slice(bytes)
-            .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
+        let row = codec::decode_claim(&db.pot_id, bytes)?;
         out.insert(row.record_id.clone(), row);
     }
     Ok(out)
@@ -244,7 +242,8 @@ fn read_claim(
         return Ok(None);
     };
     let stored = db.claims.get(txn, &ordinal).map_err(map_heed_err)?;
-    stored.map(decode).transpose()
+    let claim = stored.map(|bytes| codec::decode_claim(&db.pot_id, bytes));
+    claim.transpose()
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
@@ -353,7 +352,7 @@ impl Broken {
         let mut broken = Self::default();
         for item in db.claims.iter(txn).map_err(map_heed_err)? {
             let (ordinal, bytes) = item.map_err(map_heed_err)?;
-            let claim: ClaimRow = decode(bytes)?;
+            let claim = codec::decode_claim(&db.pot_id, bytes)?;
             let words = QueryWords::new(&claim_text(&claim));
             let words = words.iter().map(|word| (Index::Word, Some(word)));
             for (index, key) in index_keys(&claim).into_iter().chain(words) {
@@ -563,7 +562,7 @@ fn write_claim(
     }
     match after {
         Some(after) => {
-            let bytes = encode(after)?;
+            let bytes = codec::encode_claim(&db.pot_id, after)?;
             if is_new {
                 db.claims
                     .put_with_flags(wtxn, PutFlags::APPEND, &ordinal, &bytes)
@@ -695,7 +694,7 @@ fn commit(
     for change in &delta.entities {
         match (&change.before, &change.after) {
             (_, Some(entity)) => {
-                let bytes = encode(entity)?;
+                let bytes = codec::encode_entity(entity)?;
                 db.entities
                     .put(wtxn, entity.key.as_str(), &bytes)
                     .map_err(TxnErr::from_heed)?;
@@ -1097,8 +1096,7 @@ fn visit_allowed(
 ) -> Result<(), StoreError> {
     for ord in allowed {
         if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
-            let row: ClaimRow = serde_json::from_slice(bytes)
-                .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
+            let row = codec::decode_claim(&db.pot_id, bytes)?;
             if filter.allows(row.interval) && reader.sees(&row.properties) {
                 visit(ord, row);
             }
@@ -1307,7 +1305,8 @@ fn pending(db: &PotDb, rtxn: &RoTxn<'_>, limit: usize) -> Result<Vec<Pending>, S
         .map(|mark| {
             let (ordinal, since) = mark.map_err(map_heed_err)?;
             let stored = db.claims.get(rtxn, &ordinal).map_err(map_heed_err)?;
-            let claim: Option<ClaimRow> = stored.map(decode).transpose()?;
+            let claim = stored.map(|bytes| codec::decode_claim(&db.pot_id, bytes));
+            let claim = claim.transpose()?;
             Ok(Pending {
                 ordinal,
                 since,
@@ -1610,7 +1609,8 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError>
 
 fn read_entity(db: &PotDb, rtxn: &RoTxn<'_>, key: &str) -> Result<Option<GraphEntity>, StoreError> {
     let bytes = lookup(&db.entities, rtxn, key)?;
-    bytes.map(decode).transpose()
+    let entity = bytes.map(|bytes| codec::decode_entity(key, bytes));
+    entity.transpose()
 }
 
 fn read_claims(
@@ -1621,7 +1621,7 @@ fn read_claims(
     let mut claims = Vec::with_capacity(ordinals.len() as usize);
     for ordinal in ordinals {
         if let Some(bytes) = db.claims.get(rtxn, &ordinal).map_err(map_heed_err)? {
-            claims.push(decode(bytes)?);
+            claims.push(codec::decode_claim(&db.pot_id, bytes)?);
         }
     }
     Ok(claims)
@@ -1689,7 +1689,7 @@ impl GraphInspection for LmdbStore {
                     if Overview::comes_last(key) != last {
                         continue;
                     }
-                    let entity: GraphEntity = decode(bytes)?;
+                    let entity = codec::decode_entity(key, bytes)?;
                     if !reader.sees(&entity.properties) {
                         continue;
                     }
@@ -1738,9 +1738,8 @@ impl GraphAnalytics for LmdbStore {
         db.read_txn(|rtxn| {
             let entities = db.entities.iter(rtxn).map_err(map_heed_err)?;
             let labels = entities.map(|item| {
-                let (_, bytes) = item.map_err(map_heed_err)?;
-                let entity: GraphEntity = decode(bytes)?;
-                Ok((entity.key, entity.labels))
+                let (key, bytes) = item.map_err(map_heed_err)?;
+                codec::entity_labels(key, bytes)
             });
             labels.collect()
         })
@@ -1774,7 +1773,7 @@ impl GraphAnalytics for LmdbStore {
                 let mut counts = ClaimCounter::default();
                 for item in claims {
                     let (_, bytes) = item.map_err(map_heed_err)?;
-                    let claim: ClaimRow = decode(bytes)?;
+                    let claim = codec::decode_claim(&db.pot_id, bytes)?;
                     if reader.sees(&claim.properties) {
                         counts.observe(&claim);
                     }
@@ -1782,9 +1781,8 @@ impl GraphAnalytics for LmdbStore {
                 return Ok(counts.finish());
             }
             ClaimSummary::of(claims.map(|item| {
-                let (ordinal, bytes) = item.map_err(map_heed_err)?;
-                serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))
+                let (_, bytes) = item.map_err(map_heed_err)?;
+                codec::claim_facts(bytes)
             }))
         })
     }
@@ -1808,14 +1806,20 @@ impl GraphAnalytics for LmdbStore {
             let mut by_label: BTreeMap<String, usize> = BTreeMap::new();
             let mut entity_count = 0usize;
             for item in db.entities.iter(rtxn).map_err(map_heed_err)? {
-                let (_, bytes) = item.map_err(map_heed_err)?;
-                let ent: GraphEntity = serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                if !reader.sees(&ent.properties) {
-                    continue;
-                }
+                let (key, bytes) = item.map_err(map_heed_err)?;
+                // Whoever sees the whole pot needs only the labels.
+                let labels = match reader.allowed {
+                    None => codec::entity_labels(key, bytes)?.1,
+                    Some(_) => {
+                        let entity = codec::decode_entity(key, bytes)?;
+                        if !reader.sees(&entity.properties) {
+                            continue;
+                        }
+                        entity.labels
+                    }
+                };
                 entity_count += 1;
-                for lbl in ent.labels {
+                for lbl in labels {
                     *by_label.entry(lbl.spec().name.to_string()).or_insert(0) += 1;
                 }
             }
@@ -1867,7 +1871,7 @@ fn snapshot_entities<'a>(
     let entities = db.entities.iter(txn).map_err(map_heed_err)?;
     Ok(entities.map(|item| {
         let (key, bytes) = item.map_err(map_heed_err)?;
-        let mut e: GraphEntity = decode(bytes)?;
+        let mut e = codec::decode_entity(key, bytes)?;
         if e.key.as_str() != key {
             return Err(StoreError::Internal(format!("wrong entity at {key:?}")));
         }
@@ -1896,7 +1900,7 @@ fn snapshot_claims<'a>(
     let rows = ids.iter(txn).map_err(map_heed_err)?.map(move |item| {
         let (id, ordinal) = item.map_err(map_heed_err)?;
         let bytes = db.claims.get(txn, &ordinal).map_err(map_heed_err)?;
-        let c: ClaimRow = decode(bytes.ok_or_else(broken)?)?;
+        let c = codec::decode_claim(&db.pot_id, bytes.ok_or_else(broken)?)?;
         if c.record_id != id {
             return Err(broken());
         }

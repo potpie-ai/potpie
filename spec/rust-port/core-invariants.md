@@ -313,6 +313,14 @@ A vector has the ordinal of its claim in LMDB, which no other claim ever gets. A
 - **MAP-3 (Claim Ends):** `claim_ends` lists every claim that has an end, in the order of the ends, with its start. The transaction that writes a claim moves its entry. A question at a moment reads only the ends after it, and finds the claims that CLM-9 allows. If that takes longer than to read the claims it asks about, it reads those. The mark `ends_revision` equals the revision of the pot while the table is complete. A build that does not know the table moves the revision and not the mark. From then on every question reads the claims, until a process opens the pot again and makes the table from them. If a claim cannot be read then, the pot still opens, and its questions go on reading the claims.
 - **MAP-4 (Exact Retrieval):** LMDB keeps the starts, service memberships and ranking fields of claims in the same transaction as the claims. They are derived indexes, not part of a snapshot or an upgrade. Only a complete set at the revision of the read can answer a question. An older writer leaves the mark behind. The first exact read that needs the indexes after opening a pot can rebuild them together from the claims. A stale or unfinished set cannot replace a full read.
 
+### Stored rows
+
+A claim and an entity are stored as binary records (`potpie_store_local::codec`). A record is about an eighth of the JSON of its row, and its first bytes answer what a filter or a count asks.
+
+- **ROW-1 (Two Kinds):** The first byte of a stored row says what it is. A row that a build before format 5 wrote is JSON and starts with `{`. A read accepts both in one table. A write stores a record.
+- **ROW-2 (Exact):** A record reads back as the row that was written, down to the bytes of its JSON. A property is left out only after a comparison with what the read makes from the fields. A property that says the same in another way stays in the record.
+- **ROW-3 (Codes Never Move):** Records hold places in lists of well-known names, of truth classes, evidence strengths, entity labels and repeated properties. These lists only grow at their end. The same holds for the texts that a read makes from the fields. A change that gives a stored byte another meaning needs a new tag.
+
 ### What a write costs
 
 A commit syncs LMDB once, and its drain syncs the vector files once and LMDB once more. A commit writes each bitmap that it changes once, however many claims it has. On the development machine, with the hash embedder and strict durability:

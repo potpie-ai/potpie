@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{is_key, map_heed_err, read_bitmap, read_time_key, time_key, PotDb, TxnErr};
 use crate::vector::PotVectors;
-use crate::{allowed_claims, decode, incident, matching_names, Index, IndexMoves};
+use crate::{allowed_claims, codec, incident, matching_names, Index, IndexMoves};
 
 // All formats share one mark. Replacing the tables at the same revision
 // must invalidate readers of the previous format too.
@@ -195,7 +195,7 @@ impl PotDb {
             .get(txn, &id)
             .map_err(map_heed_err)?
             .ok_or_else(|| StoreError::Internal(format!("missing claim {id}")))?;
-        decode(bytes)
+        codec::decode_claim(&self.pot_id, bytes)
     }
 
     fn rank<'a>(&self, txn: &'a RoTxn<'_>, id: u32) -> Result<Rank<'a>, StoreError> {

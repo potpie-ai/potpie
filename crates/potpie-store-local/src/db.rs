@@ -14,8 +14,10 @@ use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoRange, RoTxn, Rw
 use potpie_core::claims::{ClaimInterval, UtcMicros};
 use potpie_core::identity::pot_dir_name;
 use potpie_core::journal::{JournalLimits, JournalState};
-use potpie_store::{ClaimFacts, DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
+use potpie_store::{DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
 use roaring::RoaringBitmap;
+
+use crate::codec;
 
 /// Named database capacity for one LMDB environment.
 pub const MAX_NAMED_DBS: u32 = 25;
@@ -663,9 +665,8 @@ pub fn read_end(key: &[u8], start: i64) -> Result<(u32, ClaimInterval), StoreErr
 
 /// The times of a stored claim.
 pub fn read_interval(ordinal: u32, bytes: &[u8]) -> Result<ClaimInterval, StoreError> {
-    let claim: ClaimFacts<'_> = serde_json::from_slice(bytes)
-        .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))?;
-    Ok(claim.interval)
+    codec::claim_interval(bytes)
+        .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))
 }
 
 /// LMDB refuses an empty key and a longer one, so none is stored.
