@@ -156,11 +156,34 @@ impl CodeScope {
             && self.paths.is_empty())
     }
 
+    /// The canonical names used by a service-only request.
+    pub fn into_services(self) -> Vec<String> {
+        self.services
+    }
+
+    /// The services for which `fit` would accept this claim, and the overlap
+    /// for any one of them. An empty list means a rule for every service.
+    pub fn service_membership(claim: &ClaimRow) -> Option<(Vec<String>, f64)> {
+        let stated = Self::of(claim);
+        let service = if stated.services.is_empty() {
+            Kind::Asked
+        } else {
+            Kind::Agreed
+        };
+        let fit = Self::default().overlap(&stated, claim.predicate == POLICY, service)?;
+        Some((stated.services, fit))
+    }
+
     /// How well `claim` fits what this request asks about, or nothing if it
     /// does not hold there.
     pub fn fit(&self, claim: &ClaimRow) -> Option<f64> {
         let is_rule = claim.predicate == POLICY;
         let stated = Self::of(claim);
+        let service = compare(&self.services, &stated.services, String::eq);
+        self.overlap(&stated, is_rule, service)
+    }
+
+    fn overlap(&self, stated: &Self, is_rule: bool, service: Kind) -> Option<f64> {
         let equal = |a: &String, b: &String| a == b;
         if is_rule {
             let audience = |a: &String, b: &String| a == b || a == "global" || b == "global";
@@ -178,7 +201,7 @@ impl CodeScope {
                 &stated.repositories,
                 RepositoryIdentity::agrees,
             ),
-            compare(&self.services, &stated.services, equal),
+            service,
             compare(&self.projects, &stated.projects, equal),
         ];
         let details = [

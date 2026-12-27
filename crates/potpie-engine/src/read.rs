@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::document::ResourceId;
 use potpie_core::identity::{short_entity_key, short_name};
-use potpie_core::include::{confidence, coverage, Include, Intent, Reads};
+use potpie_core::include::{confidence, coverage, is_knowledge, Include, Intent, Reads};
 use potpie_core::ontology::EvidenceStrength;
 use potpie_core::protocol::requests::{ReadRequest, ResolveRequest, SearchRequest};
 use potpie_core::protocol::results::{
@@ -24,13 +24,14 @@ use potpie_core::ranking::{
 use potpie_core::redaction::redact;
 use potpie_core::scope::CodeScope;
 use potpie_core::search::QueryWords;
-use potpie_store::{claim_text, ClaimPaths, ClaimQueryFilter, PotId, ResourceHit};
+use potpie_store::{
+    claim_text, ClaimPage, ClaimPaths, ClaimQueryFilter, ExactLookup, Near, PotId, ResourceHit,
+};
 use serde_json::{json, Value};
 
 use crate::engine::{now_utc_micros, MAX_ANSWER_BYTES};
 use crate::journal::size;
 
-const KNOWLEDGE_SUBGRAPH: &str = "knowledge";
 /// How slowly the score of a passage falls with its place among the hits.
 const RANK_DECAY: f64 = 10.0;
 /// How far a walk through the infrastructure goes (VW-6).
@@ -185,12 +186,7 @@ impl Question {
         names(&self.scope, "doc").next()
     }
 
-    /// Only a standalone, text-free topology read can narrow the graph before
-    /// ranking. Other families and the nearest 500 can need unrelated rows.
-    pub fn paths(&self) -> Option<ClaimPaths> {
-        if !self.query.trim().is_empty() || self.families != [Include::InfraTopology] {
-            return None;
-        }
+    fn paths(&self) -> Option<ClaimPaths> {
         let roots = anchors(&self.scope, Include::InfraTopology);
         let environment = names(&self.scope, "environment")
             .next()
@@ -205,8 +201,16 @@ impl Question {
         })
     }
 
-    /// Whether only the whole of a claim shows if it fits (RET-5).
-    pub fn needs_every_claim(&self) -> bool {
+    /// Only a standalone, text-free topology read can use a walk alone.
+    pub fn walk_only(&self) -> Option<ClaimPaths> {
+        if self.query.trim().is_empty() && self.families == [Include::InfraTopology] {
+            return self.paths();
+        }
+        None
+    }
+
+    /// Whether a shortlist could change the answer (RET-5).
+    pub fn needs_exact_read(&self) -> bool {
         self.query.trim().is_empty()
             || !self.scope.is_empty()
             || !self.source_refs.is_empty()
@@ -214,6 +218,38 @@ impl Question {
             || self.as_of.is_some()
             || self.since.is_some()
             || self.until.is_some()
+    }
+
+    /// The exact index covers service-only scopes and standing questions.
+    /// A blank or malformed service can have different meanings per family.
+    pub fn exact_lookup<'a>(&'a self, near: Option<Near<'a>>) -> Option<ExactLookup<'a>> {
+        if self.max_items == 0
+            || self.include_invalidated
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.min_similarity.is_some()
+            || !self.source_refs.is_empty()
+            || self
+                .scope
+                .keys()
+                .any(|k| !matches!(k.as_str(), "service" | "services"))
+        {
+            return None;
+        }
+        let services = code_scope(&self.scope, Include::Decisions).into_services();
+        if services.is_empty() && (!self.scope.is_empty() || !self.query.trim().is_empty()) {
+            return None;
+        }
+        Some(ExactLookup {
+            families: &self.families,
+            open: self.is_open,
+            services,
+            topology: self.paths(),
+            query: self.query.trim(),
+            near,
+            freshness: self.freshness,
+            limit: self.max_items,
+        })
     }
 
     /// The moment that the question is about.
@@ -310,10 +346,7 @@ impl Question {
             Reads::Claims(predicates) => predicates.contains(&claim.predicate.as_str()),
             Reads::Documents | Reads::Code => false,
         };
-        let about_documents = claim
-            .subgraph
-            .as_deref()
-            .is_some_and(|name| name.trim().eq_ignore_ascii_case(KNOWLEDGE_SUBGRAPH));
+        let about_documents = claim.subgraph.as_deref().is_some_and(is_knowledge);
         let start = claim.interval.valid_at;
         let in_window = family != Include::Timeline
             || (self.since.is_none_or(|since| start >= Some(since))
@@ -323,7 +356,7 @@ impl Question {
         of_family
             && in_window
             && self.in_environment(family, claim)
-            && (!about_documents || matches!(family, Include::Docs | Include::RawGraph))
+            && (!about_documents || family.reads_knowledge())
     }
 
     fn is_cited(&self, claim: &ClaimRow) -> bool {
@@ -419,6 +452,8 @@ pub(crate) struct Pool {
     pub unread: usize,
     /// How many claims of the pot wait for their vectors.
     pub pending: usize,
+    /// Exact pages already ranked by the store (RET-5).
+    pub pages: BTreeMap<Include, ClaimPage>,
 }
 
 /// The metadata that says where a limit cut an answer.
@@ -517,28 +552,40 @@ pub(crate) fn answer(
     let mut readers = JsonMap::new();
     for &family in &question.families {
         let is_bounded = pool.unread > 0 && !matches!(family.reads(), Reads::Documents);
-        let (found, pool, unit) = match family.reads() {
-            Reads::Claims(_) | Reads::AllClaims => {
-                let read = question.select(family, claims);
-                let pool = read.len();
-                (
-                    rank_claims(read, &similarity, &words, &context),
-                    pool,
-                    "claims",
-                )
+        let page = pool.pages.get(&family);
+        let (found, pool, unit) = if let Some(page) = page {
+            let found = page.best.iter().map(|hit| Found {
+                key: hit.claim.claim_key.clone(),
+                has_words: hit.has_words,
+                score: hit.score,
+                parts: hit.breakdown,
+                source: Source::Claim(&hit.claim),
+            });
+            (found.collect(), page.matches, "claims")
+        } else {
+            match family.reads() {
+                Reads::Claims(_) | Reads::AllClaims => {
+                    let read = question.select(family, claims);
+                    let pool = read.len();
+                    (
+                        rank_claims(read, &similarity, &words, &context),
+                        pool,
+                        "claims",
+                    )
+                }
+                Reads::Documents => (
+                    rank_passages(passages, &words, &context),
+                    passages.len(),
+                    "reader_candidates",
+                ),
+                Reads::Code => (Vec::new(), 0, "reader_candidates"),
             }
-            Reads::Documents => (
-                rank_passages(passages, &words, &context),
-                passages.len(),
-                "reader_candidates",
-            ),
-            Reads::Code => (Vec::new(), 0, "reader_candidates"),
         };
         let kept = match budget {
             0 => found.len(),
             budget => found.len().min(budget),
         };
-        let omitted = found.len() - kept;
+        let omitted = page.map_or(found.len(), |page| page.distinct) - kept;
         let status = coverage(kept, budget);
         statuses.push(status);
         reports.push(CoverageReport {

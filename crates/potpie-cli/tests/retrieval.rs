@@ -1,5 +1,4 @@
-//! What a large pot answers when it reads only some of its claims (`RET-4`),
-//! compared with an engine that reads all of them.
+//! Bounded and exact search on the local stores (`RET-4`, `RET-5`).
 
 use std::sync::Arc;
 
@@ -49,9 +48,9 @@ fn fact(number: usize) -> String {
     format!("ticket{number}: the {thing} {trouble} {place}")
 }
 
-fn claims() -> MutationBatch {
+fn claims(count: usize) -> MutationBatch {
     let mut batch = MutationBatch::default();
-    for number in 0..CLAIMS {
+    for number in 0..count {
         let (service, team) = (
             format!("service:s{number}"),
             format!("team:t{}", number % 50),
@@ -79,12 +78,12 @@ fn claims() -> MutationBatch {
     batch
 }
 
-fn filled(stores: Stores) -> ScopedPot {
+fn filled(stores: Stores, claims: MutationBatch) -> ScopedPot {
     let engine = Engine::new(stores);
     let pot = PotId::from("pot");
     let graph = &engine.stores().graph;
     let revision = graph.current_version(&pot).unwrap();
-    let batch = PreparedMutation::from_batch(Some(MutationId::from("all")), claims());
+    let batch = PreparedMutation::from_batch(Some(MutationId::from("all")), claims);
     graph
         .compare_and_apply(&pot, revision, &batch, None)
         .unwrap();
@@ -93,9 +92,8 @@ fn filled(stores: Stores) -> ScopedPot {
     engine.pot(pot, "test")
 }
 
-fn search(pot: &ScopedPot, query: &str, max_items: usize) -> Value {
-    let payload = json!({ "query": query, "max_items": max_items }).to_string();
-    let payload = decode_payload(Operation::Search, &payload).unwrap();
+fn search(pot: &ScopedPot, request: &Value) -> Value {
+    let payload = decode_payload(Operation::Search, &request.to_string()).unwrap();
     serde_json::to_value(pot.execute(payload).unwrap()).unwrap()
 }
 
@@ -106,20 +104,50 @@ fn keys(answer: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// RET-5: the 500th closer claim in another service displaces the only
+/// in-scope vector. The claim still competes with the unmeasured score.
+#[test]
+fn the_similarity_limit_precedes_the_service_filter() {
+    let request = json!({"query": "billing queue", "scope": {"service": "s0"}});
+    for outside in [499, 500] {
+        let home = tempfile::TempDir::new().unwrap();
+        let embedder = ConfigurableEmbedder::local_hash();
+        let stores = open_stores(home.path(), Default::default(), Some(embedder)).unwrap();
+        let mut batch = claims(outside + 1);
+        for (i, edge) in batch.edge_upserts.iter_mut().enumerate() {
+            let text = if i == 0 { "billing " } else { "billing queue " };
+            edge.properties
+                .insert("fact".into(), json!(text.repeat(16)));
+        }
+        let answer = search(&filled(stores, batch), &request);
+        assert_eq!(keys(&answer), ["claim:service:s0"]);
+        let score = answer["items"][0]["breakdown"]["semantic_similarity"]
+            .as_f64()
+            .unwrap();
+        if outside == 499 {
+            assert!(score > 0.5);
+        } else {
+            assert_eq!(score, 0.5);
+        }
+    }
+}
+
 #[test]
 fn a_bounded_search_finds_what_a_whole_one_finds() {
     let embedder = ConfigurableEmbedder::local_hash;
     let home = tempfile::TempDir::new().unwrap();
     let options = LocalStoreOptions::default();
-    let bounded = filled(open_stores(home.path(), options, Some(embedder())).unwrap());
-    let whole = filled(Stores {
+    let local = open_stores(home.path(), options, Some(embedder())).unwrap();
+    let bounded = filled(local, claims(CLAIMS));
+    let memory = Stores {
         graph: Arc::new(MemoryGraphStore::new()),
         plans: Arc::new(MemoryPlanStore::new()),
         embedder: Some(Arc::new(embedder())),
         inbox: None,
         resources: None,
         profile: "memory",
-    });
+    };
+    let whole = filled(memory, claims(CLAIMS));
 
     let mut queries: Vec<String> = (0..10).map(|n| format!("ticket{}", n * 397)).collect();
     for number in 0..10 {
@@ -129,7 +157,8 @@ fn a_bounded_search_finds_what_a_whole_one_finds() {
     }
     let (mut found, mut wanted) = (0, 0);
     for query in &queries {
-        let (some, all) = (search(&bounded, query, 5), search(&whole, query, 5));
+        let request = json!({"query": query, "max_items": 5});
+        let (some, all) = (search(&bounded, &request), search(&whole, &request));
         let unread = some["metadata"]["claims_not_read"].as_u64().unwrap();
         assert!(unread > 3_000, "{query}: {unread}");
         assert_eq!(

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use heed::byteorder::BE;
-use heed::types::{Bytes, Str, I64, U32, U64};
+use heed::types::{Bytes, Str, Unit, I64, U32, U64};
 use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoRange, RoTxn, RwTxn, WithoutTls};
 use potpie_core::claims::{ClaimInterval, UtcMicros};
 use potpie_core::identity::pot_dir_name;
@@ -18,7 +18,7 @@ use potpie_store::{ClaimFacts, DurabilityMode, LocalStoreOptions, PotId, Revisio
 use roaring::RoaringBitmap;
 
 /// Named database capacity for one LMDB environment.
-pub const MAX_NAMED_DBS: u32 = 22;
+pub const MAX_NAMED_DBS: u32 = 25;
 /// How many reads all processes together can have open on one pot. LMDB allows
 /// 126 by default, and the engine runs two for each core. The process that opens
 /// a pot first sets the size for all that join it.
@@ -138,6 +138,11 @@ pub struct PotDb {
     /// The start of each claim that has an end, under [`end_entry`]'s key. It is
     /// only as good as [`PotDb::has_every_end`] says (`MAP-3`).
     pub claim_ends: Database<Bytes, I64<BE>>,
+    /// Secondary indexes for exact questions (`MAP-4`).
+    pub(crate) claim_starts: Database<Bytes, Unit>,
+    pub(crate) idx_service: Database<Str, Bytes>,
+    pub(crate) claim_ranks: Database<U32<BE>, Bytes>,
+    pub(crate) retrieval_checked: OnceLock<()>,
     /// What an upgrade read from a Python release and could not put anywhere
     /// else, as JSON under `<kind>/<id>` (`UPG-14`). Only an upgrade writes it.
     pub legacy: Database<Str, Bytes>,
@@ -246,14 +251,18 @@ impl PotDb {
             .create_database(&mut wtxn, Some("claim_pending"))
             .map_err(map_heed_err)?;
         wtxn.commit().map_err(map_heed_err)?;
-        // An older build made the pots that lack this table, and one of them can
-        // have a full map.
-        let (claim_ends, legacy) = loop {
+        // An older build can leave a pot without these tables and a full map.
+        let (claim_ends, claim_starts, idx_service, claim_ranks, legacy) = loop {
             let made = env.write_txn().and_then(|mut wtxn| {
-                let ends = env.create_database(&mut wtxn, Some("claim_ends"))?;
-                let legacy = env.create_database(&mut wtxn, Some("legacy"))?;
+                let tables = (
+                    env.create_database(&mut wtxn, Some("claim_ends"))?,
+                    env.create_database(&mut wtxn, Some("claim_starts"))?,
+                    env.create_database(&mut wtxn, Some("idx_service"))?,
+                    env.create_database(&mut wtxn, Some("claim_ranks"))?,
+                    env.create_database(&mut wtxn, Some("legacy"))?,
+                );
                 wtxn.commit()?;
-                Ok((ends, legacy))
+                Ok(tables)
             });
             let size = match made {
                 Err(heed::Error::Mdb(MdbError::MapFull)) => env.info().map_size * 2,
@@ -290,6 +299,10 @@ impl PotDb {
             idx_word,
             claim_pending,
             claim_ends,
+            claim_starts,
+            idx_service,
+            claim_ranks,
+            retrieval_checked: OnceLock::new(),
             legacy,
             bitmap_cache: RwLock::new(HotBitmapCache::default()),
             write_epoch: AtomicU64::new(1),
@@ -299,6 +312,11 @@ impl PotDb {
         // A pot with a claim that cannot be read, or on a full disk, still opens.
         // Its questions then read the claims themselves.
         let _ = db.complete_ends();
+        // Start new pots indexed. Don't charge every daemon startup for
+        // decoding every claim of every older pot.
+        if db.read_txn(|txn| db.claims.is_empty(txn).map_err(map_heed_err))? {
+            db.prepare_retrieval();
+        }
         Ok(db)
     }
 
@@ -350,7 +368,7 @@ impl PotDb {
         txn: &'txn RoTxn<'_>,
         at: UtcMicros,
     ) -> Result<RoRange<'txn, Bytes, I64<BE>>, StoreError> {
-        let last = end_key(at, u32::MAX);
+        let last = time_key(at, u32::MAX);
         let after = (Bound::Excluded(&last[..]), Bound::Unbounded);
         self.claim_ends.range(txn, &after).map_err(map_heed_err)
     }
@@ -491,13 +509,17 @@ impl PotDb {
     /// Sets the graph version in the current write.
     pub fn write_revision(&self, wtxn: &mut RwTxn<'_>, rev: Revision) -> Result<(), TxnErr> {
         let had_every_end = self.has_every_end(wtxn)?;
+        let indexed = self.has_retrieval(wtxn)?;
         self.meta
             .put(wtxn, "revision", &rev.0.to_le_bytes())
             .map_err(TxnErr::from_heed)?;
-        match had_every_end {
-            true => self.mark_every_end(wtxn),
-            false => Ok(()),
+        if had_every_end {
+            self.mark_every_end(wtxn)?;
         }
+        if indexed {
+            self.mark_retrieval(wtxn)?;
+        }
+        Ok(())
     }
 
     /// Allocates a prefixed identifier within this transaction.
@@ -601,34 +623,42 @@ pub fn map_heed_err(err: heed::Error) -> StoreError {
     StoreError::Internal(format!("LMDB error: {err}"))
 }
 
-/// Sorts by the end, and then by the claim.
-type EndKey = [u8; 12];
+/// Sorts by the time, and then by the claim.
+type TimeKey = [u8; 12];
 
-fn end_key(end: UtcMicros, ordinal: u32) -> EndKey {
+pub(crate) fn time_key(at: UtcMicros, ordinal: u32) -> TimeKey {
     let mut key = [0; 12];
     // With the sign bit flipped, the bytes are in the order of the times.
-    key[..8].copy_from_slice(&(end.0 ^ i64::MIN).to_be_bytes());
+    key[..8].copy_from_slice(&(at.0 ^ i64::MIN).to_be_bytes());
     key[8..].copy_from_slice(&ordinal.to_be_bytes());
     key
 }
 
 /// The entry of a claim in `claim_ends`. No start is the same as the first one.
-pub fn end_entry(interval: ClaimInterval, ordinal: u32) -> Option<(EndKey, i64)> {
+pub fn end_entry(interval: ClaimInterval, ordinal: u32) -> Option<(TimeKey, i64)> {
     let start = interval.valid_at.map_or(i64::MIN, |start| start.0);
-    Some((end_key(interval.end()?, ordinal), start))
+    Some((time_key(interval.end()?, ordinal), start))
+}
+
+pub(crate) fn read_time_key(key: &[u8]) -> Result<(u32, UtcMicros), StoreError> {
+    let parts = key.split_first_chunk::<8>();
+    let parts = parts.and_then(|(time, ordinal)| Some((time, ordinal.try_into().ok()?)));
+    let (time, ordinal) = parts.ok_or_else(|| StoreError::Internal("corrupt claim time".into()))?;
+    Ok((
+        u32::from_be_bytes(ordinal),
+        UtcMicros(i64::from_be_bytes(*time) ^ i64::MIN),
+    ))
 }
 
 /// The claim of an entry, and an interval that holds when the claim does.
 pub fn read_end(key: &[u8], start: i64) -> Result<(u32, ClaimInterval), StoreError> {
-    let parts = key.split_first_chunk::<8>();
-    let parts = parts.and_then(|(end, ordinal)| Some((end, ordinal.try_into().ok()?)));
-    let (end, ordinal) = parts.ok_or_else(|| StoreError::Internal("corrupt claim end".into()))?;
+    let (ordinal, end) = read_time_key(key)?;
     let interval = ClaimInterval {
         valid_at: Some(UtcMicros(start)),
-        invalid_at: Some(UtcMicros(i64::from_be_bytes(*end) ^ i64::MIN)),
+        invalid_at: Some(end),
         valid_until: None,
     };
-    Ok((u32::from_be_bytes(ordinal), interval))
+    Ok((ordinal, interval))
 }
 
 /// The times of a stored claim.

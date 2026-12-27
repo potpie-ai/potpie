@@ -277,6 +277,53 @@ fn no_answer_tells_a_restricted_reader_about_a_hidden_source() {
     }
 }
 
+/// RET-5 and VIS-2: a service reaches the second hop, but never through
+/// another source's hidden link. The pool counts matches before the limit.
+#[test]
+fn a_service_page_counts_only_reachable_visible_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+    let engine = engine_on(Arc::new(store));
+    let all = from(&engine, 1);
+    let reader = restricted(&engine, 1);
+    write(&all, link("service:web", "service:cache", &[]));
+    write(
+        &from(&engine, 2),
+        link("service:cache", "service:secret", &[]),
+    );
+    write(&all, link("service:secret", "service:worker", &[]));
+
+    let request = json!({"query":"secret", "scope":{"service":"web"}, "max_items":1});
+    let result = get(&all, "search", request.clone());
+    let counts = &result["metadata"]["readers"]["infra_topology"];
+    assert_eq!(counts["candidate_pool"], 2);
+    assert_eq!(counts["ranking_omitted"], 1);
+    assert_eq!(
+        result["items"][0]["payload"]["object_key"],
+        "service:secret"
+    );
+    let visible = get(&reader, "search", request);
+    assert_eq!(
+        visible["metadata"]["readers"]["infra_topology"]["candidate_pool"],
+        1
+    );
+    assert_eq!(
+        visible["items"][0]["payload"]["object_key"],
+        "service:cache"
+    );
+
+    let missing = get(
+        &all,
+        "resolve",
+        json!({"task":"web", "scope":{"service":"absent"}}),
+    );
+    assert_eq!(missing["metadata"]["match_status"], "no_matches");
+    let standing = get(&all, "resolve", json!({"max_items":1}));
+    let counts = &standing["metadata"]["readers"]["infra_topology"];
+    assert_eq!(counts["candidate_pool"], 3);
+    assert_eq!(counts["ranking_omitted"], 2);
+}
+
 #[test]
 fn quality_counts_every_visible_claim_but_samples_current_ones_separately() {
     let dir = tempfile::tempdir().unwrap();

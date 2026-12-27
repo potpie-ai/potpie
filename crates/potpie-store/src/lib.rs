@@ -50,6 +50,7 @@ use potpie_core::document::{self, DocumentError, Imported, Manifest, ResourceId,
 use potpie_core::fts::{split_embedding_windows, EMBED_WINDOW_CHARS, EMBED_WINDOW_OVERLAP_CHARS};
 use potpie_core::inbox::refuse_change;
 pub use potpie_core::inbox::{InboxRefusal, InboxStatus};
+use potpie_core::include::Include;
 use potpie_core::inspection::{Drawn, Overview, Walk};
 use potpie_core::journal::{
     AccessLevel, CommitHeader, JournalError, JournalState, ResourceGuard, RestorePlan,
@@ -57,6 +58,7 @@ use potpie_core::journal::{
 };
 use potpie_core::mutations::{batch_fingerprint, MutationBatch, MutationRisk};
 use potpie_core::ontology::EntityLabel;
+use potpie_core::ranking::{FreshnessPreference, ScoreBreakdown};
 use potpie_core::search::QueryWords;
 use potpie_core::snapshot::SnapshotV2;
 use potpie_core::visibility::{Allowed, Origin};
@@ -1043,6 +1045,33 @@ impl Candidates {
     }
 }
 
+/// An exact read of active claims (RET-5). A service scope has both canonical
+/// names for code and literal starting keys for the topology walk.
+pub struct ExactLookup<'a> {
+    pub families: &'a [Include],
+    pub open: bool,
+    pub services: Vec<String>,
+    pub topology: Option<ClaimPaths>,
+    pub query: &'a str,
+    pub near: Option<Near<'a>>,
+    pub freshness: FreshnessPreference,
+    pub limit: usize,
+}
+
+/// Before applying the shared page budget or merging overlapping families.
+pub struct ClaimPage {
+    pub matches: usize,
+    pub distinct: usize,
+    pub best: Vec<RankedClaim>,
+}
+
+pub struct RankedClaim {
+    pub claim: ClaimRow,
+    pub score: f64,
+    pub breakdown: ScoreBreakdown,
+    pub has_words: bool,
+}
+
 /// The vectors of a pot's claims (`IDX-1` to `IDX-8`).
 ///
 /// A write marks what it changes as pending in its own transaction, so a store
@@ -1102,6 +1131,17 @@ pub trait ClaimIndex: Send + Sync {
         filter: &ClaimQueryFilter,
         lookup: &Lookup<'_>,
     ) -> Result<Candidates, StoreError>;
+
+    /// Return an exact page per claim family, or `None` to rank full rows in
+    /// the engine. The vector cutoff applies to the filter, before the scope.
+    fn exact_pages(
+        &self,
+        _reader: &Reader,
+        _filter: &ClaimQueryFilter,
+        _lookup: &ExactLookup<'_>,
+    ) -> Result<Option<BTreeMap<Include, ClaimPage>>, StoreError> {
+        Ok(None)
+    }
 }
 
 /// The text that the vector of a claim is made from.

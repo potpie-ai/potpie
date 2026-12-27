@@ -199,10 +199,11 @@ pub struct PotVectors {
     map: OnceLock<Mmap>,
     is_changed: bool,
     durability: DurabilityMode,
+    memory_budget_mb: Option<usize>,
 }
 
 impl PotVectors {
-    fn open(dir: &Path, durability: DurabilityMode) -> Result<Self, StoreError> {
+    fn open(dir: &Path, options: LocalStoreOptions) -> Result<Self, StoreError> {
         fs::create_dir_all(dir).map_err(io_error("create"))?;
         let open = |name: &str| {
             let mut options = OpenOptions::new();
@@ -223,7 +224,8 @@ impl PotVectors {
             turn: Arc::new(open("vectors.turn")?),
             map: OnceLock::new(),
             is_changed: false,
-            durability,
+            durability: options.durability,
+            memory_budget_mb: options.memory_budget_mb,
         })
     }
 
@@ -388,13 +390,14 @@ impl PotVectors {
         Ok(())
     }
 
-    fn search(
+    pub(super) fn search(
         &self,
+        embedder_id: &str,
         query: &[f32],
         candidates: &RoaringBitmap,
         k: usize,
-        memory_budget_mb: Option<usize>,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
+        self.check(embedder_id, query.len())?;
         if k == 0 || candidates.is_empty() || self.slot_of.is_empty() {
             return Ok(Vec::new());
         }
@@ -430,7 +433,9 @@ impl PotVectors {
         let dims = query.len();
         let (unit, quantized) = normalize_and_quantize_sq8(query);
         let size = u64::from(self.slots) * dims as u64;
-        let stream = memory_budget_mb.is_some_and(|budget| size > budget as u64 * 1024 * 1024);
+        let stream = self
+            .memory_budget_mb
+            .is_some_and(|budget| size > budget as u64 * 1024 * 1024);
         let mut coarse: Vec<(u32, u32, i32)> = if stream {
             self.scan_chunks(&quantized, &found)?
         } else {
@@ -542,7 +547,7 @@ impl VectorFiles {
             open.remove(&key);
         }
         let dir = self.root.join(pot_dir_name(pot_id.as_str()));
-        let pot = PotVectors::open(&dir, self.options.durability)?;
+        let pot = PotVectors::open(&dir, self.options)?;
         let handle = Arc::new(Handle {
             entry: Mutex::new(0),
             files: RwLock::new(pot),
@@ -575,7 +580,7 @@ impl VectorFiles {
         changed
     }
 
-    fn read<T>(
+    pub(super) fn read<T>(
         &self,
         pot_id: &PotId,
         read: impl FnOnce(&PotVectors) -> Result<T, StoreError>,
@@ -624,10 +629,7 @@ impl VectorFiles {
         candidates: &RoaringBitmap,
         k: usize,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
-        self.read(pot_id, |pot| {
-            pot.check(embedder_id, query.len())?;
-            pot.search(query, candidates, k, self.options.memory_budget_mb)
-        })
+        self.read(pot_id, |pot| pot.search(embedder_id, query, candidates, k))
     }
 
     /// Syncs what a store in bulk mode has left unsynced.

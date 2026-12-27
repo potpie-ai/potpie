@@ -258,23 +258,25 @@ pub fn corroboration_score(count: u32) -> f64 {
     }
 }
 
-/// RNK-4: Compute the unscored similarity fallback for a candidate pool.
+/// A verbatim substring earns at least 0.85, even without a vector. This
+/// differs from having every whole word, which decides the order (RET-3).
+pub fn claim_similarity(measured: Option<f64>, quoted: bool) -> Option<f64> {
+    if quoted {
+        return Some(measured.unwrap_or_default().max(0.85));
+    }
+    measured
+}
+
+/// RNK-4: a family with no measurements uses 0.5.
+pub fn unscored_similarity(measured: impl Iterator<Item = f64>) -> f64 {
+    measured
+        .filter(|s| s.is_finite())
+        .fold(0.5, f64::min)
+        .max(0.0)
+}
+
 pub fn unscored_similarity_for_pool<T>(pool: &[Candidate<T>]) -> f64 {
-    let mut min_measured: Option<f64> = None;
-    for cand in pool {
-        if let Some(sim) = cand.semantic_similarity {
-            if sim.is_finite() {
-                min_measured = Some(match min_measured {
-                    Some(prev) => prev.min(sim),
-                    None => sim,
-                });
-            }
-        }
-    }
-    match min_measured {
-        Some(m) => m.clamp(0.0, 0.5),
-        None => 0.5,
-    }
+    unscored_similarity(pool.iter().filter_map(|c| c.semantic_similarity))
 }
 
 /// Compute the numerator `weighted`, denominator `weight_sum`, and per-factor breakdown.
