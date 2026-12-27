@@ -1007,6 +1007,37 @@ def test_timeline_reader_window_uses_source_occurred_at_when_valid_at_is_ingesti
     assert payload["occurred_at"] == "2026-05-10T12:00:00+00:00"
 
 
+@pytest.mark.parametrize("since_until", [False, True])
+def test_timeline_reader_reads_bounds_without_an_offset_as_utc(
+    since_until: bool,
+) -> None:
+    """#1008: a date like 2024-06-01 must not fail against aware claim times."""
+    store = InMemoryClaimQueryStore()
+    for number, day in ((1, datetime(2024, 5, 1)), (2, datetime(2024, 6, 10))):
+        store.add(
+            _row(
+                predicate="TOUCHED",
+                subject_key=f"activity:github:pr:{number}",
+                object_key="service:auth-svc",
+                fact=f"PR {number} touched auth service",
+                valid_at=day.replace(tzinfo=timezone.utc),
+            )
+        )
+    bounds = (
+        {"since": datetime(2024, 4, 1), "until": datetime(2024, 5, 31)}
+        if since_until
+        else {"as_of": datetime(2024, 6, 1)}
+    )
+
+    response = TimelineReader(claim_query=store, ranker=RankingService()).read(
+        ReadRequest(pot_id="pot-1", scope={"service": "auth-svc"}, **bounds)
+    )
+
+    assert [item.candidate.payload["subject_key"] for item in response.items] == [
+        "activity:github:pr:1"
+    ]
+
+
 def test_timeline_reader_freshness_pref_defaults_to_fresh_for_timeline() -> None:
     store = _timeline_reader_setup_store()
     # Add a stale + recent activity for the same service
