@@ -33,7 +33,7 @@ pub mod adopt;
 pub mod db;
 pub mod resources;
 mod retrieval;
-mod vector;
+pub mod vector;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -1564,7 +1564,8 @@ impl ClaimIndex for LmdbStore {
                 let vectors = &self.vectors;
                 vectors.search(&reader.pot_id, near.embedder_id, near.vector, among, limit)
             };
-            similarity.extend(search(&(&picked & &measured), usize::MAX)?);
+            let extra = &picked & &measured;
+            similarity.extend(search(&extra, usize::MAX)?);
             similarity.extend(search(&measured, near.limit)?);
             picked.extend(similarity.keys());
         }

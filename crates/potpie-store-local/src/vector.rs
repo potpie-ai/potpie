@@ -14,7 +14,8 @@
 //! `memory_budget_mb` that `vectors.sq8` exceeds, a scan reads chunks of 4 MiB
 //! and maps nothing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 #[cfg(not(unix))]
@@ -36,6 +37,58 @@ const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// The ID in a free slot. A block that a power failure left empty reads as free.
 const FREE: u32 = 0;
+
+type Dot = fn(&[i8], &[u8]) -> i32;
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot384(a: &[i8], b: &[u8]) -> i32 {
+    use std::arch::aarch64::*;
+    assert_eq!(a.len(), 384);
+    assert_eq!(b.len(), 384);
+    let mut sums = [vdupq_n_s32(0); 4];
+    for i in 0..24 {
+        // SAFETY: each load ends within the checked 384 bytes.
+        let x = unsafe { vld1q_s8(a.as_ptr().add(i * 16)) };
+        let y = unsafe { vld1q_s8(b.as_ptr().add(i * 16).cast()) };
+        // vdotq_s32 needs Rust 1.98. SAFETY: the caller checked dotprod;
+        // SDOT only changes the four accumulator lanes, not memory or flags.
+        unsafe {
+            std::arch::asm!(
+                "sdot {sum:v}.4s, {x:v}.16b, {y:v}.16b",
+                sum = inout(vreg) sums[i % 4],
+                x = in(vreg) x,
+                y = in(vreg) y,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+    }
+    vaddvq_s32(vaddq_s32(
+        vaddq_s32(sums[0], sums[1]),
+        vaddq_s32(sums[2], sums[3]),
+    ))
+}
+
+fn kernel(_dims: usize) -> Dot {
+    #[cfg(target_arch = "aarch64")]
+    if _dims == 384 && std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: only called after runtime detection.
+        return |a, b| unsafe { dot384(a, b) };
+    }
+    dot_i8_bytes
+}
+
+// The worst retained hit is on top: lowest score, then highest ID.
+type Top = BinaryHeap<(Reverse<i32>, u32, u32)>;
+#[inline]
+fn offer(top: &mut Top, k: usize, id: u32, slot: u32, score: i32) {
+    let item = (Reverse(score), id, slot);
+    if top.len() < k {
+        top.push(item);
+    } else if item < *top.peek().unwrap() {
+        *top.peek_mut().unwrap() = item;
+    }
+}
 
 /// Normalize `v` to unit L2 length and quantize to symmetric `i8` (`[-127, 127]`).
 fn normalize_and_quantize_sq8(v: &[f32]) -> (Vec<f32>, Vec<i8>) {
@@ -183,7 +236,7 @@ impl Drop for Held {
 }
 
 /// The vectors of one pot. Its methods need the lock of the files.
-pub struct PotVectors {
+pub(crate) struct PotVectors {
     dir: PathBuf,
     binding: Option<Binding>,
     /// The generation that `binding`, `slot_of`, `free` and `slots` are from.
@@ -390,6 +443,38 @@ impl PotVectors {
         Ok(())
     }
 
+    fn mapped(&self) -> Result<&Mmap, StoreError> {
+        if let Some(map) = self.map.get() {
+            return Ok(map);
+        }
+        // SAFETY: files never shrink and writers are excluded while scanning.
+        let map = unsafe { Mmap::map(&self.sq8_file) }.map_err(io_error("map"))?;
+        Ok(self.map.get_or_init(|| map))
+    }
+
+    /// Visit eligible IDs in slot order under the generation lock (`IDX-5`).
+    fn visit_slots(
+        &self,
+        range: std::ops::Range<u32>,
+        ids: &RoaringBitmap,
+        mut visit: impl FnMut(u32, u32),
+    ) -> Result<(), StoreError> {
+        let mut slot = range.start;
+        let mut bytes = vec![0; range.len().min(64 * 1024) * 4];
+        while slot < range.end {
+            bytes.truncate((range.end - slot) as usize * 4);
+            read_exact_at(&self.slots_file, u64::from(slot) * 4, &mut bytes)?;
+            for raw in bytes.as_chunks::<4>().0 {
+                let id = u32::from_le_bytes(*raw);
+                if id != FREE && ids.contains(id) {
+                    visit(slot, id);
+                }
+                slot += 1;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn search(
         &self,
         embedder_id: &str,
@@ -401,8 +486,29 @@ impl PotVectors {
         if k == 0 || candidates.is_empty() || self.slot_of.is_empty() {
             return Ok(Vec::new());
         }
+        let dims = query.len();
+        let (unit, quantized) = normalize_and_quantize_sq8(query);
+        let size = u64::from(self.slots) * dims as u64;
+        let stream = self
+            .memory_budget_mb
+            .is_some_and(|budget| size > budget as u64 * 1024 * 1024);
+        let dot = kernel(dims);
+        let kept = k.max(RESCORED);
+        let sparse = candidates.len() * 8 < u64::from(self.slots);
+        if !stream && !sparse && kept < self.slots as usize {
+            // Score in place instead of collecting one pair and score per slot.
+            let map = self.mapped()?;
+            let mut best = Top::new();
+            self.visit_slots(0..self.slots, candidates, |slot, id| {
+                let start = slot as usize * dims;
+                if let Some(row) = map.get(start..start + dims) {
+                    offer(&mut best, kept, id, slot, dot(&quantized, row));
+                }
+            })?;
+            return self.rescore(&unit, best.into_iter().map(|(_, id, slot)| (id, slot)), k);
+        }
         let mut found = Vec::with_capacity(self.slot_of.len().min(candidates.len() as usize));
-        if candidates.len() * 8 < u64::from(self.slots) {
+        if sparse {
             // A sparse filter can skip most of the slot file.
             found.extend(
                 candidates
@@ -411,62 +517,44 @@ impl PotVectors {
             );
             found.sort_unstable();
         } else {
-            // Read IDs in slot order under the same generation lock as the
-            // scores. This avoids a hash probe per candidate and a large sort.
-            let mut bytes = vec![0; (self.slots as usize).min(64 * 1024) * 4];
-            let mut slot = 0;
-            while slot < self.slots {
-                bytes.truncate((self.slots - slot) as usize * 4);
-                read_exact_at(&self.slots_file, u64::from(slot) * 4, &mut bytes)?;
-                for raw in bytes.as_chunks::<4>().0 {
-                    let id = u32::from_le_bytes(*raw);
-                    if id != FREE && candidates.contains(id) {
-                        found.push((slot, id));
-                    }
-                    slot += 1;
-                }
-            }
+            self.visit_slots(0..self.slots, candidates, |slot, id| found.push((slot, id)))?;
         }
         if found.is_empty() {
             return Ok(Vec::new());
         }
-        let dims = query.len();
-        let (unit, quantized) = normalize_and_quantize_sq8(query);
-        let size = u64::from(self.slots) * dims as u64;
-        let stream = self
-            .memory_budget_mb
-            .is_some_and(|budget| size > budget as u64 * 1024 * 1024);
         let mut coarse: Vec<(u32, u32, i32)> = if stream {
-            self.scan_chunks(&quantized, &found)?
+            self.scan_chunks(&quantized, &found, dot)?
         } else {
-            let map = if let Some(map) = self.map.get() {
-                map
-            } else {
-                // SAFETY: the files never shrink, and nobody writes them while
-                // this process holds their lock. It reads the map only then.
-                let map = unsafe { Mmap::map(&self.sq8_file) }.map_err(io_error("map"))?;
-                self.map.get_or_init(|| map)
-            };
+            let map = self.mapped()?;
             let score = |&(slot, id): &(u32, u32)| {
                 let start = slot as usize * dims;
                 let stored = map.get(start..start + dims)?;
-                Some((id, slot, dot_i8_bytes(&quantized, stored)))
+                Some((id, slot, dot(&quantized, stored)))
             };
             found.iter().filter_map(score).collect()
         };
-        let kept = k.max(RESCORED);
         if coarse.len() > kept {
             let best_first =
                 |a: &(u32, u32, i32), b: &(u32, u32, i32)| b.2.cmp(&a.2).then(a.0.cmp(&b.0));
             coarse.select_nth_unstable_by(kept, best_first);
             coarse.truncate(kept);
         }
+        self.rescore(&unit, coarse.into_iter().map(|(id, slot, _)| (id, slot)), k)
+    }
+
+    fn rescore(
+        &self,
+        unit: &[f32],
+        coarse: impl ExactSizeIterator<Item = (u32, u32)>,
+        k: usize,
+    ) -> Result<Vec<(u32, f32)>, StoreError> {
+        let dims = unit.len();
         let mut stored = vec![0; dims * 4];
         let mut exact = Vec::with_capacity(coarse.len());
-        for (id, slot, _) in coarse {
+        for (id, slot) in coarse {
             let start = u64::from(slot) * dims as u64 * 4;
             read_exact_at(&self.f32_file, start, &mut stored)?;
-            exact.push((id, dot_f32_le_bytes(&unit, &stored)));
+            exact.push((id, dot_f32_le_bytes(unit, &stored)));
         }
         exact.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         exact.truncate(k);
@@ -478,6 +566,7 @@ impl PotVectors {
         &self,
         query: &[i8],
         found: &[(u32, u32)],
+        dot: Dot,
     ) -> Result<Vec<(u32, u32, i32)>, StoreError> {
         let dims = query.len();
         let per_chunk = (STREAM_CHUNK_BYTES / dims).max(1) as u32;
@@ -491,7 +580,7 @@ impl PotVectors {
             for &(slot, id) in wanted {
                 let start = (slot - first) as usize * dims;
                 let stored = &chunk[start..start + dims];
-                scored.push((id, slot, dot_i8_bytes(query, stored)));
+                scored.push((id, slot, dot(query, stored)));
             }
         }
         Ok(scored)
@@ -515,7 +604,7 @@ impl Handle {
 ///
 /// Its calls wait for other processes. Never call one inside a transaction of a
 /// store (`IDX-6`).
-pub struct VectorFiles {
+pub(crate) struct VectorFiles {
     root: PathBuf,
     options: LocalStoreOptions,
     open: Mutex<BTreeMap<String, Arc<Handle>>>,
@@ -643,6 +732,22 @@ mod tests {
     use super::*;
     use potpie_store::HashEmbedder;
     use tempfile::TempDir;
+
+    #[test]
+    fn signed_products() {
+        for d in [383, 384, 385] {
+            let q: Vec<i8> = (0..d).map(|i| (i * 73) as i8).collect();
+            for seed in 0..256 {
+                let row: Vec<u8> = (0..d).map(|i| (i * 17 + seed) as u8).collect();
+                let expected: i32 = q
+                    .iter()
+                    .zip(&row)
+                    .map(|(&a, &b)| i32::from(a) * i32::from(b as i8))
+                    .sum();
+                assert_eq!(kernel(d)(&q, &row), expected);
+            }
+        }
+    }
 
     fn files(dir: &TempDir, memory_budget_mb: Option<usize>) -> VectorFiles {
         let options = LocalStoreOptions {
