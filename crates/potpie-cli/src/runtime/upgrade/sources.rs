@@ -347,10 +347,7 @@ pub fn records(home: &Path, graph: Document, scratch: &Path) -> Result<Records, 
     let database = home.join("graph_plans.sqlite");
     if database.exists() {
         // A database that was not closed is repaired when it is opened.
-        for suffix in ["", "-wal", "-journal"] {
-            let from = beside(&database, suffix);
-            copy(&from, &scratch.join(from.file_name().unwrap_or_default()))?;
-        }
+        copy_database(home, "graph_plans.sqlite", scratch)?;
         let read = || -> rusqlite::Result<Vec<String>> {
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let opened = Connection::open_with_flags(scratch.join("graph_plans.sqlite"), flags)?;
@@ -378,6 +375,15 @@ pub fn records(home: &Path, graph: Document, scratch: &Path) -> Result<Records, 
         plans: plans.into_values().collect(),
         inbox,
     })
+}
+
+/// Copies a SQLite database with the writes that are only in its log.
+pub fn copy_database(home: &Path, name: &str, to: &Path) -> Result<(), UpgradeError> {
+    for suffix in ["", "-wal", "-journal"] {
+        let name = format!("{name}{suffix}");
+        copy(&home.join(&name), &to.join(&name))?;
+    }
+    Ok(())
 }
 
 fn key(record: &Value, id: &str) -> (String, String) {

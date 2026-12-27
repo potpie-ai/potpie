@@ -1,11 +1,13 @@
-//! The upgrade of a home that a Python release wrote (`UPG-1` to `UPG-12` in
-//! `spec/rust-port/core-invariants.md`).
+//! The upgrade of a home that an older release wrote (`UPG-1` to `UPG-16` in
+//! `spec/rust-port/core-invariants.md`). [`Attempt`] converts the data of a
+//! Python release, and [`native`] that of an older native one.
 //!
 //! `HomeUpgrade.tla` models the steps of `Attempt`: read and convert, check
 //! again, switch, move the old stores away, and tell what came too late.
 
 mod alive;
 mod convert;
+mod native;
 mod sources;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,14 +27,17 @@ use crate::runtime::config::{
     atomic_write_file, open_lock, ConfigStore, LocalPotCatalog, LocalStateError, PotsFile,
     CONFIG_FILENAME, POTS_FILENAME,
 };
+use native::FORMAT_4;
 pub use sources::Env;
 use sources::Graph;
 
 /// The format that this release writes.
-pub const FORMAT: u64 = 4;
+pub const FORMAT: u64 = 5;
 const FORMAT_FILE: &str = "format.json";
 const STORES: &str = "stores";
 const PARTIAL: &str = "stores.partial";
+/// The stores of format 4 while the new ones take their name.
+const REPLACED: &str = "stores.replaced";
 /// The stores that a late write made old, while their successor takes their place.
 const STALE: &str = "stores.stale";
 /// A file in the new stores while nobody has opened them for work. Stores
@@ -155,6 +160,11 @@ struct Marker {
     format: u64,
     #[serde(default)]
     written_by: String,
+    /// The new stores do not have their name yet, or the ones of format 4 are
+    /// not deleted yet (`UPG-16`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replacing: bool,
+    /// The upgrade from a Python release, whose backup is still there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upgrade: Option<Switched>,
     #[serde(flatten)]
@@ -207,11 +217,25 @@ fn find(home: &Path) -> Result<Found, UpgradeError> {
             return if path.exists() { find(home) } else { Err(lost) };
         }
         let is_old = OLD.iter().any(|(name, ..)| home.join(name).exists()) || names_old(home)?;
-        return Ok(if is_old { Found::Old(1) } else { Found::Fresh });
+        if is_old {
+            return Ok(Found::Old(1));
+        }
+        refuse_nameless(home)?;
+        return Ok(Found::Fresh);
     };
     match marker.format {
         FORMAT => Ok(Found::Current(Box::new(marker))),
-        old @ 1..FORMAT => {
+        // Stores that are in format 5 already come out of its step as they were.
+        FORMAT_4 => {
+            // An upgrade to format 4 that stopped while it put a late write in
+            // place has no folder `stores` either, and goes on (`UPG-5`).
+            let upgrade = marker.upgrade.as_ref();
+            if upgrade.is_none_or(|one| one.late.is_some()) {
+                refuse_nameless(home)?;
+            }
+            Ok(Found::Old(FORMAT_4))
+        }
+        old @ 1..FORMAT_4 => {
             refuse_switched(home)?;
             Ok(Found::Old(old))
         }
@@ -235,20 +259,36 @@ fn refuse_switched(home: &Path) -> Result<(), UpgradeError> {
     if !is_used && !OLD.iter().any(|(name, ..)| is_fence(&home.join(name))) {
         return Ok(());
     }
-    let marker = home.join(FORMAT_FILE);
-    let message = format!(
-        "{} was in format {FORMAT}, but {} is lost or older than its data",
-        home.display(),
-        marker.display()
-    );
+    // The step from format 4 accepts the stores of both formats.
     let next = match stores.exists() {
         true => format!(
             "keep the folder 'stores', and put format.json back. Without a copy of it, write \
-             {{\"format\": {FORMAT}}} to it to go on with that data"
+             {{\"format\": {FORMAT_4}}} to it and run 'potpie setup' to go on with that data"
         ),
         false => "put format.json and the folder 'stores' back from a copy of the home".to_owned(),
     };
-    Err(UpgradeError::new("home_format_lost", message).next(next))
+    Err(format_lost(home).next(next))
+}
+
+/// Refuses a home that lost `format.json`, or has an older one, while its new
+/// stores do not have their name yet.
+fn refuse_nameless(home: &Path) -> Result<(), UpgradeError> {
+    if home.join(STORES).exists() || !home.join(PARTIAL).join(UNUSED).exists() {
+        return Ok(());
+    }
+    Err(format_lost(home).next(
+        "keep the folders 'stores.partial' and 'stores.replaced', and put format.json back from \
+         a copy of the home",
+    ))
+}
+
+fn format_lost(home: &Path) -> UpgradeError {
+    let message = format!(
+        "{} was in format {FORMAT_4} or later, but {} is lost or older than its data",
+        home.display(),
+        home.join(FORMAT_FILE).display()
+    );
+    UpgradeError::new("home_format_lost", message)
 }
 
 /// Whether the settings name an old backend and there are pots. The graph can
@@ -260,19 +300,26 @@ fn names_old(home: &Path) -> Result<bool, UpgradeError> {
     Ok(is_old && home.join("pots.json").exists())
 }
 
-fn upgrade_first(home: &Path) -> UpgradeError {
-    let message = format!(
-        "{} was written by a Python release of Potpie",
-        home.display()
-    );
-    UpgradeError::new("home_needs_upgrade", message)
-        .next("run 'potpie setup', which upgrades it and keeps a backup")
+fn upgrade_first(home: &Path, from: u64) -> UpgradeError {
+    let (release, next) = match from {
+        FORMAT_4 => (
+            "an older release",
+            "run 'potpie setup', which upgrades it and deletes the old stores; to go back to \
+             that release later, copy the home first",
+        ),
+        _ => (
+            "a Python release",
+            "run 'potpie setup', which upgrades it and keeps a backup",
+        ),
+    };
+    let message = format!("{} was written by {release} of Potpie", home.display());
+    UpgradeError::new("home_needs_upgrade", message).next(next)
 }
 
 /// Refuses a home whose settings an upgrade still has to read (`UPG-12`).
 pub(crate) fn refuse_old(home: &Path) -> Result<(), LocalStateError> {
     let refused = match find(home) {
-        Ok(Found::Old(_)) => upgrade_first(home),
+        Ok(Found::Old(from)) => upgrade_first(home, from),
         Ok(Found::Current(marker)) if marker.is_restoring() => restore_first(),
         Ok(_) => return Ok(()),
         Err(error) => error,
@@ -292,12 +339,12 @@ fn settle(home: &Path, reader: Option<&Path>, env: Env<'_>) -> Result<PathBuf, U
     fs::create_dir_all(home).map_err(|error| io(home, error))?;
     match find(home)? {
         Found::Current(marker) if marker.is_settled() => {}
-        Found::Old(_) => return Err(upgrade_first(home)),
+        Found::Old(from) => return Err(upgrade_first(home, from)),
         Found::Fresh | Found::Current(_) => {
             let _alone = lock(&home.join("migration.lock"), LOCK_WAIT)?;
             // Someone else can have done it in the meantime.
             match find(home)? {
-                Found::Old(_) => return Err(upgrade_first(home)),
+                Found::Old(from) => return Err(upgrade_first(home, from)),
                 Found::Fresh => Marker::new().write(home)?,
                 Found::Current(marker) if marker.is_restoring() => return Err(restore_first()),
                 Found::Current(marker) => drop(finish(home, *marker, reader, env)?),
@@ -324,7 +371,7 @@ impl Marker {
 
     fn is_settled(&self) -> bool {
         let upgrade = self.upgrade.as_ref();
-        upgrade.is_none_or(|one| one.late.is_some() && !one.restoring)
+        !self.replacing && upgrade.is_none_or(|one| one.late.is_some() && !one.restoring)
     }
 
     fn is_restoring(&self) -> bool {
@@ -474,11 +521,12 @@ pub struct Report {
     /// Plans that were open and need a new proposal (`UPG-7`).
     pub to_propose_again: usize,
     /// Backup of the standard store locations, including files nested inside
-    /// moved directories. Other paths stay in place. On Unix, a symbolic link
-    /// in the backup still depends on its target. Back up targets and custom
-    /// graph paths separately, including any Ladybug `.wal` file or FalkorDB
-    /// Lite `appendonlydir` directory.
-    pub backup: PathBuf,
+    /// moved directories. Nothing if the upgrade deleted the old stores
+    /// (`UPG-16`). Other paths stay in place. On Unix, a symbolic link in the
+    /// backup still depends on its target. Back up targets and custom graph
+    /// paths separately, including any Ladybug `.wal` file or FalkorDB Lite
+    /// `appendonlydir` directory.
+    pub backup: Option<PathBuf>,
     /// Old files with a write during the upgrade, which it converted again (`UPG-5`).
     pub late_writes: Vec<String>,
     /// Conversion details that may require operator attention.
@@ -488,9 +536,13 @@ pub struct Report {
 impl Report {
     /// Formats the conversion counts and follow-up actions for setup.
     pub fn summary(&self) -> String {
+        let old = match &self.backup {
+            Some(backup) => format!("The old data is in {}", backup.display()),
+            None => "The old stores are deleted, and an older release cannot open this home".into(),
+        };
         let mut text = format!(
             "upgraded from format {} to {FORMAT}: {} pots, {} entities, {} claims, {} plans, \
-             {} inbox items and {} documents. The old data is in {}",
+             {} inbox items and {} documents. {}",
             self.from_format,
             self.pots,
             self.entities,
@@ -498,7 +550,7 @@ impl Report {
             self.plans,
             self.inbox_items,
             self.documents,
-            self.backup.display()
+            old
         );
         if self.to_propose_again > 0 {
             let count = self.to_propose_again;
@@ -515,7 +567,7 @@ impl Report {
     }
 }
 
-/// Upgrades a home of a Python release. Nothing if it needs none.
+/// Upgrades a home of an older release. Nothing if it needs none.
 ///
 /// `reader` is the Python that reads FalkorDB and Ladybug graphs.
 pub fn upgrade(
@@ -532,6 +584,9 @@ pub fn upgrade(
     let Found::Old(from) = find(home)? else {
         return Ok(None);
     };
+    if from == FORMAT_4 {
+        return native::upgrade(home, reader, env).map(Some);
+    }
     let ready = Attempt::convert(home, home, from, reader, env)
         .and_then(|attempt| attempt.check().map(|()| attempt));
     if ready.is_err() {
@@ -595,7 +650,8 @@ impl<'a> Attempt<'a> {
             .map(|path| sources::size(&path))
             .sum();
         let free = fs4::available_space(home).map_err(|error| io(home, error))?;
-        check_space(needed, free)?;
+        // A copy for the reader, the document that it writes and the new stores.
+        check_space(needed.saturating_mul(4), free)?;
 
         let Hashes {
             read,
@@ -773,7 +829,7 @@ impl<'a> Attempt<'a> {
             };
         }
         report.late_writes = late;
-        report.backup = backup;
+        report.backup = Some(backup);
         Ok(report)
     }
 }
@@ -787,6 +843,11 @@ fn finish(
     reader: Option<&Path>,
     env: Env<'_>,
 ) -> Result<(Vec<String>, Option<Report>), UpgradeError> {
+    if marker.replacing {
+        native::replace(home)?;
+        marker.replacing = false;
+        marker.write(home)?;
+    }
     let Some(switched) = &mut marker.upgrade else {
         return Ok((Vec::new(), None));
     };
@@ -1034,13 +1095,19 @@ pub fn restore(home: &Path) -> Result<Restored, UpgradeError> {
     let _alone = alone(home)?;
     let nothing = || {
         let message = format!(
-            "{} was not upgraded, so it has no backup to restore",
+            "{} has no backup to restore; only the upgrade from a Python release keeps one",
             home.display()
         );
         UpgradeError::new("no_backup", message)
     };
-    let Found::Current(mut marker) = find(home)? else {
-        return Err(nothing());
+    let mut marker = match find(home)? {
+        Found::Current(marker) => marker,
+        // Only the release that made the backup knows what its stores had then.
+        Found::Old(FORMAT_4) => {
+            return Err(nothing()
+                .next("the release that wrote this home can restore the backup that it made"))
+        }
+        _ => return Err(nothing()),
     };
     if !marker.is_settled() && !marker.is_restoring() {
         finish(home, *marker, None, &|name| std::env::var(name).ok())?;
@@ -1236,8 +1303,7 @@ fn same(pot: &str, what: &str, is_same: bool) -> Result<(), UpgradeError> {
 }
 
 fn check_space(needed: u64, free: u64) -> Result<(), UpgradeError> {
-    // A copy for the reader, the document that it writes and the new stores.
-    let needed = needed.saturating_mul(4) + SPARE_BYTES;
+    let needed = needed.saturating_add(SPARE_BYTES);
     if needed <= free {
         return Ok(());
     }

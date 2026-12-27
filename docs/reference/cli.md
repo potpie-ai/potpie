@@ -49,7 +49,7 @@ Document scope requires `--include resources` alone because the summary reader d
 
 | Command | Purpose |
 | --- | --- |
-| `potpie setup` | Prepare the settings, embedding model, pot, daemon, repository source, and skills, and convert the data of a Python release. Asks nothing, and is safe to run again. Options: `--repo` (default `.`), `--pot`, `--agent` (default `claude`), `--embeddings auto\|onnx\|local\|none`, `--embedding-model`, `--in-process`, `--dry-run`, `--reader`, `--restore-backup`. |
+| `potpie setup` | Prepare the settings, embedding model, pot, daemon, repository source, and skills, and convert the data of an older release. Asks nothing, and is safe to run again. Options: `--repo` (default `.`), `--pot`, `--agent` (default `claude`), `--embeddings auto\|onnx\|local\|none`, `--embedding-model`, `--in-process`, `--dry-run`, `--reader`, `--restore-backup`. |
 | `potpie doctor` | Diagnose the daemon, graph storage, active pot, repository default pot, and document parser. |
 | `potpie ui` | Open the local graph explorer. Options: `--pot`, `--open` (default), `--no-open`. |
 | `potpie config list` | List saved settings and known keys. |

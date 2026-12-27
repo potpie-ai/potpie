@@ -10,6 +10,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::runtime::local::open_stores;
 
+mod native;
+
 const POT_1: &str = "pot_e558ed18112f";
 const POT_3: &str = "pot_a42832706d8a";
 
@@ -542,7 +544,7 @@ fn a_write_during_the_upgrade_reaches_the_new_stores() {
     assert_eq!(report.late_writes, ["graph.json", "graph_inbox.json"]);
     assert_eq!(report.claims, claims + 1);
     assert_eq!(
-        fs::read(report.backup.join("graph.json")).unwrap(),
+        fs::read(report.backup.unwrap().join("graph.json")).unwrap(),
         written.to_string().as_bytes()
     );
     let options = LocalStoreOptions::default();
@@ -640,7 +642,7 @@ fn a_home_in_use_or_from_the_future_is_left_alone() {
     drop(daemon);
     assert_eq!(files(dir.path()), before);
 
-    let marker = br#"{"format": 5, "written_by": "potpie 9"}"#;
+    let marker = br#"{"format": 6, "written_by": "potpie 9"}"#;
     fs::write(dir.path().join(FORMAT_FILE), marker).unwrap();
     for refused in [
         stores_folder(dir.path()).unwrap_err(),
@@ -651,8 +653,8 @@ fn a_home_in_use_or_from_the_future_is_left_alone() {
 }
 
 #[test]
-fn an_upgrade_needs_room_for_four_copies() {
-    let needed = 4 * 1_000 + SPARE_BYTES;
+fn an_upgrade_needs_room_for_its_copies() {
+    let needed = 1_000 + SPARE_BYTES;
     assert!(check_space(1_000, needed).is_ok());
     let refused = check_space(1_000, needed - 1).unwrap_err();
     assert_eq!(refused.code, "disk_full");
@@ -846,7 +848,11 @@ fn a_restore_needs_every_file_of_the_backup() {
     for name in ["graph.json", "graph_inbox.json", "pots.json", FORMAT_FILE] {
         for (what, damage) in damages {
             let dir = home("2.1.0");
-            let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+            let backup = upgrade(dir.path(), None, &no_env)
+                .unwrap()
+                .unwrap()
+                .backup
+                .unwrap();
             damage(&backup.join(name));
             let before = files(dir.path());
             let refused = restore(dir.path()).unwrap_err();
@@ -872,7 +878,11 @@ fn a_restore_refuses_files_that_the_old_home_did_not_have() {
         let dir = home("2.0.0");
         remove(&dir.path().join(name)).unwrap();
         let old = files(dir.path());
-        let backup = upgrade(dir.path(), None, &env).unwrap().unwrap().backup;
+        let backup = upgrade(dir.path(), None, &env)
+            .unwrap()
+            .unwrap()
+            .backup
+            .unwrap();
         fs::create_dir_all(backup.join(name).parent().unwrap()).unwrap();
         fs::write(backup.join(name), added).unwrap();
         let before = files(dir.path());
@@ -889,7 +899,8 @@ fn a_restore_refuses_files_that_the_old_home_did_not_have() {
 #[test]
 fn a_restore_refuses_a_document_added_beside_the_old_ones() {
     let dir = home("2.1.0");
-    let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    let backup = report.backup.unwrap();
     let pot = backup.join("resources").join(pot_dir_name(POT_3));
     assert!(pot.join("runbook/meta.json").is_file());
     sources::copy(&pot.join("runbook"), &pot.join("extra")).unwrap();
@@ -904,7 +915,8 @@ fn a_restore_refuses_a_document_added_beside_the_old_ones() {
 #[test]
 fn a_restore_allows_files_without_old_data() {
     let dir = home("2.1.0");
-    let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    let backup = report.backup.unwrap();
     fs::write(backup.join("graph_plans.sqlite-shm"), b"index").unwrap();
     fs::write(backup.join("graph_plans.sqlite-wal"), b"").unwrap();
     fs::write(dir.path().join("nudge_sessions.json"), b"{}").unwrap();
@@ -918,7 +930,11 @@ fn a_restore_that_stopped_goes_on() {
     let expected: BTreeSet<_> = expected.collect();
     for moved in 0..=OLD.len() {
         let dir = home("2.1.0");
-        let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+        let backup = upgrade(dir.path(), None, &no_env)
+            .unwrap()
+            .unwrap()
+            .backup
+            .unwrap();
         let Found::Current(mut marker) = find(dir.path()).unwrap() else {
             panic!("it was upgraded");
         };

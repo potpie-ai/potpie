@@ -289,7 +289,7 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
         "(alpha or beta missing)",
     )
     marker = json.loads((case.home / "format.json").read_text(encoding="utf-8"))
-    case.check("new: home has format 4", marker["format"] == 4, f"({marker})")
+    case.check("new: home has format 5", marker["format"] == 5, f"({marker})")
     case.run(new, "new: daemon stop", "daemon", "stop")
     refused("a restore that would lose a write", "home_has_new_writes", *_RESTORE)
     with _hidden(case.home / "pots.json"):

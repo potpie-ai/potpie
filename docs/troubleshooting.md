@@ -45,7 +45,7 @@ For `home_in_use`, check for a daemon already running under the same home. Stop 
 
 ## `home_needs_upgrade`
 
-A Python release of Potpie wrote the data in your home directory. Run `potpie setup`, which converts it and keeps a backup. If setup says that a daemon or a graph server still uses the data, stop it with `potpie daemon stop`. A daemon of Potpie 2.0.0 does not accept that command, so end its process. For every step, see [Move from a Python release](/products/potpie/installation/#move-from-a-python-release).
+An older release of Potpie wrote the data in your home directory. Run `potpie setup`, which converts it. Setup keeps a backup of the data of a Python release. It keeps none of the data of an older 2.2 release, so [copy the home first](/products/potpie/installation/#move-from-an-older-22-release) if you may want to go back. If setup says that a daemon or a graph server still uses the data, stop it with `potpie daemon stop`. A daemon of Potpie 2.0.0 does not accept that command, so end its process. For every step, see [Move from a Python release](/products/potpie/installation/#move-from-a-python-release).
 
 If setup cannot read FalkorDB or Ladybug, pass `--reader` with the full path to the Python interpreter that has the old package. For `backup_damaged`, preserve the home and backup. Do not edit `format.json` to force a restore.
 

@@ -104,6 +104,19 @@ potpie skills update --all --agent <agent>
 
 Replace `<agent>` with `claude`, `codex`, `cursor`, or `opencode`. This command updates the global skills. If you installed skills into a repository, also run it from the repository root with `--scope project --path .`.
 
+## Move from an older 2.2 release
+
+A release can store its data in a new format. Until you run `potpie setup`, its other commands refuse such a home with `home_needs_upgrade` and change nothing. Stop the daemon first:
+
+```bash
+potpie daemon stop
+potpie setup
+```
+
+Setup needs free disk space for a second copy of `~/.potpie/stores`. It deletes the old copy when the conversion is over. If setup stops early, run it again and it finishes.
+
+An older `potpie` refuses the new format, and `potpie setup --restore-backup` cannot bring the old one back. If you may want to go back to the older release, copy `~/.potpie` before you run `potpie setup`.
+
 ## Move from a Python release
 
 Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie setup` converts the home once. Until then, graph commands return `home_needs_upgrade`. If you set `CONTEXT_ENGINE_HOME`, keep the same value throughout the upgrade.

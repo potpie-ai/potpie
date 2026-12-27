@@ -63,7 +63,8 @@ pub struct SetupArgs {
     /// Ladybug graph. Without it, setup looks for an installed one.
     #[arg(long, value_name = "PYTHON")]
     reader: Option<PathBuf>,
-    /// Put back the home as it was before its upgrade, and do nothing else.
+    /// Put back the home of a Python release as it was before its upgrade, and
+    /// do nothing else.
     #[arg(long, conflicts_with = "dry_run")]
     restore_backup: bool,
 }

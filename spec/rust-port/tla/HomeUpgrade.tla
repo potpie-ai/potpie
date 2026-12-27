@@ -1,7 +1,9 @@
 ---- MODULE HomeUpgrade ----
 (***************************************************************************)
-(* The upgrade of a home from format 3 or earlier to format 4 (UPG-1 to    *)
-(* UPG-8 and UPG-10 in core-invariants.md).                                *)
+(* The upgrade of a home from format 3 or earlier to a native format       *)
+(* (UPG-1 to UPG-8 and UPG-10 in core-invariants.md), which is 4 here.     *)
+(* The step from format 4 to 5 has no writer without a lock, and its       *)
+(* folders share one name (UPG-16), which this model does not have.        *)
 (*                                                                         *)
 (* The new stores are built beside the old ones. Replacing format.json is  *)
 (* the one step that switches the home. The upgrade can stop at every      *)
