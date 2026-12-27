@@ -3,16 +3,18 @@
 //! Each pot has a directory with these files:
 //!
 //! - `vectors.sq8`: one `i8` vector for each slot, for the coarse scan
-//! - `vectors.f32`: the same vectors as `f32`, of which a search reads only the
-//!   best candidates of the scan
+//! - `vectors.r8`: signed corrections for rescoring the best SQ8 candidates
 //! - `vectors.slots`: the `u32` ID in each slot, or 0 if the slot is free
-//! - `vectors.meta.json`: the embedder and its size
+//! - `vectors.meta.json`: the layout, embedder and its size
 //! - `vectors.lock`: the lock of the files, which holds their generation
 //! - `vectors.turn`: the turnstile in front of the lock
 //!
 //! The files never shrink, because another process can have them mapped. With a
 //! `memory_budget_mb` that `vectors.sq8` exceeds, a scan reads chunks of 4 MiB
 //! and maps nothing.
+
+mod upgrade;
+pub use upgrade::upgrade_v4;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -30,7 +32,7 @@ use potpie_store::{DurabilityMode, Embedder, LocalStoreOptions, PotId, StoreErro
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-/// How many candidates of the coarse scan are compared exactly.
+/// Minimum number of coarse candidates to rescore at higher precision.
 const RESCORED: usize = 80;
 
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -135,14 +137,22 @@ fn dot_i8_bytes(query_q: &[i8], raw_slot: &[u8]) -> i32 {
     total
 }
 
-#[inline]
-fn dot_f32_le_bytes(query_unit: &[f32], raw_le: &[u8]) -> f32 {
-    let mut acc = 0.0_f64;
-    for (&q, chunk) in query_unit.iter().zip(raw_le.as_chunks::<4>().0) {
-        let v = f32::from_le_bytes(*chunk);
-        acc += (q as f64) * (v as f64);
-    }
-    acc as f32
+// SQ8 rounds to the nearest integer, so the residual is in [-0.5, 0.5].
+// Reserve the full symmetric signed byte range for that interval.
+fn correction(unit: f32, code: u8) -> u8 {
+    ((unit * 127.0 - code as i8 as f32) * 254.0).round_ties_even() as i8 as u8
+}
+
+fn dot_r8(query: &[f32], codes: &[u8], corrections: &[u8]) -> f32 {
+    query
+        .iter()
+        .zip(codes)
+        .zip(corrections)
+        .map(|((&q, &code), &low)| {
+            let x = code as i8 as f32 + low as i8 as f32 / 254.0;
+            f64::from(q) * f64::from(x / 127.0)
+        })
+        .sum::<f64>() as f32
 }
 
 fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
@@ -207,6 +217,24 @@ struct Binding {
     dims: usize,
 }
 
+// Nest the binding so format-4 readers cannot silently ignore the layout tag.
+#[derive(Serialize, Deserialize)]
+enum Layout {
+    #[serde(rename = "r8")]
+    R8(Option<Binding>),
+}
+
+fn write_binding(dir: &Path, binding: &Option<Binding>) -> Result<(), StoreError> {
+    let stored = serde_json::to_vec(&Layout::R8(binding.clone()))
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    let new = dir.join("vectors.meta.json.tmp");
+    let mut file = File::create(&new).map_err(io_error("write the embedder"))?;
+    file.write_all(&stored)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&new, dir.join("vectors.meta.json")))
+        .map_err(io_error("write the embedder"))
+}
+
 /// A file lock that ends with this value, or with the process.
 struct Held(Arc<File>);
 
@@ -245,7 +273,7 @@ pub(crate) struct PotVectors {
     free: Vec<u32>,
     slots: u32,
     sq8_file: File,
-    f32_file: File,
+    r8_file: File,
     slots_file: File,
     lock: Arc<File>,
     turn: Arc<File>,
@@ -271,7 +299,7 @@ impl PotVectors {
             free: Vec::new(),
             slots: 0,
             sq8_file: open("vectors.sq8")?,
-            f32_file: open("vectors.f32")?,
+            r8_file: open("vectors.r8")?,
             slots_file: open("vectors.slots")?,
             lock: Arc::new(open("vectors.lock")?),
             turn: Arc::new(open("vectors.turn")?),
@@ -298,8 +326,12 @@ impl PotVectors {
         }
         self.map.take();
         self.binding = match fs::read(self.dir.join("vectors.meta.json")) {
-            Ok(stored) => serde_json::from_slice(&stored)
-                .map_err(|error| StoreError::Internal(format!("corrupt vector meta: {error}")))?,
+            Ok(stored) => {
+                let Layout::R8(binding) = serde_json::from_slice(&stored).map_err(|error| {
+                    StoreError::Internal(format!("unsupported or corrupt vector layout: {error}"))
+                })?;
+                binding
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(io_error("read the embedder")(error)),
         };
@@ -318,6 +350,11 @@ impl PotVectors {
             }
             self.slots += 1;
         }
+        if self.binding.is_none() && !self.slot_of.is_empty() {
+            return Err(StoreError::Internal(
+                "missing vector layout for occupied slots".into(),
+            ));
+        }
         self.generation = Some(generation);
         Ok(())
     }
@@ -334,17 +371,6 @@ impl PotVectors {
         self.generation = Some(next);
         self.is_changed = true;
         Ok(())
-    }
-
-    fn write_binding(&self) -> Result<(), StoreError> {
-        let stored = serde_json::to_vec(&self.binding)
-            .map_err(|error| StoreError::Internal(error.to_string()))?;
-        let new = self.dir.join("vectors.meta.json.tmp");
-        let mut file = File::create(&new).map_err(io_error("write the embedder"))?;
-        file.write_all(&stored)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&new, self.dir.join("vectors.meta.json")))
-            .map_err(io_error("write the embedder"))
     }
 
     /// Refuses the vectors of another embedder (`IDX-8`).
@@ -374,7 +400,7 @@ impl PotVectors {
                 embedder_id: embedder_id.to_owned(),
                 dims,
             });
-            self.write_binding()?;
+            write_binding(&self.dir, &self.binding)?;
         }
         Ok(())
     }
@@ -395,10 +421,14 @@ impl PotVectors {
         };
         let (unit, quantized) = normalize_and_quantize_sq8(vector);
         let quantized: Vec<u8> = quantized.iter().map(|&one| one as u8).collect();
-        let unit: Vec<u8> = unit.iter().flat_map(|one| one.to_le_bytes()).collect();
+        let low: Vec<u8> = unit
+            .iter()
+            .zip(&quantized)
+            .map(|(&x, &code)| correction(x, code))
+            .collect();
         let start = u64::from(slot) * dims as u64;
         write_all_at(&self.sq8_file, start, &quantized)?;
-        write_all_at(&self.f32_file, start * 4, &unit)?;
+        write_all_at(&self.r8_file, start, &low)?;
         write_all_at(&self.slots_file, u64::from(slot) * 4, &id.to_le_bytes())?;
         self.slots = self.slots.max(slot + 1);
         self.slot_of.insert(id, slot);
@@ -424,7 +454,7 @@ impl PotVectors {
         self.slot_of.clear();
         self.free = (0..self.slots).collect();
         self.binding = None;
-        self.write_binding()
+        write_binding(&self.dir, &self.binding)
     }
 
     /// Makes the changes safe against a power failure. A caller clears its marks
@@ -437,7 +467,7 @@ impl PotVectors {
     }
 
     fn sync_always(&self) -> Result<(), StoreError> {
-        for file in [&self.sq8_file, &self.f32_file, &self.slots_file] {
+        for file in [&self.sq8_file, &self.r8_file, &self.slots_file] {
             file.sync_data().map_err(io_error("sync"))?;
         }
         Ok(())
@@ -619,16 +649,18 @@ impl PotVectors {
         k: usize,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
         let dims = unit.len();
-        let mut stored = vec![0; dims * 4];
-        let mut exact = Vec::with_capacity(coarse.len());
+        let mut codes = vec![0; dims];
+        let mut low = vec![0; dims];
+        let mut hits = Vec::with_capacity(coarse.len());
         for (id, slot) in coarse {
-            let start = u64::from(slot) * dims as u64 * 4;
-            read_exact_at(&self.f32_file, start, &mut stored)?;
-            exact.push((id, dot_f32_le_bytes(unit, &stored)));
+            let start = u64::from(slot) * dims as u64;
+            read_exact_at(&self.sq8_file, start, &mut codes)?;
+            read_exact_at(&self.r8_file, start, &mut low)?;
+            hits.push((id, dot_r8(unit, &codes, &low)));
         }
-        exact.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        exact.truncate(k);
-        Ok(exact)
+        hits.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        hits.truncate(k);
+        Ok(hits)
     }
 
     /// Scores `found`, which is in the order of the slots, chunk by chunk.
@@ -949,6 +981,54 @@ mod tests {
     }
 
     #[test]
+    fn upgraded_and_new_vectors_match_the_correction_byte_reference() {
+        let home = TempDir::new().unwrap();
+        let pot = PotId::from("pot");
+        let roots = ["graphs", "documents/_resource_vectors"];
+        let meta = br#"{"embedder_id":"hash:v1:8","dims":8}"#;
+        for root in roots {
+            let root = home.path().join(root);
+            let dir = root.join(pot_dir_name(pot.as_str()));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("vectors.meta.json"), meta).unwrap();
+            fs::write(dir.join("vectors.slots"), 7_u32.to_le_bytes()).unwrap();
+            fs::write(dir.join("vectors.sq8"), [180, 102, 0, 0, 0, 0, 0, 0]).unwrap();
+            let floats = [-0.6_f32, 0.8, 0., 0., 0., 0., 0., 0.];
+            let bytes: Vec<_> = floats.into_iter().flat_map(f32::to_le_bytes).collect();
+            fs::write(dir.join("vectors.f32"), &bytes[..8]).unwrap();
+            assert!(upgrade_v4(home.path()).is_err());
+            assert_eq!(fs::read(dir.join("vectors.meta.json")).unwrap(), meta);
+            assert_eq!(fs::read(dir.join("vectors.f32")).unwrap(), &bytes[..8]);
+            fs::write(dir.join("vectors.f32"), bytes).unwrap();
+            let files = VectorFiles::new(root, LocalStoreOptions::default());
+            assert!(files.embedder(&pot).is_err());
+        }
+        upgrade_v4(home.path()).unwrap();
+        upgrade_v4(home.path()).unwrap();
+        for root in roots {
+            let root = home.path().join(root);
+            let dir = root.join(pot_dir_name(pot.as_str()));
+            assert!(!dir.join("vectors.f32").exists());
+            let meta = fs::read(dir.join("vectors.meta.json")).unwrap();
+            assert!(serde_json::from_slice::<Option<Binding>>(&meta).is_err());
+            let files = VectorFiles::new(root, LocalStoreOptions::default());
+            files
+                .change(&pot, |p| p.put(8, &[-3., 4., 0., 0., 0., 0., 0., 0.]))
+                .unwrap();
+            // Reference: round-to-even residuals (-51, -102), reconstructed
+            // in f32 and dotted with (0.6, 0.8) using an f64 accumulator.
+            let low = [205, 154, 0, 0, 0, 0, 0, 0];
+            assert_eq!(fs::read(dir.join("vectors.r8")).unwrap(), low.repeat(2));
+            let query = [3., 4., 0., 0., 0., 0., 0., 0.];
+            let hits = files
+                .search(&pot, "hash:v1:8", &query, &(7..=8).collect(), 2)
+                .unwrap();
+            let score = f32::from_bits(0x3e8f_5a5f);
+            assert_eq!(hits, [(7, score), (8, score)]);
+        }
+    }
+
+    #[test]
     fn a_scan_in_chunks_finds_the_same_as_a_map() {
         let dir = TempDir::new().unwrap();
         let pot = PotId::from("pot");
@@ -966,19 +1046,10 @@ mod tests {
             let query = vector(seed);
             let hits = search(None, &query);
             assert_eq!(hits, search(Some(0), &query));
-            // The same as an exact comparison with every candidate.
-            let (unit, _) = normalize_and_quantize_sq8(&query);
-            let mut exact: Vec<(u32, f32)> = even
-                .iter()
-                .map(|id| {
-                    let (own, _) = normalize_and_quantize_sq8(&vector(id));
-                    let bytes: Vec<u8> = own.iter().flat_map(|one| one.to_le_bytes()).collect();
-                    (id, dot_f32_le_bytes(&unit, &bytes))
-                })
-                .collect();
-            exact.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            exact.truncate(20);
-            assert_eq!(hits, exact);
+            let all = files(&dir, None)
+                .search(&pot, &embedder, &query, &even, usize::MAX)
+                .unwrap();
+            assert_eq!(hits, all[..20]);
         }
     }
 }
