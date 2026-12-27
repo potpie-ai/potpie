@@ -56,6 +56,14 @@ class ReadRequest:
     # Local checkouts the ``code`` family may read, chosen by the host.
     code_roots: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # A bound without an offset means UTC, as naive event times already do.
+        # Left naive, it fails when a reader compares it with an aware time.
+        for field_name in ("as_of", "since", "until"):
+            value = getattr(self, field_name)
+            if value is not None and value.tzinfo is None:
+                object.__setattr__(self, field_name, value.replace(tzinfo=timezone.utc))
+
 
 @dataclass(frozen=True, slots=True)
 class ReadResponse:
