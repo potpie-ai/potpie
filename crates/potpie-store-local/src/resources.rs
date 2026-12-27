@@ -25,7 +25,7 @@ use potpie_store::{
 };
 use roaring::RoaringBitmap;
 use rusqlite::{
-    params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
+    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 
 use crate::vector::VectorFiles;
@@ -1383,6 +1383,446 @@ fn hit(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Format-4 -> Format-5 upgrade (compressed documents + contentless_delete FTS5)
+// ---------------------------------------------------------------------------
+
+/// Converts every pot's format-4 `documents.sqlite` under `documents_root` to
+/// the compressed format-5 layout. Skips `_resource_vectors` (owned by
+/// `vector::upgrade_v4`). Safe to call repeatedly: already-converted files are
+/// left untouched.
+pub fn upgrade_v4(documents_root: &Path) -> Result<(), StoreError> {
+    if !documents_root.exists() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(documents_root)
+        .map_err(|e| {
+            StoreError::Internal(format!(
+                "read documents root {}: {e}",
+                documents_root.display()
+            ))
+        })?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    entries.sort();
+    for dir in entries {
+        if dir.file_name().and_then(|n| n.to_str()) == Some("_resource_vectors") {
+            continue;
+        }
+        let db_path = dir.join("documents.sqlite");
+        if db_path.exists() {
+            upgrade_v4_file(&db_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Converts a single format-4 `documents.sqlite` file to format 5.
+///
+/// The old file (and its WAL, if any) stays valid until the new file is built,
+/// verified, switched to WAL mode, closed, and fsynced. Only then is the old
+/// WAL checkpointed/removed and the new file atomically renamed into place,
+/// followed by fsyncing the parent directory.
+fn upgrade_v4_file(db_path: &Path) -> Result<(), StoreError> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let old = open_upgrade_source(db_path)?;
+    if !needs_v4_upgrade(&old)? {
+        return Ok(());
+    }
+
+    let tmp_path = db_path.with_file_name("documents.sqlite.v5.tmp");
+    let remove_tmp = |path: &Path| {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(name));
+        }
+    };
+    remove_tmp(&tmp_path);
+
+    let result = convert_v4_to_tmp(&old, &tmp_path);
+    drop(old);
+    if let Err(err) = result {
+        remove_tmp(&tmp_path);
+        return Err(err);
+    }
+
+    // Fsync the completed temp DB before touching the old file.
+    fs::File::open(&tmp_path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| StoreError::Internal(format!("sync {}: {e}", tmp_path.display())))?;
+
+    // If the old file has a WAL, fold it into the old main file first so
+    // removing `-wal`/`-shm` leaves the old file valid right up to rename.
+    let wal_path = sidecar_path(db_path, "-wal");
+    let shm_path = sidecar_path(db_path, "-shm");
+    if wal_path.exists() {
+        if fs::metadata(&wal_path).map_or(0, |m| m.len()) > 0 {
+            let conn = Connection::open(db_path)
+                .map_err(|e| StoreError::Internal(format!("open {} for checkpoint: {e}", db_path.display())))?;
+            conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
+            let (busy, log, checkpointed): (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(map_sql_err)?;
+            if busy != 0 || (log >= 0 && checkpointed < log) {
+                remove_tmp(&tmp_path);
+                return Err(StoreError::Internal(format!(
+                    "cannot checkpoint {} before upgrade swap (busy={busy}, log={log}, checkpointed={checkpointed})",
+                    db_path.display()
+                )));
+            }
+            drop(conn);
+        }
+        let _ = fs::remove_file(&wal_path);
+    }
+    let _ = fs::remove_file(&shm_path);
+
+    fs::rename(&tmp_path, db_path).map_err(|e| {
+        StoreError::Internal(format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            db_path.display()
+        ))
+    })?;
+    if let Some(parent) = db_path.parent() {
+        fs::File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| StoreError::Internal(format!("sync dir {}: {e}", parent.display())))?;
+    }
+    Ok(())
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn open_upgrade_source(db_path: &Path) -> Result<Connection, StoreError> {
+    match Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => {
+            conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
+            Ok(conn)
+        }
+        // A WAL database without an existing `-shm` file cannot be opened strictly read-only.
+        Err(_) => {
+            let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| {
+                    StoreError::Internal(format!("open {} for upgrade: {e}", db_path.display()))
+                })?;
+            conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
+            Ok(conn)
+        }
+    }
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let cols: Vec<String> = rows(conn, &sql, [], |r| r.get(1))?;
+    Ok(cols.iter().any(|c| c == column))
+}
+
+fn needs_v4_upgrade(conn: &Connection) -> Result<bool, StoreError> {
+    let has_texts = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'texts'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .is_some();
+    if !has_texts {
+        return Ok(false);
+    }
+    let has_codec = table_has_column(conn, "texts", "codec")?;
+    let has_raw_len = table_has_column(conn, "revisions", "raw_len")?;
+    if has_codec && has_raw_len {
+        return Ok(false);
+    }
+    if has_codec != has_raw_len {
+        return Err(StoreError::Internal(
+            "documents.sqlite has partially upgraded schema".into(),
+        ));
+    }
+    Ok(true)
+}
+
+fn convert_v4_to_tmp(old: &Connection, tmp_path: &Path) -> Result<(), StoreError> {
+    let mut new = Connection::open(tmp_path)
+        .map_err(|e| StoreError::Internal(format!("create {}: {e}", tmp_path.display())))?;
+    // Disable journaling and fsync only for the unlinked temp build; we switch
+    // to WAL + FULL and fsync the file before renaming it over the old one.
+    new.execute_batch(
+        "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF;",
+    )
+    .map_err(map_sql_err)?;
+    new.execute_batch(SCHEMA).map_err(map_sql_err)?;
+
+    let tx = new
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+
+    // 1. pot
+    let old_purged: i64 = old
+        .query_row("SELECT purged FROM pot WHERE id = 1", [], |r| r.get(0))
+        .map_err(map_sql_err)?;
+    tx.execute("UPDATE pot SET purged = ?1 WHERE id = 1", [old_purged])
+        .map_err(map_sql_err)?;
+
+    // 2. documents
+    {
+        let mut sel = old
+            .prepare("SELECT slug, current, highest, changed, source_ref FROM documents")
+            .map_err(map_sql_err)?;
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO documents (slug, current, highest, changed, source_ref)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(map_sql_err)?;
+        let mut iter = sel.query([]).map_err(map_sql_err)?;
+        while let Some(r) = iter.next().map_err(map_sql_err)? {
+            let slug: String = r.get(0).map_err(map_sql_err)?;
+            let current: Option<u32> = r.get(1).map_err(map_sql_err)?;
+            let highest: u32 = r.get(2).map_err(map_sql_err)?;
+            let changed: i64 = r.get(3).map_err(map_sql_err)?;
+            let source_ref: Option<String> = r.get(4).map_err(map_sql_err)?;
+            ins.execute(params![slug, current, highest, changed, source_ref])
+                .map_err(map_sql_err)?;
+        }
+    }
+
+    // 3. revisions (zstd level 3 on manifest JSON)
+    {
+        let mut sel = old
+            .prepare("SELECT slug, revision, manifest FROM revisions")
+            .map_err(map_sql_err)?;
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO revisions (slug, revision, manifest, raw_len)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(map_sql_err)?;
+        let mut iter = sel.query([]).map_err(map_sql_err)?;
+        while let Some(r) = iter.next().map_err(map_sql_err)? {
+            let slug: String = r.get(0).map_err(map_sql_err)?;
+            let revision: u32 = r.get(1).map_err(map_sql_err)?;
+            let raw: String = r.get(2).map_err(map_sql_err)?;
+            let (blob, _) = encode_blob(raw.as_bytes());
+            ins.execute(params![slug, revision, blob, raw.len() as i64])
+                .map_err(map_sql_err)?;
+        }
+    }
+
+    // 4. texts (stream newest-first per chunk so only one base body sits in RAM)
+    {
+        let mut sel = old
+            .prepare(
+                "SELECT text_id, slug, section, seq, since, body FROM texts
+                 ORDER BY slug, section, seq, since DESC",
+            )
+            .map_err(map_sql_err)?;
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO texts (text_id, slug, section, seq, since, body, raw_len, codec, base_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .map_err(map_sql_err)?;
+        let mut prev: Option<(String, String, u32, i64, String)> = None;
+        let mut iter = sel.query([]).map_err(map_sql_err)?;
+        while let Some(r) = iter.next().map_err(map_sql_err)? {
+            let text_id: i64 = r.get(0).map_err(map_sql_err)?;
+            let slug: String = r.get(1).map_err(map_sql_err)?;
+            let section: String = r.get(2).map_err(map_sql_err)?;
+            let seq: u32 = r.get(3).map_err(map_sql_err)?;
+            let since: u32 = r.get(4).map_err(map_sql_err)?;
+            let body: String = r.get(5).map_err(map_sql_err)?;
+            let (full_blob, full_codec) = encode_blob(body.as_bytes());
+            let (blob, codec, base_id) = match &prev {
+                Some((ps, psec, pseq, prev_id, prev_body))
+                    if ps == &slug && psec == &section && *pseq == seq =>
+                {
+                    match encode_reverse_delta(
+                        prev_body.as_bytes(),
+                        body.as_bytes(),
+                        full_blob.len(),
+                    ) {
+                        Some((dblob, dcodec)) => (dblob, dcodec, Some(*prev_id)),
+                        None => (full_blob, full_codec, None),
+                    }
+                }
+                _ => (full_blob, full_codec, None),
+            };
+            ins.execute(params![
+                text_id,
+                slug,
+                section,
+                seq,
+                since,
+                blob,
+                body.len() as i64,
+                codec,
+                base_id
+            ])
+            .map_err(map_sql_err)?;
+            prev = Some((slug, section, seq, text_id, body));
+        }
+    }
+
+    // 5. chunks (preserve exact chunk_id)
+    {
+        let mut sel = old
+            .prepare(
+                "SELECT chunk_id, slug, section, seq, title, label, text_id, safe FROM chunks",
+            )
+            .map_err(map_sql_err)?;
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO chunks (chunk_id, slug, section, seq, title, label, text_id, safe)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(map_sql_err)?;
+        let mut iter = sel.query([]).map_err(map_sql_err)?;
+        while let Some(r) = iter.next().map_err(map_sql_err)? {
+            let chunk_id: i64 = r.get(0).map_err(map_sql_err)?;
+            let slug: String = r.get(1).map_err(map_sql_err)?;
+            let section: String = r.get(2).map_err(map_sql_err)?;
+            let seq: u32 = r.get(3).map_err(map_sql_err)?;
+            let title: String = r.get(4).map_err(map_sql_err)?;
+            let label: String = r.get(5).map_err(map_sql_err)?;
+            let text_id: i64 = r.get(6).map_err(map_sql_err)?;
+            let safe: Option<String> = r.get(7).map_err(map_sql_err)?;
+            ins.execute(params![
+                chunk_id, slug, section, seq, title, label, text_id, safe
+            ])
+            .map_err(map_sql_err)?;
+        }
+    }
+
+    // 6. words (read plain bodies directly from the old DB; no decompression)
+    {
+        let mut sel = old
+            .prepare(
+                "SELECT chunk_id, title, label, COALESCE(safe, body)
+                 FROM chunks JOIN texts USING (text_id)",
+            )
+            .map_err(map_sql_err)?;
+        let mut ins = tx
+            .prepare("INSERT INTO words (rowid, title, label, body) VALUES (?1, ?2, ?3, ?4)")
+            .map_err(map_sql_err)?;
+        let mut iter = sel.query([]).map_err(map_sql_err)?;
+        while let Some(r) = iter.next().map_err(map_sql_err)? {
+            let chunk_id: i64 = r.get(0).map_err(map_sql_err)?;
+            let title: String = r.get(1).map_err(map_sql_err)?;
+            let label: String = r.get(2).map_err(map_sql_err)?;
+            let body: String = r.get(3).map_err(map_sql_err)?;
+            ins.execute(params![chunk_id, title, label, body])
+                .map_err(map_sql_err)?;
+        }
+    }
+
+    // 7. windows (preserve exact window_id so passage vectors stay aligned)
+    {
+        let mut sel = old
+            .prepare("SELECT window_id, chunk_id, ordinal, embedded FROM windows")
+            .map_err(map_sql_err)?;
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO windows (window_id, chunk_id, ordinal, embedded)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(map_sql_err)?;
+        let mut iter = sel.query([]).map_err(map_sql_err)?;
+        while let Some(r) = iter.next().map_err(map_sql_err)? {
+            let window_id: i64 = r.get(0).map_err(map_sql_err)?;
+            let chunk_id: i64 = r.get(1).map_err(map_sql_err)?;
+            let ordinal: i64 = r.get(2).map_err(map_sql_err)?;
+            let embedded: i64 = r.get(3).map_err(map_sql_err)?;
+            ins.execute(params![window_id, chunk_id, ordinal, embedded])
+                .map_err(map_sql_err)?;
+        }
+    }
+
+    // 8. sqlite_sequence (preserve deleted high-water marks so window_id and
+    // chunk_id are never reused, protecting vector alignment under IDX-4).
+    let old_seqs = read_sqlite_sequences(old)?;
+    for (name, seq) in &old_seqs {
+        let updated = tx
+            .execute(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, ?2) WHERE name = ?1",
+                params![name, seq],
+            )
+            .map_err(map_sql_err)?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                params![name, seq],
+            )
+            .map_err(map_sql_err)?;
+        }
+    }
+
+    tx.commit().map_err(map_sql_err)?;
+
+    // Verify row counts and sequence high-water marks match before swapping.
+    for table in ["documents", "revisions", "texts", "chunks", "windows"] {
+        let want = count(old, &format!("SELECT COUNT(*) FROM {table}"), [])?;
+        let got = count(&new, &format!("SELECT COUNT(*) FROM {table}"), [])?;
+        if want != got {
+            return Err(StoreError::Internal(format!(
+                "upgrade count mismatch for {table}: expected {want}, got {got}"
+            )));
+        }
+    }
+    let chunks_count = count(&new, "SELECT COUNT(*) FROM chunks", [])?;
+    let fts_count = count(&new, "SELECT COUNT(*) FROM words_docsize", [])?;
+    if fts_count != chunks_count {
+        return Err(StoreError::Internal(format!(
+            "upgrade FTS count mismatch: chunks={chunks_count}, words_docsize={fts_count}"
+        )));
+    }
+    let new_purged: i64 = new
+        .query_row("SELECT purged FROM pot WHERE id = 1", [], |r| r.get(0))
+        .map_err(map_sql_err)?;
+    if new_purged != old_purged {
+        return Err(StoreError::Internal(format!(
+            "upgrade pot.purged mismatch: expected {old_purged}, got {new_purged}"
+        )));
+    }
+
+    new.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")
+        .map_err(map_sql_err)?;
+    drop(new);
+    Ok(())
+}
+
+fn read_sqlite_sequences(conn: &Connection) -> Result<Vec<(String, i64)>, StoreError> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .is_some();
+    if !exists {
+        return Ok(Vec::new());
+    }
+    rows(
+        conn,
+        "SELECT name, seq FROM sqlite_sequence WHERE name IN ('chunks', 'windows')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1606,5 +2046,213 @@ mod tests {
         let snip4 = make_snippet(&body4, "absent");
         assert!(snip4.starts_with("word0 "), "got: {snip4}");
         assert!(snip4.ends_with("word23..."), "got: {snip4}");
+    }
+
+    const SCHEMA_V4: &str = "
+        CREATE TABLE pot (id INTEGER PRIMARY KEY CHECK (id = 1), purged INTEGER NOT NULL);
+        INSERT INTO pot VALUES (1, 0);
+        CREATE TABLE documents (
+            slug TEXT PRIMARY KEY, current INTEGER, highest INTEGER NOT NULL,
+            changed INTEGER NOT NULL, source_ref TEXT
+        );
+        CREATE TABLE revisions (
+            slug TEXT NOT NULL, revision INTEGER NOT NULL, manifest TEXT NOT NULL,
+            PRIMARY KEY (slug, revision)
+        );
+        CREATE TABLE texts (
+            text_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, section TEXT NOT NULL,
+            seq INTEGER NOT NULL, since INTEGER NOT NULL, body TEXT NOT NULL,
+            UNIQUE (slug, section, seq, since)
+        );
+        CREATE TABLE chunks (
+            chunk_id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL,
+            section TEXT NOT NULL, seq INTEGER NOT NULL, title TEXT NOT NULL,
+            label TEXT NOT NULL, text_id INTEGER NOT NULL, safe TEXT,
+            UNIQUE (slug, section, seq)
+        );
+        CREATE VIEW shown AS
+            SELECT chunk_id, title, label, COALESCE(safe, body) AS body
+            FROM chunks JOIN texts USING (text_id);
+        CREATE VIRTUAL TABLE words USING fts5(
+            title, label, body, content = 'shown', content_rowid = 'chunk_id',
+            tokenize = \"unicode61 tokenchars '_'\"
+        );
+        CREATE TABLE windows (
+            window_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chunk_id INTEGER NOT NULL REFERENCES chunks ON DELETE CASCADE,
+            ordinal INTEGER NOT NULL, embedded INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX windows_by_chunk ON windows (chunk_id);
+        CREATE INDEX windows_pending ON windows (window_id) WHERE embedded = 0;";
+
+    #[test]
+    fn upgrade_v4_preserves_bytes_bm25_sequences_wal_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pot = PotId::from("up-test");
+        let pot_dir = dir.path().join(pot_dir_name(pot.as_str()));
+        fs::create_dir_all(&pot_dir).unwrap();
+        let db_path = pot_dir.join("documents.sqlite");
+        // Marker inside _resource_vectors must stay untouched.
+        let vec_dir = dir.path().join("_resource_vectors");
+        fs::create_dir_all(&vec_dir).unwrap();
+        let marker = vec_dir.join("keep.txt");
+        fs::write(&marker, b"untouched").unwrap();
+
+        let base_lines: Vec<String> = (0..30)
+            .map(|i| format!("Line {i:02}: durability checkpoint note for sqlite upgrade."))
+            .collect();
+        let v1 = base_lines.join("\n");
+        let mut l2 = base_lines.clone();
+        l2[5] = "Line 05: revised checkpoint token alpha.".into();
+        let v2 = l2.join("\n");
+        let mut l3 = l2.clone();
+        l3[12] = "Line 12: config {\"api_key\": \"abcdefghijklmnopqrstuvwxyz123456\"}.".into();
+        let v3 = l3.join("\n");
+        let v3_safe = redact_text(&v3).expect("should redact fake key");
+
+        let make_manifest = |slug: &str, rev: u32| {
+            serde_json::json!({
+                "doc": slug,
+                "revision": rev,
+                "source_ref": "docs/guide.md",
+                "source_kind": "markdown",
+                "sections": [{
+                    "slug": "body",
+                    "title": "Guide",
+                    "summary": "s",
+                    "chunks": [{ "seq": 0, "label": "all" }]
+                }],
+                "needs_review": []
+            })
+            .to_string()
+        };
+
+        let old_bm25: Vec<(i64, f64)>;
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")
+                .unwrap();
+            conn.execute_batch(SCHEMA_V4).unwrap();
+            conn.execute("UPDATE pot SET purged = 7 WHERE id = 1", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO documents VALUES ('guide', 3, 3, 12, 'docs/guide.md')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO documents VALUES ('gone', NULL, 9, 10, NULL)", [])
+                .unwrap();
+            for (rev, body) in [(1u32, &v1), (2, &v2), (3, &v3)] {
+                conn.execute(
+                    "INSERT INTO revisions VALUES ('guide', ?1, ?2)",
+                    params![rev, make_manifest("guide", rev)],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO texts (slug, section, seq, since, body) VALUES ('guide', 'body', 0, ?1, ?2)",
+                    params![rev, body],
+                )
+                .unwrap();
+            }
+            let last_text_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chunks (chunk_id, slug, section, seq, title, label, text_id, safe)
+                 VALUES (42, 'guide', 'body', 0, 'Guide', 'all', ?1, ?2)",
+                params![last_text_id, &v3_safe],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO words (rowid, title, label, body) VALUES (42, 'Guide', 'all', ?1)",
+                [&v3_safe],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO windows (window_id, chunk_id, ordinal, embedded) VALUES (100, 42, 0, 1)",
+                [],
+            )
+            .unwrap();
+            // Simulate higher deleted chunk_id / window_id values.
+            conn.execute("UPDATE sqlite_sequence SET seq = 90 WHERE name = 'chunks'", [])
+                .unwrap();
+            conn.execute("UPDATE sqlite_sequence SET seq = 250 WHERE name = 'windows'", [])
+                .unwrap();
+
+            let match_expr = build_fts5_match_expression("checkpoint alpha").unwrap();
+            old_bm25 = rows(
+                &conn,
+                "SELECT rowid, bm25(words, 2.0, 1.5, 1.0) FROM words WHERE words MATCH ?1 ORDER BY 2, 1",
+                [&match_expr],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+            // Keep WAL active with an uncheckpointed write by opening a reader first?
+            // Even without one, flush a second doc row in WAL mode via NO checkpoint.
+            conn.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+            conn.execute("UPDATE documents SET changed = 15 WHERE slug = 'guide'", [])
+                .unwrap();
+        }
+
+        // Convert once: no stale WAL/SHM sidecars remain after the swap.
+        upgrade_v4(dir.path()).unwrap();
+        assert!(!sidecar_path(&db_path, "-wal").exists());
+        assert!(!sidecar_path(&db_path, "-shm").exists());
+
+        // Calling again is idempotent (SQLite may create an empty WAL on open).
+        upgrade_v4(dir.path()).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"untouched");
+        assert_eq!(fs::metadata(sidecar_path(&db_path, "-wal")).map_or(0, |m| m.len()), 0);
+
+        let store = SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        for (rev, expected) in [(1u32, &v1), (2, &v2), (3, &v3)] {
+            let id = ResourceId {
+                doc: "guide".into(),
+                section: "body".into(),
+                seq: 0,
+                revision: Some(rev),
+            };
+            assert_eq!(store.texts(&pot, &[id]).unwrap(), vec![Some(expected.clone())]);
+        }
+
+        // Check sequences, purged, deleted highest, WAL-updated changed, and exact BM25.
+        store
+            .read(&pot, |conn| {
+                assert_eq!(purged(conn)?, 7);
+                let (highest, changed): (u32, i64) = conn
+                    .query_row("SELECT highest, changed FROM documents WHERE slug = 'gone'", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .map_err(map_sql_err)?;
+                assert_eq!((highest, changed), (9, 10));
+                let g_changed: i64 = conn
+                    .query_row("SELECT changed FROM documents WHERE slug = 'guide'", [], |r| r.get(0))
+                    .map_err(map_sql_err)?;
+                assert_eq!(g_changed, 15);
+                let seqs = read_sqlite_sequences(conn)?;
+                assert!(seqs.contains(&("chunks".into(), 90)));
+                assert!(seqs.contains(&("windows".into(), 250)));
+                let match_expr = build_fts5_match_expression("checkpoint alpha").unwrap();
+                let new_bm25: Vec<(i64, f64)> = rows(
+                    conn,
+                    "SELECT rowid, bm25(words, 2.0, 1.5, 1.0) FROM words WHERE words MATCH ?1 ORDER BY 2, 1",
+                    [&match_expr],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(new_bm25, old_bm25);
+                // Secret must NOT be searchable or returned in snippets.
+                let secret_hits = rows(
+                    conn,
+                    "SELECT rowid FROM words WHERE words MATCH '\"abcdefghijklmnopqrstuvwxyz123456\"'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                assert!(secret_hits.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        let hits = store
+            .search_resources(&pot, "checkpoint alpha", None, None, 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].snippet.contains("abcdefghijklmnopqrstuvwxyz123456"));
     }
 }
