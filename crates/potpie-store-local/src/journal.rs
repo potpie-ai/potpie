@@ -44,7 +44,7 @@ pub(crate) fn pack(json: &[u8]) -> Result<Vec<u8>, StoreError> {
 }
 
 /// The JSON of a stored value, in either encoding.
-fn unpack(stored: &[u8]) -> Result<Cow<'_, [u8]>, StoreError> {
+pub(crate) fn unpack(stored: &[u8]) -> Result<Cow<'_, [u8]>, StoreError> {
     let corrupt = |why: String| StoreError::Internal(format!("corrupt journal value: {why}"));
     match stored.split_first() {
         Some((b'{', _)) => Ok(Cow::Borrowed(stored)),

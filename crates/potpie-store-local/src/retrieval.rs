@@ -5,7 +5,7 @@ use std::ops::Bound;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use heed::types::SerdeBincode;
-use heed::{BytesDecode, BytesEncode, RoTxn, RwTxn};
+use heed::{BytesDecode, BytesEncode, PutFlags, RoTxn, RwTxn};
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::include::{is_knowledge, Include, Reads};
 use potpie_core::ontology::EvidenceStrength;
@@ -27,7 +27,9 @@ use crate::{allowed_claims, codec, incident, matching_names, Index, IndexMoves};
 
 // All formats share one mark. Replacing the tables at the same revision
 // must invalidate readers of the previous format too.
-const REVISION: &str = "retrieval_revision";
+pub(super) const REVISION: &str = "retrieval_revision";
+/// The tables that the mark speaks for.
+pub(super) const TABLES: [&str; 3] = ["claim_starts", "idx_service", "claim_ranks"];
 const FORMAT: u8 = 1;
 /// How many records of a family a kept page ranks again. A page of up to half
 /// as many leaves room for other records of the same claims.
@@ -286,10 +288,26 @@ impl PotDb {
             for item in self.claims.iter(txn).map_err(TxnErr::from_heed)? {
                 ids.insert(item.map_err(TxnErr::from_heed)?.0);
             }
+            // The tables are empty, so entries in the order of their keys fill
+            // each page.
+            let mut starts = Vec::new();
             let mut moves = IndexMoves::default();
             for id in ids {
                 let claim = self.full_claim(txn, id)?;
-                self.index_claim(txn, &mut moves, id, None, Some(&claim))?;
+                let (names, rank) = entry(&claim)?;
+                self.claim_ranks
+                    .put_with_flags(txn, PutFlags::APPEND, &id, &rank)
+                    .map_err(TxnErr::from_heed)?;
+                starts.extend(claim.interval.valid_at.map(|time| time_key(time, id)));
+                for name in &names {
+                    moves.add(Index::Service, id, None, Some(name));
+                }
+            }
+            starts.sort_unstable();
+            for key in &starts {
+                self.claim_starts
+                    .put_with_flags(txn, PutFlags::APPEND, key, &())
+                    .map_err(TxnErr::from_heed)?;
             }
             moves.write(self, txn)?;
             self.mark_retrieval(txn)

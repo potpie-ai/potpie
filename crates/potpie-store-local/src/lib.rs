@@ -35,6 +35,7 @@ pub mod db;
 pub mod journal;
 pub mod resources;
 mod retrieval;
+pub mod upgrade;
 pub mod vector;
 
 use std::collections::{BTreeMap, BTreeSet};
