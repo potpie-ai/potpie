@@ -40,7 +40,7 @@ use std::path::PathBuf;
 
 use heed::byteorder::BE;
 use heed::types::{Bytes, Str, U64};
-use heed::{Database, RoTxn, RwTxn};
+use heed::{Database, PutFlags, RoTxn, RwTxn};
 use potpie_core::claims::{ClaimInterval, ClaimRow, UtcMicros};
 use potpie_core::inspection::{Overview, Walk, MAX_NODES};
 use potpie_core::journal::{
@@ -472,9 +472,9 @@ fn write_claim(
     let Some(claim) = after.or(before) else {
         return Ok(());
     };
-    let ordinal = match claim_ordinal(db, wtxn, &claim.record_id)? {
-        Some(ordinal) => ordinal,
-        None => db.alloc_ordinal(wtxn)?,
+    let (ordinal, is_new) = match claim_ordinal(db, wtxn, &claim.record_id)? {
+        Some(ordinal) => (ordinal, false),
+        None => (db.alloc_ordinal(wtxn)?, true),
     };
     let (old_text, new_text) = (before.map(claim_text), after.map(claim_text));
     if old_text != new_text {
@@ -493,9 +493,15 @@ fn write_claim(
     match after {
         Some(after) => {
             let bytes = encode(after)?;
-            db.claims
-                .put(wtxn, &ordinal, &bytes)
-                .map_err(TxnErr::from_heed)?;
+            if is_new {
+                db.claims
+                    .put_with_flags(wtxn, PutFlags::APPEND, &ordinal, &bytes)
+                    .map_err(TxnErr::from_heed)?;
+            } else {
+                db.claims
+                    .put(wtxn, &ordinal, &bytes)
+                    .map_err(TxnErr::from_heed)?;
+            }
             db.claim_by_record_id
                 .put(wtxn, &after.record_id, &ordinal)
                 .map_err(TxnErr::from_heed)?;
@@ -649,10 +655,10 @@ fn commit(
         &delta_bytes,
     );
     db.commits
-        .put(wtxn, &header.sequence, &encode(&header)?)
+        .put_with_flags(wtxn, PutFlags::APPEND, &header.sequence, &encode(&header)?)
         .map_err(TxnErr::from_heed)?;
     db.commit_deltas
-        .put(wtxn, &header.sequence, &delta_bytes)
+        .put_with_flags(wtxn, PutFlags::APPEND, &header.sequence, &delta_bytes)
         .map_err(TxnErr::from_heed)?;
     journal.sequence = header.sequence;
     journal.head = Some(header.commit_id.clone());
