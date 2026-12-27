@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use heed::types::SerdeBincode;
 use heed::{BytesDecode, BytesEncode, RoTxn, RwTxn};
@@ -9,8 +10,8 @@ use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::include::{is_knowledge, Include, Reads};
 use potpie_core::ontology::EvidenceStrength;
 use potpie_core::ranking::{
-    claim_similarity, combine_factors, recency_score, unscored_similarity, Place, RankingWeights,
-    DEFAULT_HALF_LIFE_SECS,
+    claim_similarity, combine_factors, recency_score, unscored_similarity, FreshnessPreference,
+    Place, RankingWeights, DEFAULT_HALF_LIFE_SECS,
 };
 use potpie_core::scope::CodeScope;
 use potpie_core::search::QueryWords;
@@ -28,6 +29,13 @@ use crate::{allowed_claims, codec, incident, matching_names, Index, IndexMoves};
 // must invalidate readers of the previous format too.
 const REVISION: &str = "retrieval_revision";
 const FORMAT: u8 = 1;
+/// How many records of a family a kept page ranks again. A page of up to half
+/// as many leaves room for other records of the same claims.
+const SHORTLIST: usize = 128;
+/// How many pages a pot keeps. A question that names no family fills nine.
+const KEPT_PAGES: usize = 64;
+/// More than the arithmetic of two scores can differ.
+const ROUNDING: f64 = 1e-12;
 // A service slug cannot contain a star.
 const EVERY_SERVICE: &str = "*";
 
@@ -86,6 +94,152 @@ pub(super) fn entry(claim: &ClaimRow) -> Result<(Vec<String>, Vec<u8>), StoreErr
     let bytes =
         SerdeBincode::bytes_encode(&rank).map_err(|e| StoreError::Internal(e.to_string()))?;
     Ok((names, bytes.into_owned()))
+}
+
+/// What a page without a query or a scope depends on, besides the time.
+#[derive(PartialEq)]
+struct Question {
+    /// The indexes and the revision (`MAP-2`).
+    stamp: [u8; 9],
+    /// Without its moment. A restricted reader never gets here.
+    filter: ClaimQueryFilter,
+    families: Vec<Include>,
+    open: bool,
+    freshness: FreshnessPreference,
+    limit: usize,
+}
+
+/// The records that can win a page for a while, and what bounds the others.
+///
+/// A score falls with the age of its claim, so it is made again for each
+/// question. The recency of every claim here falls by the same factor, and a
+/// score is linear in it. So a record that scores `a` now and would score `b`
+/// without any recency has a score of `a * decay + b * (1 - decay)` later.
+/// The highest `a` and the highest `b` of all others bound each of them.
+struct KeptPage {
+    question: Arc<Question>,
+    family: Include,
+    at: UtcMicros,
+    /// When the next claim starts or ends.
+    until: UtcMicros,
+    distinct: usize,
+    ids: Vec<u32>,
+    others: Others,
+}
+
+impl KeptPage {
+    /// No other record has a higher score at `at`.
+    fn bound(&self, at: UtcMicros) -> f64 {
+        let freshness = self.question.freshness;
+        let decay = recency_score(Some(self.at), at, DEFAULT_HALF_LIFE_SECS, freshness);
+        self.others.now * decay + self.others.stale * (1.0 - decay) + ROUNDING
+    }
+}
+
+/// The pages of one revision that spare the next question a full scan (`MAP-5`).
+#[derive(Default)]
+pub(crate) struct KeptPages(Mutex<Vec<Arc<KeptPage>>>);
+
+impl KeptPages {
+    fn find(&self, question: &Question, family: Include, at: UtcMicros) -> Option<Arc<KeptPage>> {
+        let pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let page = pages.iter().find(|one| {
+            one.family == family && (one.at..one.until).contains(&at) && *one.question == *question
+        });
+        page.cloned()
+    }
+
+    fn keep(&self, page: KeptPage) {
+        let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pages.retain(|one| {
+            one.question.stamp == page.question.stamp
+                && (one.family != page.family || *one.question != *page.question)
+        });
+        if pages.len() == KEPT_PAGES {
+            pages.remove(0);
+        }
+        pages.push(Arc::new(page));
+    }
+}
+
+/// The highest scores among the records that a shortlist leaves out.
+#[derive(Default)]
+struct Others {
+    now: f64,
+    /// Without any recency.
+    stale: f64,
+}
+
+/// The best records of a scan. One claim can have several of them.
+#[derive(Default)]
+struct Shortlist {
+    best: Vec<(f64, f64, u32)>,
+    others: Others,
+}
+
+impl Shortlist {
+    /// `stale` is the score without recency, which is never the higher one.
+    fn offer(&mut self, id: u32, now: f64, stale: impl FnOnce() -> f64) {
+        if now > self.others.now {
+            self.best.push((now, stale(), id));
+            if self.best.len() == 2 * SHORTLIST {
+                self.cut();
+            }
+        } else if now > self.others.stale {
+            self.others.stale = self.others.stale.max(stale());
+        }
+    }
+
+    fn cut(&mut self) {
+        if self.best.len() <= SHORTLIST {
+            return;
+        }
+        let best_first = |a: &(f64, f64, u32), b: &(f64, f64, u32)| b.0.total_cmp(&a.0);
+        self.best.select_nth_unstable_by(SHORTLIST, best_first);
+        for (now, stale, _) in self.best.drain(SHORTLIST..) {
+            self.others.now = self.others.now.max(now);
+            self.others.stale = self.others.stale.max(stale);
+        }
+    }
+}
+
+/// The best record of each claim. The stable full sort sees records in ID
+/// order, so this picks the same one per key *before* preferring whole words
+/// (RET-3). It has no breakdown, which only the page needs.
+struct Winners<'txn>(HashMap<&'txn str, (u32, &'txn str, f64)>);
+
+impl<'txn> Winners<'txn> {
+    fn keep(&mut self, id: u32, rank: &Standing<'txn>, score: f64) {
+        let hit = (id, rank.record, score);
+        let best = self.0.entry(rank.key).or_insert(hit);
+        if score > best.2 || (score == best.2 && rank.record < best.1) {
+            *best = hit;
+        }
+    }
+
+    fn best(self, every_word: &RoaringBitmap, limit: usize) -> Vec<(Place<&'txn str>, u32)> {
+        let mut ordered: Vec<_> = self
+            .0
+            .into_iter()
+            .map(|(key, (id, _, score))| {
+                let has_every_word = every_word.contains(id);
+                (
+                    Place {
+                        has_every_word,
+                        score,
+                        key,
+                    },
+                    id,
+                )
+            })
+            .collect();
+        if ordered.len() > limit {
+            ordered.select_nth_unstable_by(limit, |a, b| a.0.best_first(&b.0));
+            ordered.truncate(limit);
+        }
+        ordered.sort_unstable_by(|a, b| a.0.best_first(&b.0));
+        ordered
+    }
 }
 
 impl PotDb {
@@ -300,8 +454,20 @@ impl PotDb {
                 Some(previous) => previous & ids,
             });
         }
+        let question = Question {
+            stamp: self.retrieval_stamp(txn)?,
+            filter: ClaimQueryFilter {
+                active_at: None,
+                ..filter.clone()
+            },
+            families: lookup.families.to_vec(),
+            open: lookup.open,
+            freshness: lookup.freshness,
+            limit: lookup.limit,
+        };
         let search = Search {
             lookup,
+            question: Arc::new(question),
             at,
             query,
             similar,
@@ -312,6 +478,25 @@ impl PotDb {
             Ok((family, page))
         });
         pages.collect::<Result<_, StoreError>>().map(Some)
+    }
+
+    /// When other claims hold than at `at`, if nobody writes.
+    fn next_change(&self, txn: &RoTxn<'_>, at: UtcMicros) -> Result<UtcMicros, StoreError> {
+        // Without every end nobody knows (`MAP-3`).
+        if !self.has_every_end(txn)? {
+            return Ok(at);
+        }
+        let last = time_key(at, u32::MAX);
+        let later = (Bound::Excluded(&last[..]), Bound::Unbounded);
+        let starts = self.claim_starts.range(txn, &later).map_err(map_heed_err)?;
+        let ends = self.ends_after(txn, at)?;
+        let start = starts.map(|one| one.map(|(key, ())| key)).next();
+        let end = ends.map(|one| one.map(|(key, _)| key)).next();
+        let mut next = UtcMicros(i64::MAX);
+        for key in [start, end].into_iter().flatten() {
+            next = next.min(read_time_key(key.map_err(map_heed_err)?)?.1);
+        }
+        Ok(next)
     }
 
     /// Those of a family's claims that fit the scope, by whatever leads to
@@ -423,6 +608,7 @@ struct Chosen {
 /// Computed once, for the pages of all families.
 struct Search<'a> {
     lookup: &'a ExactLookup<'a>,
+    question: Arc<Question>,
     at: UtcMicros,
     query: String,
     every_word: RoaringBitmap,
@@ -453,17 +639,19 @@ impl Search<'_> {
         let fallback = unscored_similarity(in_family.map(|(_, &sim)| sim));
         let querying = !self.query.is_empty();
         let weights = RankingWeights::for_context(querying, self.lookup.freshness);
-        let combine = |rank: &Standing<'_>, fit, similarity| {
-            let age = recency_score(
+        let recency = |rank: &Standing<'_>| {
+            recency_score(
                 rank.start,
                 self.at,
                 DEFAULT_HALF_LIFE_SECS,
                 self.lookup.freshness,
-            );
+            )
+        };
+        let combine = |rank: &Standing<'_>, recency, fit, similarity| {
             combine_factors(
                 Some(rank.strength),
                 rank.confidence,
-                age,
+                recency,
                 fit,
                 rank.corroboration,
                 similarity,
@@ -486,63 +674,81 @@ impl Search<'_> {
                 self.similar.get(&id).copied().or_else(|| {
                     claim_similarity(None, querying && rank.text.contains(&self.query))
                 });
-            combine(&rank.standing, fit, similarity)
+            combine(&rank.standing, recency(&rank.standing), fit, similarity)
         };
-        // The stable full sort sees records in ID order. Pick the same record
-        // per key *before* preferring whole words (RET-3). Keep the breakdown
-        // only for the page, not every distinct key in the pot.
         let matches = ids.len() as usize;
-        let mut winners = HashMap::with_capacity(matches);
-        let mut keep = |id, rank: &Standing<'txn>, value| {
-            let hit = (id, rank.record, value);
-            let best = winners.entry(rank.key).or_insert(hit);
-            if value > best.2 || (value == best.2 && rank.record < best.1) {
-                *best = hit;
-            }
-        };
-        // For a broad standing question, avoid a tree descent per claim.
-        // Narrow families still seek straight to their own records.
-        if !querying && !scoped && ids.len() * 8 > db.claim_ranks.len(txn).map_err(map_heed_err)? {
-            let mut seen = 0;
-            for entry in db.claim_ranks.iter(txn).map_err(map_heed_err)? {
-                let (id, bytes) = entry.map_err(map_heed_err)?;
-                if ids.contains(id) {
-                    let rank: Standing = SerdeBincode::bytes_decode(bytes)
-                        .map_err(|e| StoreError::Internal(e.to_string()))?;
-                    keep(id, &rank, combine(&rank, None, None).0);
-                    seen += 1;
+        let limit = self.lookup.limit;
+        let keeps =
+            !querying && !scoped && matches > SHORTLIST && (1..=SHORTLIST / 2).contains(&limit);
+        let mut found = None;
+        if keeps {
+            let kept = &db.kept_pages;
+            if let Some(kept) = kept.find(&self.question, family, self.at) {
+                let mut winners = Winners(HashMap::with_capacity(kept.ids.len()));
+                for &id in &kept.ids {
+                    let rank = db.rank(txn, id)?;
+                    winners.keep(id, &rank.standing, score(id, &rank).0);
+                }
+                let ordered = winners.best(&self.every_word, limit);
+                // A record that was left out, also another one of a claim on
+                // the page, must be worse than all of the page. On a tie the
+                // key would decide, and nobody kept it.
+                let worst = ordered.get(limit - 1).map(|(place, _)| place.score);
+                if worst.is_some_and(|worst| worst > kept.bound(self.at)) {
+                    found = Some((ordered, kept.distinct));
                 }
             }
-            if seen != matches {
-                return Err(StoreError::Internal("missing claim ranks".into()));
-            }
+        }
+        let (ordered, distinct) = if let Some(found) = found {
+            found
         } else {
-            for id in ids {
-                let rank = db.rank(txn, id)?;
-                keep(id, &rank.standing, score(id, &rank).0);
+            let mut winners = Winners(HashMap::with_capacity(matches));
+            let mut shortlist = Shortlist::default();
+            let mut keep = |id, rank: &Standing<'txn>, score| {
+                winners.keep(id, rank, score);
+                if keeps {
+                    let recency = if rank.start.is_some() { 0.0 } else { 0.5 };
+                    shortlist.offer(id, score, || combine(rank, recency, None, None).0);
+                }
+            };
+            // For a broad standing question, avoid a tree descent per claim.
+            // Narrow families still seek straight to their own records.
+            let ranked = db.claim_ranks.len(txn).map_err(map_heed_err)?;
+            if !querying && !scoped && ids.len() * 8 > ranked {
+                let mut seen = 0;
+                for entry in db.claim_ranks.iter(txn).map_err(map_heed_err)? {
+                    let (id, bytes) = entry.map_err(map_heed_err)?;
+                    if ids.contains(id) {
+                        let rank: Standing = SerdeBincode::bytes_decode(bytes)
+                            .map_err(|e| StoreError::Internal(e.to_string()))?;
+                        keep(id, &rank, combine(&rank, recency(&rank), None, None).0);
+                        seen += 1;
+                    }
+                }
+                if seen != matches {
+                    return Err(StoreError::Internal("missing claim ranks".into()));
+                }
+            } else {
+                for id in ids {
+                    let rank = db.rank(txn, id)?;
+                    keep(id, &rank.standing, score(id, &rank).0);
+                }
             }
-        }
-        let distinct = winners.len();
-        let mut ordered: Vec<_> = winners
-            .into_iter()
-            .map(|(key, (id, _, score))| {
-                let has_every_word = self.every_word.contains(id);
-                (
-                    Place {
-                        has_every_word,
-                        score,
-                        key,
-                    },
-                    id,
-                )
-            })
-            .collect();
-        let limit = self.lookup.limit;
-        if ordered.len() > limit {
-            ordered.select_nth_unstable_by(limit, |a, b| a.0.best_first(&b.0));
-            ordered.truncate(limit);
-        }
-        ordered.sort_unstable_by(|a, b| a.0.best_first(&b.0));
+            let distinct = winners.0.len();
+            if keeps {
+                shortlist.cut();
+                db.kept_pages.keep(KeptPage {
+                    question: Arc::clone(&self.question),
+                    family,
+                    at: self.at,
+                    until: db.next_change(txn, self.at)?,
+                    distinct,
+                    ids: shortlist.best.iter().map(|&(_, _, id)| id).collect(),
+                    others: shortlist.others,
+                });
+            }
+            (winners.best(&self.every_word, limit), distinct)
+        };
         let mut best = Vec::with_capacity(ordered.len());
         for (place, id) in ordered {
             let (_, breakdown) = score(id, &db.rank(txn, id)?);
@@ -565,11 +771,11 @@ impl Search<'_> {
 mod tests {
     use super::*;
     use potpie_core::claims::ClaimInterval;
-    use potpie_core::ranking::FreshnessPreference;
     use potpie_store::delta::{Change, Delta};
     use potpie_store::{
         ClaimIndex, Embedder, HashEmbedder, LocalStoreOptions, Near, PotId, Reader,
     };
+    use proptest::prelude::*;
     use tempfile::TempDir;
 
     use crate::LmdbStore;
@@ -744,5 +950,337 @@ mod tests {
             )],
         );
         scans("absent", "service:absent", &everything);
+    }
+
+    const SECOND: i64 = UtcMicros::MICROS_PER_SEC;
+    const DAY: i64 = 86_400 * SECOND;
+
+    /// A claim on the timeline that began at `start`.
+    fn event(number: usize, start: i64) -> ClaimRow {
+        let id = format!("e{number:04}");
+        let mut event = row(&id, &format!("activity:{number}"), "TOUCHED", "service:web");
+        event.interval.valid_at = Some(UtcMicros(start));
+        event
+    }
+
+    fn timeline(limit: usize) -> ExactLookup<'static> {
+        ExactLookup {
+            families: &[Include::Timeline],
+            open: false,
+            services: vec![],
+            topology: None,
+            query: "",
+            near: None,
+            freshness: FreshnessPreference::Balanced,
+            limit,
+        }
+    }
+
+    fn kept(store: &LmdbStore) -> Vec<Arc<KeptPage>> {
+        let db = store.pool.get_or_open(&pot()).unwrap();
+        let pages = db.kept_pages.0.lock().unwrap();
+        pages.clone()
+    }
+
+    /// The answer in a form that differs if any bit of a score does.
+    fn exactly(pages: &BTreeMap<Include, ClaimPage>) -> String {
+        let pages = pages.iter().map(|(family, page)| {
+            let best = page.best.iter().map(|hit| {
+                let id = &hit.claim.record_id;
+                (id, hit.score.to_bits(), hit.breakdown, hit.has_words)
+            });
+            let best: Vec<_> = best.collect();
+            format!("{family:?} {} {} {best:?}", page.matches, page.distinct)
+        });
+        pages.collect::<Vec<_>>().join("\n")
+    }
+
+    /// Asks, checks the answer against a full scan, and returns when the scan
+    /// was that the answer came from.
+    fn scanned_at(store: &LmdbStore, at: i64, lookup: &ExactLookup<'_>) -> i64 {
+        let answer = exactly(&ask(store, at, lookup).unwrap());
+        let before = kept(store);
+        let db = store.pool.get_or_open(&pot()).unwrap();
+        db.kept_pages.0.lock().unwrap().clear();
+        assert_eq!(answer, exactly(&ask(store, at, lookup).unwrap()), "at {at}");
+        db.kept_pages.0.lock().unwrap().clone_from(&before);
+        before.last().expect("a page is kept").at.0
+    }
+
+    /// 300 claims, one second apart.
+    fn events() -> (TempDir, LmdbStore) {
+        let dir = TempDir::new().unwrap();
+        let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        add(&store, (0..300).map(|n| event(n, NOW - n as i64 * SECOND)));
+        (dir, store)
+    }
+
+    /// MAP-5: a kept page has the scores of the moment that asks, and only
+    /// while time takes nobody in or out.
+    #[test]
+    fn a_kept_page_lasts_until_a_claim_starts_or_ends() {
+        let (_dir, store) = events();
+        let page = timeline(12);
+        assert_eq!(scanned_at(&store, NOW, &page), NOW);
+        assert_eq!(scanned_at(&store, NOW + DAY, &page), NOW);
+        let score = |at| ask(&store, at, &page).unwrap()[&Include::Timeline].best[0].score;
+        assert!(score(NOW + DAY) < score(NOW));
+        // The clock went back, first with the same claims.
+        assert_eq!(scanned_at(&store, NOW + 9, &page), NOW);
+        let older = NOW - 1;
+        assert_eq!(scanned_at(&store, older, &page), older);
+        assert_eq!(scanned_at(&store, NOW + 9, &page), NOW + 9);
+        assert_eq!(scanned_at(&store, NOW + 5, &page), NOW + 5);
+
+        let mut ends = event(301, NOW);
+        ends.interval.valid_until = Some(UtcMicros(NOW + 50));
+        add(&store, [event(300, NOW + 20), ends]);
+        for (at, scanned) in [
+            (NOW, NOW),
+            (NOW + 19, NOW),
+            (NOW + 20, NOW + 20),
+            (NOW + 49, NOW + 20),
+            (NOW + 50, NOW + 50),
+            (NOW + DAY, NOW + 50),
+        ] {
+            assert_eq!(scanned_at(&store, at, &page), scanned);
+        }
+    }
+
+    #[test]
+    fn a_kept_page_belongs_to_one_revision_and_its_indexes() {
+        let (_dir, store) = events();
+        let page = timeline(12);
+        assert_eq!(scanned_at(&store, NOW, &page), NOW);
+        // Vectors are no part of it.
+        let embedder = HashEmbedder::default();
+        store.embed_claims(&pot(), &embedder, usize::MAX).unwrap();
+        assert_eq!(scanned_at(&store, NOW + 1, &page), NOW);
+        // The same number of claims, and other ones.
+        let db = store.pool.get_or_open(&pot()).unwrap();
+        let first = event(0, NOW);
+        let mut better = first.clone();
+        better.evidence_strength = EvidenceStrength::Attested;
+        let delta = Delta {
+            entities: vec![],
+            claims: vec![Change {
+                before: Some(first),
+                after: Some(better),
+            }],
+        };
+        db.write_txn(|txn| crate::commit(&db, txn, &delta, None, true, "test").map(drop))
+            .unwrap();
+        assert_eq!(scanned_at(&store, NOW + 2, &page), NOW + 2);
+        assert_eq!(kept(&store).len(), 1);
+        // Without the mark of the indexes no page counts, kept or not.
+        db.write_txn(|txn| {
+            db.meta.delete(txn, REVISION).map_err(TxnErr::from_heed)?;
+            Ok(())
+        })
+        .unwrap();
+        let filter = ClaimQueryFilter {
+            active_at: Some(UtcMicros(NOW + 2)),
+            ..Default::default()
+        };
+        let whole = Reader::whole(&pot());
+        assert!(store.exact_pages(&whole, &filter, &page).unwrap().is_none());
+        db.complete_retrieval().unwrap();
+        // Another reader never gets a page of the whole pot.
+        let some = potpie_core::visibility::Allowed::only(vec![1], &[]).unwrap();
+        let restricted = Reader {
+            pot_id: pot(),
+            allowed: Some(Arc::new(some)),
+        };
+        let pages = store.exact_pages(&restricted, &filter, &page).unwrap();
+        assert!(pages.is_none());
+    }
+
+    #[test]
+    fn every_other_question_has_a_kept_page_of_its_own() {
+        let (_dir, store) = events();
+        let raw = ExactLookup {
+            families: &[Include::RawGraph],
+            ..timeline(12)
+        };
+        let both = ExactLookup {
+            families: &[Include::Timeline, Include::RawGraph],
+            ..timeline(12)
+        };
+        let fresh = ExactLookup {
+            freshness: FreshnessPreference::Fresh,
+            ..timeline(12)
+        };
+        let historical = ExactLookup {
+            freshness: FreshnessPreference::Historical,
+            ..timeline(12)
+        };
+        let questions = [timeline(12), timeline(13), raw, both, fresh, historical];
+        for (at, question) in (NOW..).zip(&questions) {
+            assert_eq!(scanned_at(&store, at, question), at);
+        }
+        assert_eq!(kept(&store).len(), 7);
+        // Another filter, with the same number of claims.
+        let filter = ClaimQueryFilter {
+            active_at: Some(UtcMicros(NOW + 10)),
+            predicates: vec!["TOUCHED".into()],
+            ..Default::default()
+        };
+        let whole = Reader::whole(&pot());
+        store.exact_pages(&whole, &filter, &timeline(12)).unwrap();
+        assert_eq!(kept(&store).last().unwrap().at.0, NOW + 10);
+
+        // A page that needs most of the shortlist, a scope or a text keeps none.
+        let count = kept(&store).len();
+        let scoped = ExactLookup {
+            services: vec!["web".into()],
+            ..timeline(12)
+        };
+        let text = ExactLookup {
+            services: vec!["web".into()],
+            query: "touched",
+            ..timeline(12)
+        };
+        for question in [timeline(SHORTLIST / 2 + 1), scoped, text] {
+            ask(&store, NOW + 11, &question).unwrap();
+        }
+        assert_eq!(kept(&store).len(), count);
+        // What is kept has a bound.
+        for (at, limit) in (NOW + 12..).zip((1..=SHORTLIST / 2).chain(1..=SHORTLIST / 2)) {
+            for freshness in [FreshnessPreference::Fresh, FreshnessPreference::Balanced] {
+                let question = ExactLookup {
+                    freshness,
+                    ..timeline(limit)
+                };
+                ask(&store, at, &question).unwrap();
+            }
+        }
+        let pages = kept(&store);
+        assert_eq!(pages.len(), KEPT_PAGES);
+        assert!(pages.iter().all(|page| page.ids.len() == SHORTLIST));
+    }
+
+    /// RNK-5: the key decides between equal scores, and the page keeps no key.
+    #[test]
+    fn a_tie_at_the_end_of_a_page_needs_a_scan() {
+        let dir = TempDir::new().unwrap();
+        let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        add(&store, (0..300).map(|n| event(n, 0)));
+        let page = timeline(12);
+        for at in [NOW, NOW + 1, NOW + DAY] {
+            assert_eq!(scanned_at(&store, at, &page), at);
+        }
+        // Twelve better ones end the tie at the cut. Among them it is no matter.
+        add(&store, (300..312).map(|n| event(n, NOW)));
+        assert_eq!(scanned_at(&store, NOW, &page), NOW);
+        assert_eq!(scanned_at(&store, NOW + 1, &page), NOW);
+    }
+
+    /// The best records can all be of a few claims, too few for a page.
+    #[test]
+    fn a_shortlist_with_too_few_claims_needs_a_scan() {
+        let dir = TempDir::new().unwrap();
+        let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        let mut events: Vec<_> = (0..300)
+            .map(|n| event(n, NOW - n as i64 * SECOND))
+            .collect();
+        for event in &mut events[..200] {
+            event.claim_key = "key".into();
+        }
+        add(&store, events);
+        assert_eq!(scanned_at(&store, NOW, &timeline(1)), NOW);
+        assert_eq!(scanned_at(&store, NOW + 1, &timeline(1)), NOW);
+        for at in [NOW, NOW + 1] {
+            assert_eq!(scanned_at(&store, at, &timeline(2)), at);
+        }
+    }
+
+    /// What is new now loses to what was always more certain. That can also be
+    /// another record of a claim on the page.
+    #[test]
+    fn a_page_that_age_can_change_needs_a_scan() {
+        for same_claims in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+            let new = (0..200).map(|n| event(n, NOW - n as i64 * 60 * SECOND));
+            let old = (0..200).map(|n| {
+                let mut old = event(200 + n, NOW - 1_000 * DAY - n as i64);
+                old.evidence_strength = EvidenceStrength::Attested;
+                old.confidence = Some(0.76);
+                if same_claims {
+                    old.claim_key = format!("key-e{n:04}");
+                }
+                old
+            });
+            add(&store, new.chain(old));
+            let page = timeline(12);
+            let first = |at| {
+                let pages = ask(&store, at, &page).unwrap();
+                pages[&Include::Timeline].best[0].claim.record_id.clone()
+            };
+            assert_eq!(scanned_at(&store, NOW, &page), NOW);
+            assert_eq!(first(NOW), "e0000");
+            assert_eq!(scanned_at(&store, NOW + DAY, &page), NOW);
+            let later = NOW + 400 * DAY;
+            assert_eq!(scanned_at(&store, later, &page), later);
+            assert_eq!(first(later), "e0200");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Whatever the claims are and whenever somebody asks, a kept page is
+        /// the page of a full scan. `scanned_at` compares them.
+        #[test]
+        fn a_kept_page_is_the_page_of_a_full_scan(
+            claims in prop::collection::vec(
+                (
+                    0usize..260,
+                    // Many are new, and what is old and certain wins later.
+                    prop_oneof![
+                        6 => (Just((EvidenceStrength::Stated, Some(1.0))), -10i64..20),
+                        1 => (Just((EvidenceStrength::Attested, Some(0.76))), 0i64..200),
+                        2 => (Just((EvidenceStrength::Deterministic, Some(0.65))), 100i64..200),
+                    ],
+                    prop::bool::weighted(0.95),
+                    prop::option::weighted(0.05, 0i64..90),
+                    1usize..3,
+                ),
+                250..420,
+            ),
+            // Otherwise every claim holds all the time, and pages last.
+            changes in any::<bool>(),
+            steps in prop::collection::vec((0i64..40, 0i64..DAY), 1..8),
+            limit in 1usize..30,
+            freshness in prop::sample::select(vec![
+                FreshnessPreference::Fresh,
+                FreshnessPreference::Balanced,
+                FreshnessPreference::Historical,
+            ]),
+        ) {
+            let dir = TempDir::new().unwrap();
+            let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+            let claims = claims.into_iter().enumerate().map(|(n, claim)| {
+                let (key, ((strength, confidence), age), starts, end, sources) = claim;
+                let mut event = event(n, 0);
+                event.claim_key = format!("key-{key}");
+                event.evidence_strength = strength;
+                event.confidence = confidence;
+                let age = if changes { age } else { age.max(1) };
+                event.interval.valid_at = starts.then_some(UtcMicros(NOW - age * DAY + n as i64));
+                let end = end.filter(|_| changes);
+                event.interval.invalid_at = end.map(|end| UtcMicros(NOW + end * DAY));
+                event.source_refs = (0..sources).map(|one| one.to_string()).collect();
+                event
+            });
+            add(&store, claims);
+            let page = ExactLookup { freshness, ..timeline(limit) };
+            let mut at = NOW;
+            scanned_at(&store, at, &page);
+            for (days, rest) in steps {
+                at += days * DAY + rest;
+                scanned_at(&store, at, &page);
+            }
+        }
     }
 }

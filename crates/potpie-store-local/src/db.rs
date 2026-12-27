@@ -18,6 +18,7 @@ use potpie_store::{DurabilityMode, LocalStoreOptions, PotId, Revision, StoreErro
 use roaring::RoaringBitmap;
 
 use crate::codec;
+use crate::retrieval::KeptPages;
 
 /// Named database capacity for one LMDB environment.
 pub const MAX_NAMED_DBS: u32 = 25;
@@ -146,6 +147,8 @@ pub struct PotDb {
     pub(crate) idx_service: Database<Str, Bytes>,
     pub(crate) claim_ranks: Database<U32<BE>, Bytes>,
     pub(crate) retrieval_checked: OnceLock<()>,
+    /// Shortlists for standing questions, of one revision (`MAP-5`).
+    pub(crate) kept_pages: KeptPages,
     /// What an upgrade read from a Python release and could not put anywhere
     /// else, as JSON under `<kind>/<id>` (`UPG-14`). Only an upgrade writes it.
     pub legacy: Database<Str, Bytes>,
@@ -306,6 +309,7 @@ impl PotDb {
             idx_service,
             claim_ranks,
             retrieval_checked: OnceLock::new(),
+            kept_pages: KeptPages::default(),
             legacy,
             bitmap_cache: RwLock::new(HotBitmapCache::default()),
             write_epoch: AtomicU64::new(1),
