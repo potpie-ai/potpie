@@ -259,6 +259,10 @@ impl QueryWords {
         )
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Borrows the distinct words in unspecified order.
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(String::as_str)
@@ -267,10 +271,14 @@ impl QueryWords {
     /// Whether each word of the query is a word of `text`, in any case. A query
     /// without words is in no text.
     pub fn all_in(&self, text: &str) -> bool {
-        let text = text.to_lowercase();
+        self.all_in_lowercase(&text.to_lowercase())
+    }
+
+    /// The same for a text that is in lowercase already.
+    pub fn all_in_lowercase(&self, text: &str) -> bool {
         let mut missing: HashSet<&str> = self.0.iter().map(String::as_str).collect();
         !missing.is_empty()
-            && whole_words(&text).any(|word| missing.remove(word) && missing.is_empty())
+            && whole_words(text).any(|word| missing.remove(word) && missing.is_empty())
     }
 }
 

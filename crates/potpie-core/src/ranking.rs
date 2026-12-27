@@ -5,6 +5,7 @@
 //! `potpie_context_engine/domain/ranking.py` and
 //! `application/services/read_orchestrator.py`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -146,9 +147,9 @@ impl TaskContext {
 
 /// One result and its scoring inputs.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Candidate<T> {
+pub struct Candidate<'a, T> {
     /// Stable identity for ordering equal results.
-    pub candidate_key: String,
+    pub candidate_key: Cow<'a, str>,
     /// Value returned to the caller.
     pub payload: T,
     /// Evidence tier of the assertion.
@@ -190,9 +191,9 @@ pub struct ScoreBreakdown {
 
 /// A candidate with its score and explanation.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RankedItem<T> {
+pub struct RankedItem<'a, T> {
     /// Original result and inputs.
-    pub candidate: Candidate<T>,
+    pub candidate: Candidate<'a, T>,
     /// Combined value used for ordering.
     pub score: f64,
     /// Factors behind the score.
@@ -275,7 +276,7 @@ pub fn unscored_similarity(measured: impl Iterator<Item = f64>) -> f64 {
         .max(0.0)
 }
 
-pub fn unscored_similarity_for_pool<T>(pool: &[Candidate<T>]) -> f64 {
+pub fn unscored_similarity_for_pool<T>(pool: &[Candidate<'_, T>]) -> f64 {
     unscored_similarity(pool.iter().filter_map(|c| c.semantic_similarity))
 }
 
@@ -411,15 +412,15 @@ pub fn combine_factors(
 }
 
 /// Rank a pool of candidates deterministically (descending score, ascending `candidate_key`).
-pub fn rank_candidates<T>(
-    candidates: Vec<Candidate<T>>,
+pub fn rank_candidates<'a, T>(
+    candidates: Vec<Candidate<'a, T>>,
     context: &TaskContext,
     half_life_secs: f64,
-) -> Vec<RankedItem<T>> {
+) -> Vec<RankedItem<'a, T>> {
     let weights = RankingWeights::for_context(context.is_querying(), context.freshness_preference);
     let unscored_sim = unscored_similarity_for_pool(&candidates);
 
-    let mut ranked: Vec<RankedItem<T>> = candidates
+    let mut ranked: Vec<RankedItem<'a, T>> = candidates
         .into_iter()
         .map(|cand| {
             let recency = recency_score(
@@ -568,7 +569,10 @@ pub fn merge_family_items<T>(
 }
 
 /// Convenience truncation matching `domain/ranking.py::truncate`.
-pub fn truncate_ranked<T>(mut items: Vec<RankedItem<T>>, max_items: usize) -> Vec<RankedItem<T>> {
+pub fn truncate_ranked<T>(
+    mut items: Vec<RankedItem<'_, T>>,
+    max_items: usize,
+) -> Vec<RankedItem<'_, T>> {
     items.truncate(max_items);
     items
 }

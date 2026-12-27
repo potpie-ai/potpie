@@ -1137,7 +1137,7 @@ fn read_allowed(
     filter: &ClaimQueryFilter,
     allowed: &RoaringBitmap,
 ) -> Result<Vec<(u32, ClaimRow)>, StoreError> {
-    let mut out = Vec::with_capacity(allowed.len().min(256) as usize);
+    let mut out = Vec::with_capacity(allowed.len() as usize);
     visit_allowed(db, rtxn, reader, filter, allowed, |ord, row| {
         out.push((ord, row))
     })?;
@@ -1190,8 +1190,17 @@ impl ClaimQuery for LmdbStore {
     ) -> Result<Vec<ClaimRow>, StoreError> {
         let db = self.pool.get_or_open(&reader.pot_id)?;
         db.read_txn(|rtxn| {
-            let found = matching_claims(&db, rtxn, reader, filter)?;
-            Ok(found.into_iter().map(|(_, claim)| claim).collect())
+            let allowed = allowed_claims(&db, rtxn, filter)?;
+            // A second list without the ordinals would copy every row.
+            let mut found = Vec::with_capacity(allowed.len() as usize);
+            visit_allowed(&db, rtxn, reader, filter, &allowed, |_, row| {
+                found.push(row)
+            })?;
+            found.sort_by(|a, b| a.record_id.cmp(&b.record_id));
+            if let Some(limit) = filter.limit {
+                found.truncate(limit);
+            }
+            Ok(found)
         })
     }
 

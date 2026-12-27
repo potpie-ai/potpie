@@ -25,9 +25,9 @@ use potpie_core::ranking::claim_similarity;
 use potpie_core::search::{word_similarity, QueryWords};
 use potpie_core::visibility::{Allowed, Origin};
 use potpie_store::{
-    claim_text, Candidates, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice, GraphStore,
-    InboxStore, Lookup, Near, PlanStore, PotId, Reader, ResourceHit, ResourceIndex, ResourceStore,
-    StoreError,
+    claim_text_lowercase, Candidates, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice,
+    GraphStore, InboxStore, Lookup, Near, PlanStore, PotId, Reader, ResourceHit, ResourceIndex,
+    ResourceStore, StoreError,
 };
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -845,9 +845,13 @@ impl ScopedPot {
         };
         let passages = passages.map_err(store_to_proto)?;
         let words = query.to_lowercase();
+        let mut text = String::new();
         let similarity = |claim: &ClaimRow| {
             let measured = similar.get(&claim.record_id).copied();
-            let quoted = !words.is_empty() && claim_text(claim).to_lowercase().contains(&words);
+            let quoted = !words.is_empty() && {
+                claim_text_lowercase(claim, &mut text);
+                text.contains(&words)
+            };
             claim_similarity(measured, quoted)
         };
         Ok(read::answer(

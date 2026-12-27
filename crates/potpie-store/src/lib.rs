@@ -1200,8 +1200,7 @@ pub trait ClaimIndex: Send + Sync {
     }
 }
 
-/// The text that the vector of a claim is made from.
-pub fn claim_text(claim: &ClaimRow) -> String {
+fn claim_texts(claim: &ClaimRow) -> impl Iterator<Item = &str> {
     let parts = [
         Some(claim.subject_key.as_str()),
         Some(claim.predicate.as_str()),
@@ -1210,8 +1209,33 @@ pub fn claim_text(claim: &ClaimRow) -> String {
         claim.description.as_deref(),
         claim.environment.as_deref(),
     ];
-    let parts: Vec<_> = parts.into_iter().flatten().collect();
+    parts.into_iter().flatten()
+}
+
+/// The text that the vector of a claim is made from.
+pub fn claim_text(claim: &ClaimRow) -> String {
+    let parts: Vec<_> = claim_texts(claim).collect();
     parts.join(" ")
+}
+
+/// Puts [`claim_text`] in lowercase into `text`, whose memory a caller can use
+/// for one claim after another.
+pub fn claim_text_lowercase(claim: &ClaimRow, text: &mut String) {
+    text.clear();
+    for (at, part) in claim_texts(claim).enumerate() {
+        if at > 0 {
+            text.push(' ');
+        }
+        if part.is_ascii() {
+            let start = text.len();
+            text.push_str(part);
+            text[start..].make_ascii_lowercase();
+        } else {
+            // Not letter by letter, because a sigma at the end of a word has a
+            // form of its own. The space between two parts ends a word.
+            text.push_str(&part.to_lowercase());
+        }
+    }
 }
 
 /// Converts text into vectors of a fixed width for one model identity.

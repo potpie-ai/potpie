@@ -4,6 +4,7 @@
 //! in `spec/rust-port/core-invariants.md`. The answer has the shape that
 //! `ReadOrchestrator` gives it.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -25,7 +26,8 @@ use potpie_core::redaction::redact;
 use potpie_core::scope::CodeScope;
 use potpie_core::search::QueryWords;
 use potpie_store::{
-    claim_text, ClaimPage, ClaimPaths, ClaimQueryFilter, ExactLookup, Near, PotId, ResourceHit,
+    claim_text_lowercase, ClaimPage, ClaimPaths, ClaimQueryFilter, ExactLookup, Near, PotId,
+    ResourceHit,
 };
 use serde_json::{json, Value};
 
@@ -461,7 +463,7 @@ pub(crate) const LIMITS: [&str; 3] = ["claims_not_read", "vectors_pending", "omi
 
 /// One piece of evidence before it competes with those of other families.
 struct Found<'a> {
-    key: String,
+    key: Cow<'a, str>,
     /// Whether it has every word of the query (RET-3).
     has_words: bool,
     score: f64,
@@ -518,7 +520,7 @@ impl Contender<'_> {
         ];
         EvidenceItem {
             include: self.family.as_str().to_owned(),
-            candidate_key: self.found.key,
+            candidate_key: self.found.key.into_owned(),
             score,
             payload,
             coverage_status: status_name(self.status).to_owned(),
@@ -535,7 +537,7 @@ pub(crate) fn answer(
     question: Question,
     claims: &[ClaimRow],
     pool: Pool,
-    similarity: impl Fn(&ClaimRow) -> Option<f64>,
+    mut similarity: impl FnMut(&ClaimRow) -> Option<f64>,
     passages: &[ResourceHit],
 ) -> AgentEnvelope {
     let context = TaskContext {
@@ -555,7 +557,7 @@ pub(crate) fn answer(
         let page = pool.pages.get(&family);
         let (found, pool, unit) = if let Some(page) = page {
             let found = page.best.iter().map(|hit| Found {
-                key: hit.claim.claim_key.clone(),
+                key: hit.claim.claim_key.as_str().into(),
                 has_words: hit.has_words,
                 score: hit.score,
                 parts: hit.breakdown,
@@ -568,7 +570,7 @@ pub(crate) fn answer(
                     let read = question.select(family, claims);
                     let pool = read.len();
                     (
-                        rank_claims(read, &similarity, &words, &context),
+                        rank_claims(read, &mut similarity, &words, &context),
                         pool,
                         "claims",
                     )
@@ -708,12 +710,12 @@ pub(crate) fn answer(
 
 fn rank_claims<'a>(
     claims: Vec<(&'a ClaimRow, Fit)>,
-    similarity: &impl Fn(&ClaimRow) -> Option<f64>,
+    similarity: &mut impl FnMut(&ClaimRow) -> Option<f64>,
     words: &QueryWords,
     context: &TaskContext,
 ) -> Vec<Found<'a>> {
     let candidates = claims.into_iter().map(|(claim, scope_overlap)| Candidate {
-        candidate_key: claim.claim_key.clone(),
+        candidate_key: claim.claim_key.as_str().into(),
         payload: claim,
         strength: Some(claim.evidence_strength),
         valid_at: claim.interval.valid_at,
@@ -727,10 +729,16 @@ fn rank_claims<'a>(
     let mut ranked = rank_candidates(candidates.collect(), context, DEFAULT_HALF_LIFE_SECS);
     // A claim that ended and began again is one claim: the better of the two.
     let mut seen = HashSet::new();
-    ranked.retain(|one| seen.insert(one.candidate.candidate_key.clone()));
+    ranked.retain(|one| seen.insert(one.candidate.payload.claim_key.as_str()));
+    let mut text = String::new();
     words_first(ranked.into_iter().map(|one| {
         let claim = one.candidate.payload;
-        found(Source::Claim(claim), words.all_in(&claim_text(claim)), one)
+        // A question without words is in no text.
+        let has_words = !words.is_empty() && {
+            claim_text_lowercase(claim, &mut text);
+            words.all_in_lowercase(&text)
+        };
+        found(Source::Claim(claim), has_words, one)
     }))
 }
 
@@ -742,7 +750,7 @@ fn rank_passages<'a>(
     let candidates = passages.iter().map(|hit| {
         let place = hit.lexical_rank.into_iter().chain(hit.semantic_rank).min();
         Candidate {
-            candidate_key: hit.id.to_string(),
+            candidate_key: hit.id.to_string().into(),
             payload: hit,
             strength: Some(EvidenceStrength::Attested),
             valid_at: None,
@@ -773,7 +781,7 @@ fn words_first<'a>(found: impl Iterator<Item = Found<'a>>) -> Vec<Found<'a>> {
     found
 }
 
-fn found<T>(source: Source<'_>, has_words: bool, ranked: RankedItem<T>) -> Found<'_> {
+fn found<'a, T>(source: Source<'a>, has_words: bool, ranked: RankedItem<'a, T>) -> Found<'a> {
     Found {
         key: ranked.candidate.candidate_key,
         has_words,
