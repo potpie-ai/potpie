@@ -620,19 +620,23 @@ fn a_restore_needs_every_file_of_the_backup() {
     }
 }
 
-/// UPG-10: a settings file that the old home did not have is damage too.
+/// UPG-10: a file that the old home did not have is damage too.
 #[test]
-fn a_restore_refuses_settings_that_the_old_home_did_not_have() {
+fn a_restore_refuses_files_that_the_old_home_did_not_have() {
     // Without settings, only the environment says where the graph is.
     let env = |name: &str| (name == "CONTEXT_ENGINE_BACKEND").then(|| "embedded".to_owned());
     for (name, added) in [
         (FORMAT_FILE, &br#"{"format":4}"#[..]),
         (CONFIG_FILENAME, b"{}"),
+        ("graph_inbox.json", b"[]"),
+        ("graph_plans.sqlite-wal", b"a write"),
+        ("resources/pot-new/meta.json", b"{}"),
     ] {
         let dir = home("2.0.0");
         remove(&dir.path().join(name)).unwrap();
         let old = files(dir.path());
         let backup = upgrade(dir.path(), None, &env).unwrap().unwrap().backup;
+        fs::create_dir_all(backup.join(name).parent().unwrap()).unwrap();
         fs::write(backup.join(name), added).unwrap();
         let before = files(dir.path());
         let refused = restore(dir.path()).unwrap_err();
@@ -642,6 +646,17 @@ fn a_restore_refuses_settings_that_the_old_home_did_not_have() {
         restore(dir.path()).unwrap();
         assert_eq!(files(dir.path()), old, "{name}");
     }
+}
+
+/// UPG-10: a look at the backup, or an old release that ran since, is no damage.
+#[test]
+fn a_restore_allows_files_without_old_data() {
+    let dir = home("2.1.0");
+    let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+    fs::write(backup.join("graph_plans.sqlite-shm"), b"index").unwrap();
+    fs::write(backup.join("graph_plans.sqlite-wal"), b"").unwrap();
+    fs::write(dir.path().join("nudge_sessions.json"), b"{}").unwrap();
+    restore(dir.path()).unwrap();
 }
 
 /// UPG-8: a restore that stopped goes on, and still checks what it moved.

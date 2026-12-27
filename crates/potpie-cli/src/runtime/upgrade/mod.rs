@@ -931,14 +931,24 @@ fn check_backup(home: &Path, backup: &Path, switched: &Switched) -> Result<(), U
         }
     }
     let kept = switched.kept.as_ref().unwrap_or(&switched.read);
-    let is_added = |name: &&&str| now.contains_key(**name) && !kept.contains_key(**name);
-    if let Some(name) = SETTINGS.iter().find(is_added) {
+    // An old release that ran since can have made files in the home, and SQLite
+    // makes these two when somebody looks into the backup.
+    let is_added = |name: &&String| {
+        let path = backup.join(name);
+        let is_empty = || fs::metadata(&path).is_ok_and(|found| found.len() == 0);
+        !kept.contains_key(*name)
+            && path.exists()
+            && !name.ends_with("-shm")
+            && !(name.ends_with("-wal") && is_empty())
+    };
+    if let Some(name) = now.keys().find(is_added) {
         let message = format!(
             "{name} is in the backup {}, but the old home did not have it",
             backup.display()
         );
-        return Err(UpgradeError::new("backup_damaged", message)
-            .next("remove that file, or keep the upgraded home, which did not change"));
+        return Err(UpgradeError::new("backup_damaged", message).next(
+            "move that file out of the backup, or keep the upgraded home, which did not change",
+        ));
     }
     let mut kept = kept.iter().filter(|(name, _)| !name.starts_with(OUTSIDE));
     let changed = kept.find(|(name, sum)| now.get(*name) != Some(*sum));
