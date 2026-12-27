@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use potpie_core::mutations::{EntityUpsert, MutationBatch};
+use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
 use potpie_core::protocol::{decode_payload, Operation, OperationSet};
 use potpie_core::visibility::{Allowed, Origin};
 use potpie_engine::{Actor, Engine, ScopedPot, Stores};
@@ -322,6 +322,48 @@ fn a_service_page_counts_only_reachable_visible_claims() {
     let counts = &standing["metadata"]["readers"]["infra_topology"];
     assert_eq!(counts["candidate_pool"], 3);
     assert_eq!(counts["ranking_omitted"], 2);
+}
+
+/// RET-5 and RET-8: a service that no claim mentions leaves the documents and
+/// the lag in the answer.
+#[test]
+fn a_missing_service_empties_only_the_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+    let engine = engine_on(Arc::new(store));
+    let pot = from(&engine, 1);
+    get(
+        &pot,
+        "resource_import",
+        document("guide", "how web uses the cache"),
+    );
+    write(&pot, link("service:web", "service:cache", &[]));
+    let waiting = MutationBatch {
+        edge_upserts: vec![EdgeUpsert {
+            edge_type: "DEPENDS_ON".into(),
+            from_entity_key: "service:web".into(),
+            to_entity_key: "service:mail".into(),
+            properties: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let graph = &engine.stores().graph;
+    let revision = graph.current_version(pot.pot_id()).unwrap();
+    let waiting = PreparedMutation::from_batch(None, waiting);
+    graph
+        .compare_and_apply(pot.pot_id(), revision, &waiting, None)
+        .unwrap();
+
+    let request = json!({"task": "cache", "scope": {"service": "absent"}});
+    let answer = get(&pot, "resolve", request);
+    assert_eq!(answer["metadata"]["vectors_pending"], 1);
+    let items = answer["items"].as_array().unwrap();
+    assert!(!items.is_empty());
+    assert!(items.iter().all(|item| item["include"] == "resources"));
+    for (family, reader) in answer["metadata"]["readers"].as_object().unwrap() {
+        let is_empty = reader["candidate_pool"] == 0;
+        assert_eq!(is_empty, family != "resources", "{family}");
+    }
 }
 
 #[test]

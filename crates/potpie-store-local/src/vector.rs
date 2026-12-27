@@ -374,7 +374,7 @@ impl PotVectors {
     }
 
     /// Refuses the vectors of another embedder (`IDX-8`).
-    fn check(&self, embedder_id: &str, dims: usize) -> Result<(), StoreError> {
+    pub(super) fn check(&self, embedder_id: &str, dims: usize) -> Result<(), StoreError> {
         match &self.binding {
             Some(own) if own.embedder_id != embedder_id || own.dims != dims => {
                 Err(StoreError::EmbedderMismatch {
