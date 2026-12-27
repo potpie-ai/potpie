@@ -922,17 +922,29 @@ fn check_backup(home: &Path, backup: &Path, switched: &Switched) -> Result<(), U
     for name in SETTINGS {
         sources::hash(&backup.join(name), name, &mut now)?;
     }
-    for (name, ..) in OLD {
+    // Stores that an old release keeps, as opposed to files that opening one
+    // can make beside it.
+    let mut stores = Vec::new();
+    for (name, _, fence) in OLD {
         let (here, there) = (home.join(name), backup.join(name));
         if is_there(&there)? {
             sources::hash(&there, name, &mut now)?;
+            if fence != Fence::None {
+                stores.push(name);
+            }
         } else if !is_fence(&here) {
             sources::hash(&here, name, &mut now)?;
         }
     }
     let kept = switched.kept.as_ref().unwrap_or(&switched.read);
-    let is_added = |name: &&&str| now.contains_key(**name) && !kept.contains_key(**name);
-    if let Some(name) = SETTINGS.iter().find(is_added) {
+    let holds = |files: &BTreeMap<String, String>, name: &str| {
+        let inside = format!("{name}/");
+        files
+            .keys()
+            .any(|one| one == name || one.starts_with(&inside))
+    };
+    let is_added = |name: &&str| holds(&now, name) && !holds(kept, name);
+    if let Some(name) = SETTINGS.into_iter().chain(stores).find(is_added) {
         let message = format!(
             "{name} is in the backup {}, but the old home did not have it",
             backup.display()
