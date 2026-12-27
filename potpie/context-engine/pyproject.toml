@@ -28,7 +28,9 @@ local = [
     "falkordb>=1.8",
     # FalkorDB has no Intel macOS graph module, so Intel Macs use Ladybug too.
     "ladybug>=0.20.4,<0.21; sys_platform == 'win32' or (sys_platform == 'darwin' and platform_machine == 'x86_64')",
-    "falkordblite>=0.13.1; python_version >= '3.12' and sys_platform != 'win32' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
+    # FalkorDBLite 1.0 swaps the bundled Redis for Valkey, which cannot load
+    # some graphs older releases saved. Stay below it until homes migrate.
+    "falkordblite>=0.13.1,<1; python_version >= '3.12' and sys_platform != 'win32' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
     "redis>=8,<9; python_version >= '3.12' and sys_platform != 'win32'",
     "hiredis>=3.0.0; python_version >= '3.12' and sys_platform != 'win32'",
     # Embedded vector store for resource search. Beta API: stay on one minor.
