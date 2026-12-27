@@ -156,6 +156,36 @@ async fn a_failed_embedding_never_changes_the_answer_of_a_write() {
     assert_eq!(pot.status().await.unwrap().detail, None);
 }
 
+/// A host that takes over embedding can answer before the vector exists (IDX-3).
+#[tokio::test]
+async fn a_deferred_claim_is_found_by_its_words_and_reports_the_gap() {
+    let (wake, waiting) = channel();
+    let engine = Engine::new(Stores {
+        graph: Arc::new(MemoryGraphStore::new()),
+        plans: Arc::new(MemoryPlanStore::new()),
+        embedder: Some(Arc::new(HashEmbedder::default())),
+        inbox: None,
+        resources: None,
+        profile: "memory",
+    })
+    .defer_embeddings(move |id| wake.send(id).unwrap());
+    let pot = engine.pot("pot".into(), "test");
+    assert!(pot.record(note()).await.unwrap().accepted);
+    assert_eq!(&waiting.try_recv().unwrap(), pot.pot_id());
+    let search = || pot.search(serde_json::from_value(json!({"query": "use uv"})).unwrap());
+    let before = search().await.unwrap();
+    assert!(json!(before.items[0].payload)
+        .to_string()
+        .contains("use uv"));
+    assert!(before.metadata["vectors_pending"].as_u64().unwrap() > 0);
+    assert!(!pot.catch_up(256).unwrap());
+    assert!(!search()
+        .await
+        .unwrap()
+        .metadata
+        .contains_key("vectors_pending"));
+}
+
 /// `IDX-9`.
 #[tokio::test]
 async fn another_embedder_takes_over_the_claims_of_the_last_one() {

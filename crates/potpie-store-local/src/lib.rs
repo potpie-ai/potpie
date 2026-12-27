@@ -1288,8 +1288,9 @@ impl ClaimQuery for LmdbStore {
 // ClaimIndex (marks in LMDB, vectors in files)
 // ---------------------------------------------------------------------------
 
-/// How many claims one call to the embedder takes.
-const EMBED_BATCH: usize = 64;
+/// Amortize the file syncs over a burst, but release the lock between batches
+/// so searches can pass (IDX-4, IDX-7).
+const EMBED_BATCH: usize = 256;
 
 struct Pending {
     ordinal: u32,
@@ -1327,13 +1328,16 @@ impl LmdbStore {
         mut batch: Vec<Pending>,
     ) -> Result<usize, StoreError> {
         let texts: Vec<_> = batch.iter().filter_map(|one| one.text.as_deref()).collect();
-        let vectors = match texts.as_slice() {
-            [] => Vec::new(),
-            texts => embedder.embed_batch(texts)?,
-        };
-        if vectors.len() != texts.len() {
-            let message = "the embedder did not return one vector for each text".to_owned();
-            return Err(StoreError::Internal(message));
+        // Keep the model's working set and time holding its session separate
+        // from the number of vectors that share a file sync.
+        let mut vectors = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(64) {
+            let embedded = embedder.embed_batch(chunk)?;
+            if embedded.len() != chunk.len() {
+                let message = "the embedder did not return one vector for each text".to_owned();
+                return Err(StoreError::Internal(message));
+            }
+            vectors.extend(embedded);
         }
         let mut vectors = vectors.into_iter();
         let mut vector_of: BTreeMap<u32, Vec<f32>> = batch

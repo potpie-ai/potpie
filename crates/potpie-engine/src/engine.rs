@@ -90,6 +90,7 @@ pub struct Stores {
 #[derive(Clone)]
 pub struct Engine {
     shared: Arc<Shared>,
+    wake_embedder: Option<Arc<dyn Fn(PotId) + Send + Sync>>,
 }
 
 struct Shared {
@@ -116,7 +117,16 @@ impl Engine {
                 slots: Semaphore::new(cores * 2),
                 told: Told::default(),
             }),
+            wake_embedder: None,
         }
+    }
+
+    /// Notify the host after a commit instead of embedding inline. The host
+    /// drains the pot's durable marks, including any left at restart (IDX-9).
+    #[must_use]
+    pub fn defer_embeddings(mut self, wake: impl Fn(PotId) + Send + Sync + 'static) -> Self {
+        self.wake_embedder = Some(Arc::new(wake));
+        self
     }
 
     /// Borrows the backends shared by all clones.
@@ -717,7 +727,12 @@ impl ScopedPot {
     /// Embeds what a commit wrote. The commit has landed, so a failure does not
     /// change its answer: the claims stay pending (`IDX-2`).
     fn embed_written(&self, commit: &Commit) {
-        if commit.landed() {
+        if !commit.landed() || self.embedder().is_none() {
+            return;
+        }
+        if let Some(wake) = &self.engine.wake_embedder {
+            wake(self.pot_id().clone());
+        } else {
             let _ = self.embed_claims(EMBED_ON_WRITE);
         }
     }
@@ -749,8 +764,7 @@ impl ScopedPot {
         }
     }
 
-    /// Says how many claims a query finds only by their words until a write
-    /// embeds them.
+    /// Says how many claims a query finds only by their words until embedded.
     fn pending_claims(&self) -> Result<Option<String>, BoundaryError> {
         if self.embedder().is_none() || self.is_restricted() {
             return Ok(None);
@@ -800,6 +814,14 @@ impl ScopedPot {
     fn read(&self, question: Question) -> Result<AgentEnvelope, BoundaryError> {
         let query = question.query.trim();
         let mut pool = read::Pool::default();
+        // A drain may finish during scoring. Report what waited at the start
+        // rather than hiding a gap that affected this answer (IDX-3).
+        if self.embedder().is_some() && !query.is_empty() && !self.is_restricted() {
+            pool.pending = self
+                .graph()
+                .pending_claim_count(self.pot_id())
+                .map_err(store_to_proto)?;
+        }
         let (mut claims, similar) = match question.claims() {
             Some(filter) if question.needs_exact_read() => {
                 self.exact_claims(&filter, &question, &mut pool)?
@@ -811,12 +833,6 @@ impl ScopedPot {
             }
             None => Default::default(),
         };
-        if self.embedder().is_some() && !query.is_empty() && !self.is_restricted() {
-            pool.pending = self
-                .graph()
-                .pending_claim_count(self.pot_id())
-                .map_err(store_to_proto)?;
-        }
         if let Some(least) = question.min_similarity {
             claims.retain(|claim| {
                 let measured = similar.get(&claim.record_id);

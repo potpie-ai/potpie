@@ -24,11 +24,10 @@ macro_rules! log {
 mod follower;
 pub mod ui;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::runtime::config::{
     generate_bearer_token, remove_daemon_records, write_daemon_records, ConfigStore,
@@ -54,10 +53,11 @@ use axum::Router;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use potpie_core::protocol::{LifecycleState, OperationResult, Payload};
-use potpie_engine::{Engine, ScopedPot};
-use potpie_store::DurabilityMode;
+use potpie_engine::embed::ConfigurableEmbedder;
+use potpie_engine::Engine;
+use potpie_store::{DurabilityMode, Embedder, PotId, StoreError};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tower::Service;
 
 use crate::daemon::follower::Following;
@@ -117,7 +117,7 @@ pub struct RunningDaemon {
     ui_task: tokio::task::JoinHandle<()>,
     uds_path: Option<PathBuf>,
     following: Option<Following>,
-    stop_embedding: Arc<AtomicBool>,
+    stop_embedding: oneshot::Sender<()>,
     embedding: tokio::task::JoinHandle<()>,
     /// Tells an upgrade that the stores are open (`UPG-2`).
     _in_use: std::fs::File,
@@ -152,9 +152,21 @@ impl RunningDaemon {
         store_opts.durability = config.durability;
         let embedder = build_embedder_from_config(&cfg_store)
             .map_err(|e| format!("failed to initialize embedder: {e}"))?;
-        let stores = open_stores(&config.home, store_opts, embedder)
+        let shared_session = matches!(embedder, Some(ConfigurableEmbedder::Onnx(_)));
+        let mut stores = open_stores(&config.home, store_opts, embedder)
             .map_err(|e| format!("failed to open the stores: {e}"))?;
-        let engine = Engine::starting(stores, LifecycleState::Starting);
+        if shared_session {
+            stores.embedder = stores.embedder.map(|model| {
+                Arc::new(SharedSession {
+                    model,
+                    turn: tokio::sync::Mutex::new(()),
+                }) as Arc<dyn Embedder>
+            });
+        }
+        let waiting = Arc::new(Waiting::default());
+        let queue = waiting.clone();
+        let engine = Engine::starting(stores, LifecycleState::Starting)
+            .defer_embeddings(move |id| queue.add(Batch::Claims(id)));
 
         let pots = LocalPotCatalog::new(&config.home);
         // Ensure a default pot exists if catalog is completely empty so first-run works immediately.
@@ -331,9 +343,12 @@ impl RunningDaemon {
             Following::start(config.home.clone(), stream, pot)
         });
 
-        let is_stopping = Arc::new(AtomicBool::new(false));
-        let stop_embedding = Arc::clone(&is_stopping);
-        let embedding = tokio::task::spawn_blocking(move || embed_waiting(&live, &is_stopping));
+        let (stop_embedding, stop) = oneshot::channel();
+        for pot in live {
+            waiting.add(Batch::Claims(pot.pot_id().clone()));
+            waiting.add(Batch::Passages(pot.pot_id().clone()));
+        }
+        let embedding = tokio::spawn(waiting.run(engine.clone(), stop));
 
         Ok(Self {
             instance_id,
@@ -369,9 +384,11 @@ impl RunningDaemon {
         if let Some(following) = self.following.take() {
             following.stop().await;
         }
-        self.stop_embedding.store(true, Ordering::Relaxed);
-        let _ = self.embedding.await;
+        // Finish only the current batch. The next startup finds every mark
+        // left behind, including those of writes still in flight (IDX-9).
+        let _ = self.stop_embedding.send(());
         self.engine.coordinator().drain_and_stop().await;
+        let _ = self.embedding.await;
         if let Some(tx) = self.ops_stop.take() {
             let _ = tx.send(());
         }
@@ -407,21 +424,94 @@ async fn clear_archived(engine: &Engine, pots: &LocalPotCatalog) {
     }
 }
 
-/// Embeds what an upgrade, a crash or another embedder left (`IDX-9`). Searches
-/// go on meanwhile, so each step is small.
-fn embed_waiting(pots: &[ScopedPot], is_stopping: &AtomicBool) {
-    for pot in pots {
+/// ONNX serializes inference, but its mutex lets a drain take the session
+/// repeatedly ahead of a waiting search. Admit small chunks in FIFO order.
+/// Both operations and the worker run inference on blocking threads.
+struct SharedSession {
+    model: Arc<dyn Embedder>,
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl Embedder for SharedSession {
+    fn embedder_id(&self) -> &str {
+        self.model.embedder_id()
+    }
+
+    fn dimensions(&self) -> usize {
+        self.model.dimensions()
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, StoreError> {
+        let _turn = self.turn.blocking_lock();
+        self.model.embed(text)
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, StoreError> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(4) {
+            let _turn = self.turn.blocking_lock();
+            vectors.extend(self.model.embed_batch(chunk)?);
+        }
+        Ok(vectors)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Batch {
+    Claims(PotId),
+    Passages(PotId),
+}
+
+/// The claims themselves wait in the store (IDX-1). A burst of commits needs
+/// only one wake per pot, even while an earlier batch of that pot runs.
+#[derive(Default)]
+struct Waiting {
+    batches: Mutex<BTreeSet<Batch>>,
+    ready: Notify,
+}
+
+impl Waiting {
+    fn add(&self, batch: Batch) {
+        if self.batches.lock().unwrap().insert(batch) {
+            self.ready.notify_one();
+        }
+    }
+
+    async fn run(self: Arc<Self>, engine: Engine, mut stop: oneshot::Receiver<()>) {
+        let Some(worker) = engine.stores().embedder.clone() else {
+            return;
+        };
         loop {
-            if is_stopping.load(Ordering::Relaxed) {
-                return;
+            tokio::select! {
+                _ = &mut stop => return,
+                _ = self.ready.notified() => {}
             }
-            match pot.catch_up(32) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    let id = pot.pot_id().as_str();
-                    log!("potpie-daemon left claims of {id} without vectors: {error}");
-                    break;
+            // Take a round before doing any work. A commit racing the last
+            // batch schedules the next round, and a busy pot cannot starve others.
+            let round = std::mem::take(&mut *self.batches.lock().unwrap());
+            for batch in round {
+                if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    return;
+                }
+                let engine = engine.clone();
+                let embedder = worker.clone();
+                let work = batch.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let stores = engine.stores();
+                    match work {
+                        Batch::Claims(id) => stores.graph.embed_claims(&id, &*embedder, 256),
+                        Batch::Passages(id) => match &stores.resources {
+                            Some(docs) => docs.embed_pending(&id, &*embedder, 32),
+                            None => Ok((0, 0)),
+                        },
+                    }
+                })
+                .await;
+                match result {
+                    Ok(Ok((done, left))) if done > 0 && left > 0 => self.add(batch),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => log!("potpie-daemon left {batch:?} pending: {error}"),
+                    Err(error) => log!("potpie-daemon could not run {batch:?}: {error}"),
                 }
             }
         }
@@ -734,6 +824,48 @@ mod tests {
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());
         assert!(!dir.path().join("daemon.credential").exists());
+    }
+
+    #[tokio::test]
+    async fn embedding_follows_new_pots_and_recovers_missed_wakes() {
+        let dir = tempdir().unwrap();
+        let start = || RunningDaemon::start(DaemonConfig::for_home(dir.path()));
+        let daemon = start().await.unwrap();
+        let (new, _) = LocalPotCatalog::new(dir.path())
+            .create("new", true)
+            .unwrap();
+        let id = PotId::from(new.pot_id.as_str());
+        let record = |engine: &Engine, summary: &str| {
+            let pot = engine.pot(id.clone(), "test");
+            let note = serde_json::json!({
+                "record_type": "preference", "summary": summary,
+                "details": {"policy_kind": "tooling", "prescription": summary},
+            });
+            async move {
+                pot.record(serde_json::from_value(note).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        let caught_up = |engine: &Engine| {
+            let pot = engine.pot(id.clone(), "test");
+            tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+                while pot.status().await.unwrap().detail.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        assert!(record(&daemon.engine, "use uv").await.accepted);
+        caught_up(&daemon.engine).await.unwrap();
+        // Simulate losing the notification after the commit (IDX-9).
+        let silent = daemon.engine.clone().defer_embeddings(|_| {});
+        assert!(record(&silent, "use ruff").await.accepted);
+        assert!(silent.stores().graph.pending_claim_count(&id).unwrap() > 0);
+        drop(silent);
+        daemon.shutdown().await;
+        let daemon = start().await.unwrap();
+        caught_up(&daemon.engine).await.unwrap();
+        daemon.shutdown().await;
     }
 
     #[tokio::test]
