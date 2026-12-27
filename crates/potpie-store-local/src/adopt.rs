@@ -253,7 +253,8 @@ impl SqliteResourceStore {
                 run(txn, sql, params![slug, highest, at.0 as i64])?;
             }
             Ok(())
-        })
+        })?;
+        self.sync_pot(pot_id)
     }
 
     /// A hash of the documents of a pot, with the deleted ones.

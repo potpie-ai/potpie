@@ -35,6 +35,10 @@ const EMBED_BATCH: usize = 64;
 const SNIPPET_CHARS: usize = 240;
 /// How long a statement waits for another process.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// WAL pages buffered before an automatic checkpoint in `DurabilityMode::Bulk`.
+/// At 4 KiB pages this holds about 40 MiB before checkpointing; callers make
+/// Bulk writes durable by calling [`SqliteResourceStore::sync_pot`].
+const BULK_WAL_AUTOCHECKPOINT: i64 = 10_000;
 
 /// Window lookup for a document-scoped semantic search. Kept separate from the
 /// unscoped query so SQLite probes `chunks` by slug instead of scanning every
@@ -124,13 +128,17 @@ impl PotSqlite {
         let conn = Connection::open(&db_path)
             .map_err(|e| StoreError::Internal(format!("open {}: {e}", db_path.display())))?;
 
-        let sync_mode = match durability {
-            DurabilityMode::Strict => "FULL",
-            DurabilityMode::Bulk => "NORMAL",
-        };
         conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
         use_wal(&conn).map_err(map_sql_err)?;
-        let pragmas = format!("PRAGMA synchronous = {sync_mode}; PRAGMA foreign_keys = ON;");
+        let pragmas = match durability {
+            DurabilityMode::Strict => {
+                "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;".to_owned()
+            }
+            DurabilityMode::Bulk => format!(
+                "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; \
+                 PRAGMA wal_autocheckpoint = {BULK_WAL_AUTOCHECKPOINT};"
+            ),
+        };
         conn.execute_batch(&pragmas).map_err(map_sql_err)?;
         // A pot that has its tables opens with reads only, so it does not wait
         // for a process that writes. This index is the last thing `SCHEMA` makes.
@@ -177,6 +185,10 @@ fn lock(handle: &Handle) -> MutexGuard<'_, PotSqlite> {
 }
 
 /// The documents of each pot in SQLite, with BM25 and SQ8 search.
+///
+/// In [`DurabilityMode::Bulk`], connections run with `synchronous = NORMAL` and
+/// `wal_autocheckpoint = 10000`, so writes become durable only after
+/// [`Self::sync_pot`] returns `Ok(())`.
 pub struct SqliteResourceStore {
     root: PathBuf,
     options: LocalStoreOptions,
@@ -287,6 +299,35 @@ impl SqliteResourceStore {
         let handle = self.get_or_open(pot_id)?;
         let pot = lock(&handle);
         read(&pot.conn)
+    }
+
+    /// Makes the writes of a document store in bulk mode safe against a power
+    /// failure.
+    ///
+    /// In [`DurabilityMode::Bulk`], imports commit with `synchronous = NORMAL`
+    /// and `wal_autocheckpoint = 10000`; they are visible to other connections
+    /// immediately but are **not** durable until this call returns `Ok(())`.
+    /// Vectors are synced first so `windows.embedded = 1` marks never point
+    /// past unsynced vectors (`IDX-4`), then `PRAGMA wal_checkpoint(TRUNCATE)`
+    /// checkpoints and truncates the SQLite WAL. Returns an error if another
+    /// reader or writer blocks the checkpoint.
+    pub fn sync_pot(&self, pot_id: &PotId) -> Result<(), StoreError> {
+        self.vectors.sync(pot_id)?;
+        let handle = self.get_or_open(pot_id)?;
+        let pot = lock(&handle);
+        let (busy, log, checkpointed): (i64, i64, i64) = pot
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(map_sql_err)?;
+        if busy != 0 || (log >= 0 && checkpointed < log) {
+            return Err(StoreError::Internal(format!(
+                "SQLite WAL checkpoint for {} did not finish (busy={busy}, log={log}, checkpointed={checkpointed})",
+                pot_id.as_str()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -968,5 +1009,85 @@ mod tests {
             !joined.contains("SCAN windows"),
             "query must not scan all windows:\n{joined}"
         );
+    }
+
+    fn sample_source(text: &str) -> Source {
+        let meta = serde_json::json!({
+            "source_ref": "docs/a.md",
+            "sections": [{
+                "slug": "body",
+                "title": "Body",
+                "summary": "s",
+                "chunks": [{ "seq": 0, "label": "all" }]
+            }]
+        });
+        let files = [
+            ("meta.json".to_owned(), meta.to_string()),
+            ("body/0000.txt".to_owned(), text.to_owned()),
+        ];
+        Source::read(&files.into(), false).unwrap()
+    }
+
+    #[test]
+    fn bulk_mode_sets_wal_autocheckpoint_and_sync_pot_truncates_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let pot = PotId::from("bulk-test");
+
+        let strict_dir = dir.path().join("strict");
+        let strict = SqliteResourceStore::open(&strict_dir, LocalStoreOptions::default()).unwrap();
+        strict.documents(&pot).unwrap();
+        let (sync, wal_auto): (i64, i64) = strict
+            .read(&pot, |conn| {
+                let s: i64 = conn
+                    .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                    .map_err(map_sql_err)?;
+                let w: i64 = conn
+                    .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+                    .map_err(map_sql_err)?;
+                Ok((s, w))
+            })
+            .unwrap();
+        assert_eq!(sync, 2); // FULL
+        assert_eq!(wal_auto, 1_000);
+
+        let bulk_dir = dir.path().join("bulk");
+        let bulk_opts = LocalStoreOptions {
+            durability: DurabilityMode::Bulk,
+            ..Default::default()
+        };
+        let bulk = SqliteResourceStore::open(&bulk_dir, bulk_opts).unwrap();
+        bulk.import(&pot, "doc-a", sample_source("hello bulk"), Revision(1))
+            .unwrap();
+        let (sync, wal_auto): (i64, i64) = bulk
+            .read(&pot, |conn| {
+                let s: i64 = conn
+                    .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                    .map_err(map_sql_err)?;
+                let w: i64 = conn
+                    .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+                    .map_err(map_sql_err)?;
+                Ok((s, w))
+            })
+            .unwrap();
+        assert_eq!(sync, 1); // NORMAL
+        assert_eq!(wal_auto, BULK_WAL_AUTOCHECKPOINT);
+
+        let db_path = bulk_dir.join(pot_dir_name(pot.as_str())).join("documents.sqlite");
+        let wal_path = db_path.with_file_name("documents.sqlite-wal");
+        assert!(fs::metadata(&wal_path).map_or(0, |m| m.len()) > 0);
+
+        // An open read transaction holding the pre-write snapshot blocks TRUNCATE.
+        let reader = Connection::open(&db_path).unwrap();
+        reader.execute_batch("BEGIN; SELECT COUNT(*) FROM documents;").unwrap();
+        bulk.import(&pot, "doc-b", sample_source("second bulk"), Revision(2))
+            .unwrap();
+        let err = bulk.sync_pot(&pot).unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "got: {err}");
+
+        // Dropping the snapshot lets sync_pot finish and truncate the WAL.
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+        bulk.sync_pot(&pot).unwrap();
+        assert_eq!(fs::metadata(&wal_path).map_or(0, |m| m.len()), 0);
     }
 }
