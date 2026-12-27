@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Optional
@@ -38,7 +37,7 @@ from potpie_context_engine.application.use_cases.submit_raw_episode import (
     submit_raw_episode,
 )
 from potpie_context_engine.bootstrap.ingestion_server import IngestionServerContainer
-from potpie_context_core.actor import Actor, ActorSurface, normalize_surface
+from potpie_context_engine.core.actor import Actor, ActorSurface, normalize_surface
 from potpie_context_engine.domain.ingestion_event_models import (
     EventListFilters,
     IngestionEventStatus,
@@ -57,7 +56,7 @@ from potpie_context_engine.domain.ports.policy import (
     REASON_UNKNOWN_POT,
     PolicyDecision,
 )
-from potpie_context_core.ports.agent_context import ResolveRequest
+from potpie_context_engine.core.ports.agent_context import ResolveRequest
 
 # Surfaces a client may self-declare via the untrusted ``X-Potpie-Client``
 # header. ``system``/``webhook`` are deliberately excluded — those are
@@ -137,16 +136,6 @@ def _audit_operator_action(
     _audit_logger.warning("operator_action %s", action, extra={"audit": fields})
 
 
-def _ingest_rejection_returns_422() -> bool:
-    """When true, sync ingest surfaces structured reconciliation failures as HTTP 422.
-
-    Set ``CONTEXT_ENGINE_INGEST_422=0`` to restore legacy 503 + plain detail string
-    for operators that treat any 2xx as success monitors.
-    """
-    v = os.getenv("CONTEXT_ENGINE_INGEST_422", "1").strip().lower()
-    return v not in ("0", "false", "no", "off")
-
-
 class BatchRetryEventsRequest(BaseModel):
     """Bulk-retry request body. Capped at 200 to avoid a runaway batch.
 
@@ -181,10 +170,10 @@ class HardResetRequest(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
-    pot_id: str = Field(description="Pot scope id (Neo4j partition / group_id).")
+    pot_id: str = Field(description="Pot scope id (graph partition / group_id).")
     skip_ledger: bool = Field(
         default=False,
-        description="If true, only clear the canonical Neo4j graph; do not delete Postgres ledger rows.",
+        description="If true, only clear the canonical graph; do not delete Postgres ledger rows.",
     )
 
 
@@ -488,12 +477,7 @@ def create_context_router(
                     "errors": list(result.reconciliation_errors or []),
                     "downgrades": list(result.downgrades or []),
                 }
-                if _ingest_rejection_returns_422():
-                    return JSONResponse(status_code=422, content=payload)
-                raise HTTPException(
-                    status_code=503,
-                    detail=result.error or "reconciliation_rejected",
-                )
+                return JSONResponse(status_code=422, content=payload)
             err = result.error or "ingest_failed"
             if err == "unknown_pot_id":
                 raise HTTPException(status_code=404, detail=UNKNOWN_POT_DETAIL)
@@ -535,7 +519,7 @@ def create_context_router(
             "**Operator/admin action — destructive and not part of the agent surface.** "
             "Deletes Postgres reconciliation/ingestion rows for the pot first (so async "
             "workers cannot re-apply after the graph is cleared), then the canonical "
-            "Entity nodes and :RELATES_TO edges in the pot's Neo4j partition. "
+            "Entity nodes and :RELATES_TO edges in the pot's graph partition. "
             "There is no dry-run mode: callers must scope to exactly one ``pot_id``. "
             "Each successful call emits a ``context_engine.operator_audit`` log record."
         ),
@@ -559,12 +543,13 @@ def create_context_router(
         reconciliation_ledger = (
             SqlAlchemyReconciliationLedger(db) if use_ledger else None
         )
-        assert container.context_graph is not None  # policy guarantees this
+        assert container.backend is not None  # policy guarantees this
         out = hard_reset_pot(
-            container.context_graph,
+            container.backend,
             body.pot_id,
             ledger=ledger,
             reconciliation_ledger=reconciliation_ledger,
+            resources=container.resource_store,
         )
         if not out.get("ok"):
             _audit_operator_action(
@@ -1498,40 +1483,6 @@ def create_context_router(
         if report.unknown_pot:
             raise HTTPException(status_code=404, detail=UNKNOWN_POT_DETAIL)
         return report.payload
-
-    @router.post(
-        "/query/context-graph",
-        summary="Unsupported legacy ContextGraphQuery endpoint",
-        description=(
-            "Legacy remote graph-query clients are no longer supported. Use the "
-            "local HostShell / AgentContextPort / GraphService surfaces."
-        ),
-    )
-    async def post_context_graph_query(
-        body: dict[str, Any],
-        actor: Any = Depends(require_auth),
-        container: IngestionServerContainer = Depends(get_container),
-    ) -> dict[str, Any]:
-        del body
-        _enforce(
-            container,
-            actor=actor,
-            resource=RESOURCE_POT,
-            action=ACTION_POT_READ,
-            pot_id=None,
-        )
-        raise HTTPException(
-            status_code=501,
-            detail={
-                "code": "http_context_graph_query_not_supported",
-                "message": (
-                    "Remote ContextGraphQuery is no longer a supported client surface."
-                ),
-                "recommended_next_action": (
-                    "Use local context_resolve/context_search or graph read."
-                ),
-            },
-        )
 
     return router
 

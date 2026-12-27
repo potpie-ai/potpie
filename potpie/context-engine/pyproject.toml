@@ -1,87 +1,86 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.32.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.hooks.custom]
-path = "distribution_defaults_hook.py"
+path = "sentry_defaults_hook.py"
 
 [project]
 name = "potpie-context-engine"
-version = "0.1.0"
+version = "0.3.0"
 description = "Context graph API and webhooks."
 requires-python = ">=3.12,<3.15"
 classifiers = ["Typing :: Typed"]
-# Base = dependencies imported by the public graph API surface
-# (potpie_context_engine + potpie_context_engine.api). Delivery surfaces and
-# storage backends live behind extras; importing the base package must not
-# require any of them.
 dependencies = [
-    "potpie-context-core==0.1.0",
     "pydantic>=2.0",
+    "httpx>=0.28.0",
+    "potpie-parsing>=0.1.1,<0.2",
 ]
 
 [project.optional-dependencies]
-# Outbound credential-store + provider auth clients (adapters/outbound/cli_auth).
-# The inbound CLI itself lives in the root `potpie` distribution.
-cli-auth = [
-    "httpx>=0.28.0",
-    "keyring>=25.0.0",
-]
 http = [
     "fastapi>=0.115.0",
     "httpx>=0.28.0",
-    # CVE floor for FastAPI's transitive core (see #1015).
     "starlette>=1.3.1",
     "uvicorn[standard]>=0.32.0",
 ]
 local = [
-    "falkordb>=1.6.1",
-    # Default CLI backend is FalkorDBLite on Python 3.12+.
-    "falkordblite>=0.10.0; python_version >= '3.12'",
-    # redis 8 enables maintenance notifications that break FalkorDBLite's
-    # hostless embedded connection; keep the bound wherever falkordblite ships.
-    "redis>=7.1,<8; python_version >= '3.12'",
-    # Without hiredis, redis-py parses RESP replies element-by-element in pure
-    # Python — graph reads spend seconds in the parser on large result sets.
-    "hiredis>=3.0.0; python_version >= '3.12'",
+    "falkordb>=1.8",
+    # FalkorDB has no Intel macOS graph module, so Intel Macs use Ladybug too.
+    "ladybug>=0.20.4,<0.21; sys_platform == 'win32' or (sys_platform == 'darwin' and platform_machine == 'x86_64')",
+    "falkordblite>=0.13.1; python_version >= '3.12' and sys_platform != 'win32' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
+    "redis>=8,<9; python_version >= '3.12' and sys_platform != 'win32'",
+    "hiredis>=3.0.0; python_version >= '3.12' and sys_platform != 'win32'",
+    # Embedded vector store for resource search. Beta API: stay on one minor.
+    # No Windows ARM64 wheel exists; there resource search needs a Qdrant URL.
+    "qdrant-edge-py>=0.9.0,<0.10; sys_platform != 'win32' or (platform_machine != 'ARM64' and platform_machine != 'arm64' and platform_machine != 'aarch64')",
 ]
-neo4j = [
-    "neo4j>=5.28.0",
+ladybug = [
+    "ladybug>=0.20.4,<0.21",
 ]
 postgres = [
     "sqlalchemy>=2.0",
-    "psycopg[binary]>=3.2",
+    "psycopg[binary,pool]>=3.2",
 ]
 benchmarks = [
     "pyyaml>=6.0",
     "openai>=1.50.0",
 ]
+# all-MiniLM-L6-v2 on ONNX Runtime, on the CPU. No PyTorch, so no CUDA download.
 embeddings = [
-    "sentence-transformers>=5.1.2",
+    "fastembed>=0.10,<0.11",
+]
+# The same model on an NVIDIA GPU, with CUDA 13 and cuDNN 9 from pip, so no
+# toolkit install is needed. onnxruntime-gpu has no macOS or Windows ARM64
+# build, so those get the CPU package. Never install both extras: onnxruntime
+# and onnxruntime-gpu write the same module (see [tool.uv] conflicts).
+embeddings-gpu = [
+    "fastembed-gpu>=0.10,<0.11; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86_64'))",
+    "onnxruntime-gpu[cuda,cudnn]>=1.27; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86_64'))",
+    "fastembed>=0.10,<0.11; sys_platform == 'darwin' or (sys_platform == 'win32' and platform_machine != 'AMD64' and platform_machine != 'x86_64') or (sys_platform == 'linux' and platform_machine != 'x86_64' and platform_machine != 'aarch64')",
 ]
 github = [
     "pygithub>=2.8.0",
 ]
 reconciliation-agent = [
     "pydantic-deep>=0.3.0",
-    # CVE floor for pydantic-deep's transitive dependency (see #1015).
-    "pydantic-ai-slim>=1.102.0",
+    # pydantic-deep 0.3.x sets no upper limit and imports a name that 1.0 removed.
+    "pydantic-ai-harness<1",
+    "pydantic-ai-slim>=2.53.0",
 ]
 hatchet = [
     "hatchet-sdk>=1.29.0",
-    # CVE floor for the Hatchet SDK's transitive dependency (see #1015).
     "aiohttp>=3.14.3",
 ]
 observability = [
     "opentelemetry-sdk>=1.27.0",
-    "opentelemetry-exporter-otlp>=1.27.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.27.0; sys_platform == 'win32' and (platform_machine == 'ARM64' or platform_machine == 'arm64' or platform_machine == 'aarch64')",
+    "opentelemetry-exporter-otlp>=1.27.0; sys_platform != 'win32' or (platform_machine != 'ARM64' and platform_machine != 'arm64' and platform_machine != 'aarch64')",
     "opentelemetry-instrumentation-openai>=0.40b0",
     "sentry-sdk>=2.61.1,<3.0.0",
 ]
-# OSS distribution convenience set: everything the local potpie experience
-# uses. Excludes benchmarks (development harness) and dev tooling.
 all = [
-    "potpie-context-engine[cli-auth,http,local,neo4j,postgres,hatchet,observability,embeddings,github,reconciliation-agent]",
+    "potpie-context-engine[http,local,postgres,hatchet,observability,embeddings,github,reconciliation-agent]",
 ]
 dev = [
     "pytest>=9.0.3",
@@ -93,15 +92,16 @@ dev = [
 packages = ["src/potpie_context_engine"]
 include = [
     "src/potpie_context_engine/py.typed",
+    "src/potpie_context_engine/core/playbooks/**/*.md",
     "src/potpie_context_engine/benchmarks/use_cases/**/*.yaml",
     "src/potpie_context_engine/benchmarks/fixtures/raw_events/**/*.json",
     "src/potpie_context_engine/benchmarks/_legacy/data/**/*.json",
 ]
+exclude = ["**/tests/**"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "build_config_values.py",
-    "distribution_defaults_hook.py",
+    "sentry_defaults_hook.py",
     "src/potpie_context_engine",
     "scripts/**/*.py",
     "scripts/**/*.json",
@@ -114,8 +114,6 @@ src = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# Root-level build helpers (build_config_values.py) are imported by tests but
-# are not part of the src/ package.
 pythonpath = ["."]
 python_files = ["test_*.py"]
 addopts = "-v --tb=short"
@@ -123,27 +121,39 @@ asyncio_mode = "auto"
 markers = [
     "unit: unit tests",
     "integration: integration tests (no external services required, but exercise real third-party libs)",
-    "cli_auth_e2e: opt-in live CLI auth tests (Linear/Jira/Confluence); requires RUN_CLI_AUTH_E2E=1",
-    "premerge_journey: dedicated pre-merge CLI journey test (Rust required; run in premerge-cli-journey job only)",
+    "source_contract: inspect repository sources or build and test controls",
 ]
 
 [dependency-groups]
 dev = [
     "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.8.0",
 ]
 
 [tool.uv]
+conflicts = [
+    [{ extra = "embeddings" }, { extra = "embeddings-gpu" }],
+    [{ extra = "all" }, { extra = "embeddings-gpu" }],
+]
+override-dependencies = [
+    "httpx2>=2.12.0",
+    "httpcore2>=2.10.0",
+]
 constraint-dependencies = [
     "aiohttp>=3.14.3",
     "cryptography>=50.0.0",
     "gitpython>=3.1.58",
-    "h2>=4.4.1",
     "idna>=3.15",
-    "pyjwt>=2.13.0",
-    "pydantic-ai-slim>=1.102.0",
+    "pyjwt>=2.15.0",
+    "pydantic-ai-slim>=2.53.0",
     "pydantic-settings>=2.14.2",
     "python-multipart>=0.0.28",
     "starlette>=1.3.1",
-    "torch>=2.13.0",
-    "urllib3>=2.7.0",
+    "urllib3>=2.8.0",
+    "httpx2>=2.12.0",
+    "httpcore2>=2.10.0",
+    "anyio>=4.14.2",
+    "soupsieve>=2.9.0",
+    "multidict>=6.9.1",
+    "fsspec>=2026.6.0",
 ]

@@ -1,6 +1,6 @@
 """In-memory :class:`ClaimQueryPort` for tests + offline benches.
 
-Production uses the Neo4j adapter against the canonical edge store. This
+Production uses the FalkorDB or Ladybug adapter against the canonical edge store. This
 implementation is *not* a substitute for that — it covers the filter semantics
 defined on :class:`ClaimQueryFilter` so reader tests can drive every code path
 without a live graph.
@@ -16,18 +16,49 @@ silent stub.
 from __future__ import annotations
 
 import dataclasses
+import threading
+from contextlib import contextmanager
+from functools import wraps
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping
+from datetime import datetime, timezone
+from typing import Any
+
+from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.search_profile import annotate, profile_claim_lookup
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+    claim_matches_post_filter,
+    claim_tie_key,
     embedding_score,
+    newest_first,
 )
-from potpie_context_core.ports.claim_query import ClaimQueryFilter, ClaimRow
+
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
 from potpie_context_engine.domain.retrieval_card import (
     build_retrieval_card,
     cosine_similarity,
 )
+
+
+def coherent_store_read(method):
+    """Hold one store snapshot throughout a capability read, including nested reads."""
+
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        with self.store.read_guard():
+            return method(self, *args, **kwargs)
+
+    return read
+
+
+def _coherent_read(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        with self.read_guard():
+            return method(self, *args, **kwargs)
+
+    return read
 
 
 @dataclass(slots=True)
@@ -40,6 +71,24 @@ class InMemoryClaimQueryStore:
         default_factory=dict
     )
     embedder: EmbedderPort | None = None
+    state_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    before_read: Callable[[], None] | None = field(default=None, repr=False)
+    _read_context: threading.local = field(default_factory=threading.local, repr=False)
+
+    @contextmanager
+    def read_guard(self) -> Iterator[None]:
+        # Refresh before taking the state lock: embedded writers take the file
+        # lock first. Nested reads already own a coherent snapshot and must not
+        # refresh it halfway through an inspection or bulk property query.
+        nested = getattr(self._read_context, "depth", 0)
+        if not nested and self.before_read is not None:
+            self.before_read()
+        with self.state_lock:
+            self._read_context.depth = nested + 1
+            try:
+                yield
+            finally:
+                self._read_context.depth = nested
 
     @property
     def match_mode(self) -> str:
@@ -69,30 +118,79 @@ class InMemoryClaimQueryStore:
         bucket = self.entity_property_index.setdefault((pot_id, entity_key), {})
         bucket.update({k: v for k, v in properties.items()})
 
+    @_coherent_read
+    def entity_properties_many(
+        self, *, pot_id: str, entity_keys: Iterable[str], include_retired: bool = False
+    ) -> dict[str, dict[str, Any]]:
+        if include_retired:
+            return {
+                key: dict(self.entity_property_index.get((pot_id, key), {}))
+                for key in entity_keys
+            }
+        return {
+            key: self.entity_properties(pot_id=pot_id, entity_key=key)
+            for key in entity_keys
+        }
+
+    @_coherent_read
     def entity_properties(self, *, pot_id: str, entity_key: str) -> dict[str, Any]:
-        return dict(self.entity_property_index.get((pot_id, entity_key), {}))
+        properties = self.entity_property_index.get((pot_id, entity_key), {})
+        return {} if properties.get("retired", False) else dict(properties)
 
     # ------------------------------------------------------------------
     # ClaimQueryPort
     # ------------------------------------------------------------------
+    @profile_claim_lookup
+    @_coherent_read
     def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
-        candidates = [row for row in self.rows if row.pot_id == filter_.pot_id]
-        candidates = [row for row in candidates if _matches_filter(row, filter_, self)]
-
-        if filter_.fact_query:
-            candidates = self._semantic_rank(candidates, filter_.fact_query)
+        query_time = filter_.as_of or datetime.now(timezone.utc)
+        candidates = [
+            row
+            for row in self.rows
+            if row.pot_id == filter_.pot_id
+            and (
+                filter_.include_retired
+                or (
+                    not row.retired
+                    and not self.entity_property_index.get(
+                        (row.pot_id, row.subject_key), {}
+                    ).get("retired", False)
+                    and not self.entity_property_index.get(
+                        (row.pot_id, row.object_key), {}
+                    ).get("retired", False)
+                )
+            )
+        ]
+        candidates = [
+            row
+            for row in candidates
+            if _matches_filter(row, filter_, self)
+            and claim_matches_post_filter(row, filter_, query_time=query_time)
+        ]
+        annotate(
+            match_mode=self.match_mode if filter_.fact_query else "filter",
+            rows_after_filter=len(candidates),
+        )
+        candidates = (
+            self._semantic_rank(candidates, filter_.fact_query)
+            if filter_.fact_query
+            else newest_first(candidates)
+        )
 
         if filter_.limit is not None and filter_.limit >= 0:
             candidates = candidates[: filter_.limit]
         return candidates
 
+    @_coherent_read
     def entity_labels(
         self, *, pot_id: str, entity_keys: Iterable[str]
     ) -> Mapping[str, tuple[str, ...]]:
         out: dict[str, tuple[str, ...]] = {}
         for key in entity_keys:
             labels = self.entity_label_index.get((pot_id, key))
-            if labels:
+            if labels and not self.entity_property_index.get((pot_id, key), {}).get(
+                "retired", False
+            ):
                 out[key] = labels
         return out
 
@@ -108,10 +206,11 @@ class InMemoryClaimQueryStore:
                     for row in candidates
                 ]
             except Exception:  # noqa: BLE001 - fall back to labeled lexical search.
+                annotate(match_mode="lexical", fallback_reason="embedding_error")
                 scored = [(row, embedding_score(row.fact, query)) for row in candidates]
         else:
             scored = [(row, embedding_score(row.fact, query)) for row in candidates]
-        scored.sort(key=lambda pair: pair[1], reverse=True)
+        scored.sort(key=lambda pair: (-pair[1], claim_tie_key(pair[0])))
         return [_stamp_similarity(row, score) for row, score in scored]
 
     def _row_vector(self, row: ClaimRow) -> tuple[float, ...]:
@@ -155,7 +254,11 @@ def _matches_filter(
         return False
     if filter_.claim_key_in and row.claim_key not in filter_.claim_key_in:
         return False
+    if filter_.record_id_in and row.record_id not in filter_.record_id_in:
+        return False
     if filter_.subgraph_in and row.subgraph not in filter_.subgraph_in:
+        return False
+    if filter_.subgraph_not_in and row.subgraph in filter_.subgraph_not_in:
         return False
     if filter_.mutation_id_in and row.mutation_id not in filter_.mutation_id_in:
         return False
@@ -165,18 +268,11 @@ def _matches_filter(
         return False
     if filter_.source_system_in and row.source_system not in filter_.source_system_in:
         return False
-    if not filter_.include_invalidated and row.invalid_at is not None:
-        return False
-    if filter_.valid_at_after and (
-        row.valid_at is None or row.valid_at < filter_.valid_at_after
-    ):
-        return False
-    if filter_.valid_at_before and (
-        row.valid_at is not None and row.valid_at > filter_.valid_at_before
-    ):
-        return False
-    if filter_.as_of and row.valid_at is not None and row.valid_at > filter_.as_of:
-        return False
+    if filter_.endpoint_label:
+        subject_labels = store.entity_label_index.get((row.pot_id, row.subject_key), ())
+        object_labels = store.entity_label_index.get((row.pot_id, row.object_key), ())
+        if filter_.endpoint_label not in (*subject_labels, *object_labels):
+            return False
     if filter_.subject_label:
         labels = store.entity_label_index.get((row.pot_id, row.subject_key), ())
         if filter_.subject_label not in labels:
@@ -189,22 +285,15 @@ def _matches_filter(
 
 
 def _row_matches_source_refs(row: ClaimRow, wanted: Iterable[str]) -> bool:
-    wanted_set = {str(ref).strip().lower() for ref in wanted if str(ref).strip()}
+    # Same rule as the Cypher backends: ``source_ref`` or any of ``source_refs``,
+    # ignoring case and surrounding whitespace. Evidence is not searched; those
+    # backends store it as JSON text, and writers copy its refs into
+    # ``source_refs``.
+    wanted_set = {ref.strip().lower() for ref in wanted if ref.strip()}
     if not wanted_set:
         return True
-    refs = []
-    if row.source_ref:
-        refs.append(row.source_ref)
-    refs.extend(row.source_refs)
-    for item in row.evidence:
-        if not isinstance(item, Mapping):
-            continue
-        # The evidence DTO serializes the pointer as ``ref``; accept both that
-        # and the canonical ``source_ref`` so DTO-shaped evidence still matches.
-        ref = item.get("source_ref") or item.get("ref")
-        if isinstance(ref, str):
-            refs.append(ref)
-    return any(ref.strip().lower() in wanted_set for ref in refs if ref)
+    refs = (row.source_ref, *row.source_refs)
+    return any(ref and ref.strip().lower() in wanted_set for ref in refs)
 
 
 __all__ = ["InMemoryClaimQueryStore", "card_for_row"]

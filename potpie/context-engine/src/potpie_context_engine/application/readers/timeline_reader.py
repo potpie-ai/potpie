@@ -16,10 +16,16 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
+from potpie_context_engine.core.repository_identity import (
+    github_repository_entity,
+    github_scope_name,
+)
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
+    EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
     claim_corroboration,
@@ -29,16 +35,24 @@ from potpie_context_engine.application.readers._common import (
     dedupe_claim_rows,
     graph_read_scope,
     rank_candidates,
+    relative_relevance_floor,
     row_in_anchor_set,
     row_matches_query,
     scope_ref_matches,
 )
-from potpie_context_core.ports.claim_query import (
+from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
     ClaimRow,
+    entity_properties_many,
 )
 from potpie_context_engine.domain.ranking import Candidate, RankingService
+from potpie_context_engine.application.search_identity import (
+    canonical_identity_conflicts,
+    exact_identity,
+    exact_text_needles,
+    record_identity_matches,
+)
 
 
 _TIMELINE_PREDICATES: tuple[str, ...] = (
@@ -67,10 +81,14 @@ class TimelineReader:
             window_before=window_before,
         )
 
-        grouped_rows = _dedupe_activity_rows(rows, anchor_keys=anchor_keys)
+        grouped_rows = _dedupe_activity_rows(
+            rows,
+            anchor_keys=anchor_keys,
+            now=req.as_of or datetime.now(timezone.utc),
+        )
 
         candidates: list[Candidate] = []
-        for row in grouped_rows:
+        for row, corroboration in grouped_rows:
             event_time = _event_datetime(row)
             overlap = (
                 1.0
@@ -84,8 +102,10 @@ class TimelineReader:
                     strength=row.evidence_strength,
                     valid_at=event_time,
                     scope_overlap=overlap,
-                    corroboration_count=claim_corroboration(row),
+                    corroboration_count=corroboration,
                     semantic_similarity=claim_semantic_similarity(row),
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
                 )
             )
 
@@ -102,6 +122,8 @@ class TimelineReader:
                 found=len(ranked), requested=req.max_items
             ),
             meta={
+                "ranking_omitted": max(0, len(candidates) - len(ranked)),
+                "candidate_pool_unit": "claims",
                 "anchor_keys": list(anchor_keys),
                 "scope_filters": dict(scope_filters),
                 "window_after": window_after.isoformat() if window_after else None,
@@ -121,36 +143,36 @@ class TimelineReader:
     ) -> list[ClaimRow]:
         query_limit = max(req.max_items * 20, 200)
         anchor_keys = tuple(_timeline_anchor_keys(scope_filters))
+        identity = exact_identity(req.query)
+        # An identifier is a lookup key, not prose for the ANN.  Fetch the
+        # bounded scoped timeline first, then compare the hydrated activity.
+        fetch_req = dataclasses.replace(req, query=None) if identity else req
 
         if anchor_keys:
             # Push repo/service scope into the claim query so scoped reads are
             # not truncated by unrelated timeline edges in large pots.
             rows = _fetch_anchor_scoped_rows(
                 self.claim_query,
-                req=req,
+                req=fetch_req,
                 anchor_keys=anchor_keys,
-                limit=query_limit,
+                limit=None if identity else query_limit,
+                exact_text_in=exact_text_needles(identity) if identity else (),
             )
-            if _scope_needs_full_activity_groups(scope_filters):
-                rows = _expand_activity_group_edges(
-                    self.claim_query,
-                    req=req,
-                    seed_rows=rows,
-                    limit=query_limit,
-                )
         elif scope_filters:
             # Path-only scope cannot be indexed as a simple anchor key; fetch
             # provenance edges and post-filter activity groups by path overlap.
             rows = dedupe_claim_rows(
                 self.claim_query.find_claims(
                     ClaimQueryFilter(
-                        pot_id=req.pot_id,
+                        pot_id=fetch_req.pot_id,
                         predicate_in=("MENTIONS", "TOUCHED"),
-                        include_invalidated=req.include_invalidated,
-                        as_of=req.as_of,
-                        source_ref_in=req.source_refs,
-                        limit=query_limit,
-                        fact_query=req.query,
+                        include_invalidated=fetch_req.include_invalidated,
+                        as_of=fetch_req.as_of,
+                        source_ref_in=fetch_req.source_refs,
+                        subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
+                        limit=None if identity else query_limit,
+                        fact_query=fetch_req.query,
+                        exact_text_in=exact_text_needles(identity) if identity else (),
                     )
                 )
             )
@@ -158,29 +180,73 @@ class TimelineReader:
             rows = dedupe_claim_rows(
                 self.claim_query.find_claims(
                     ClaimQueryFilter(
-                        pot_id=req.pot_id,
+                        pot_id=fetch_req.pot_id,
                         predicate_in=_TIMELINE_PREDICATES,
-                        include_invalidated=req.include_invalidated,
-                        as_of=req.as_of,
-                        source_ref_in=req.source_refs,
+                        include_invalidated=fetch_req.include_invalidated,
+                        as_of=fetch_req.as_of,
+                        source_ref_in=fetch_req.source_refs,
+                        subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                         # Timeline windows are source-event windows. Older rows may
                         # have occurred_at only in properties with valid_at set to
                         # ingestion time, so filter after hydration with
                         # _event_datetime().
-                        limit=query_limit,
-                        fact_query=req.query,
+                        limit=None if identity else query_limit,
+                        fact_query=fetch_req.query,
+                        exact_text_in=exact_text_needles(identity) if identity else (),
                     )
                 )
             )
 
+        if (scope_filters or req.source_refs) and rows:
+            rows = _expand_activity_group_edges(
+                self.claim_query,
+                req=req,
+                seed_rows=rows,
+            )
+
+        if identity:
+            # An Activity whose own key names another record of this kind is
+            # rejected below whatever its edges say. Dropping all of its edges
+            # here saves reading its properties. An Activity with an opaque
+            # key keeps every edge: any of them may carry its event time.
+            conflicts: dict[str, bool] = {}
+            kept = []
+            for row in rows:
+                key = _activity_key(row)
+                if key not in conflicts:
+                    conflicts[key] = canonical_identity_conflicts(identity, key)
+                if not conflicts[key]:
+                    kept.append(row)
+            rows = kept
+
+        rows = _stamp_activity_event_times(
+            rows, claim_query=self.claim_query, pot_id=req.pot_id
+        )
         rows = _filter_window(
             rows,
             window_after=window_after,
             window_before=window_before,
         )
-        if req.query:
+        if identity:
+            rows = [
+                row
+                for row in rows
+                if record_identity_matches(
+                    identity,
+                    canonical_key=_activity_key(row),
+                    explicit_identity=(row.source_ref, row.source_refs, row.properties),
+                )
+            ]
+        elif req.query:
+            # Pool-relative, not ``req.query_threshold``. Its former shared
+            # default was an absolute 0.70 that no measured similarity in a real pot
+            # reaches (see ``relative_relevance_floor``), and a task sentence
+            # never clears the lexical path either — every token has to be in
+            # the row. So through ``resolve`` / ``search``, where the query is
+            # the task text, this family answered ``candidate_pool 0`` for
+            # every pot that had activities. ``docs`` made the same call.
             rows = _filter_query_activity_groups(
-                rows, query=req.query, threshold=req.query_threshold
+                rows, query=req.query, threshold=relative_relevance_floor(rows)
             )
         if scope_filters:
             rows = _filter_activity_groups(rows, scope_filters=scope_filters)
@@ -219,7 +285,8 @@ def _fetch_anchor_scoped_rows(
     *,
     req: ReadRequest,
     anchor_keys: tuple[str, ...],
-    limit: int,
+    limit: int | None,
+    exact_text_in: tuple[str, ...] = (),
 ) -> list[ClaimRow]:
     """Fetch timeline edges tied to repo/service anchors via the graph index."""
     common = {
@@ -227,8 +294,10 @@ def _fetch_anchor_scoped_rows(
         "include_invalidated": req.include_invalidated,
         "as_of": req.as_of,
         "source_ref_in": req.source_refs,
+        "subgraph_not_in": EXCLUDE_KNOWLEDGE_SUBGRAPH,
         "limit": limit,
         "fact_query": req.query,
+        "exact_text_in": exact_text_in,
     }
     mentioning = claim_query.find_claims(
         ClaimQueryFilter(
@@ -247,16 +316,11 @@ def _fetch_anchor_scoped_rows(
     return dedupe_claim_rows((*mentioning, *authored))
 
 
-def _scope_needs_full_activity_groups(scope_filters: Mapping[str, str]) -> bool:
-    return "file_path" in scope_filters or "path" in scope_filters
-
-
 def _expand_activity_group_edges(
     claim_query: ClaimQueryPort,
     *,
     req: ReadRequest,
     seed_rows: Iterable[ClaimRow],
-    limit: int,
 ) -> list[ClaimRow]:
     """Hydrate all timeline edges for activities matched by anchor-scoped seeds."""
     activity_keys = tuple({_activity_key(row) for row in seed_rows})
@@ -266,9 +330,15 @@ def _expand_activity_group_edges(
         "pot_id": req.pot_id,
         "include_invalidated": req.include_invalidated,
         "as_of": req.as_of,
-        "source_ref_in": req.source_refs,
-        "limit": limit,
-        "fact_query": req.query,
+        # Source refs select the seed edge. Hydration then needs every edge for
+        # that Activity so its event time is independent of the selected route.
+        "source_ref_in": (),
+        "subgraph_not_in": EXCLUDE_KNOWLEDGE_SUBGRAPH,
+        # The scoped/source/query filters selected the seed Activities. Full
+        # group hydration must not reapply text ranking or truncate their
+        # linkage edges, because those edges carry scope and legacy event data.
+        "limit": None,
+        "fact_query": None,
     }
     as_subject = claim_query.find_claims(
         ClaimQueryFilter(
@@ -292,6 +362,8 @@ def _timeline_anchor_keys(scope: Mapping[str, str]) -> list[str]:
     repo = scope.get("repo")
     if repo:
         keys.append(repo if repo.startswith("repo:") else f"repo:{repo}")
+        if full_name := github_scope_name(repo):
+            keys.append(github_repository_entity(full_name))
     service = scope.get("service")
     if service:
         keys.append(service if service.startswith("service:") else f"service:{service}")
@@ -423,10 +495,50 @@ def _filter_window(
     return out
 
 
-def _dedupe_activity_rows(
-    rows: Iterable[ClaimRow], *, anchor_keys: Iterable[str]
+def _stamp_activity_event_times(
+    rows: Iterable[ClaimRow], *, claim_query: ClaimQueryPort, pot_id: str
 ) -> list[ClaimRow]:
-    """Collapse multiple timeline edges for the same Activity to one event row."""
+    """Give every linkage edge the Activity's explicit source event time.
+
+    Legacy graphs may have ``occurred_at`` on only one edge while later repo or
+    service links carry ingestion time in ``valid_at``.  Normalizing the group
+    before window filtering keeps route selection from changing the event date.
+    """
+    grouped, order = _group_activity_rows(rows)
+    activity_props = entity_properties_many(
+        claim_query, pot_id=pot_id, entity_keys=order
+    )
+    out: list[ClaimRow] = []
+    for activity_key in order:
+        group = grouped[activity_key]
+        node_event = _parse_event_datetime(
+            (activity_props.get(activity_key) or {}).get("occurred_at")
+        )
+        explicit = [
+            parsed
+            for row in group
+            if (parsed := _explicit_event_datetime(row)) is not None
+        ]
+        event_time = node_event or (min(explicit) if explicit else None)
+        for row in group:
+            if event_time is None:
+                out.append(row)
+                continue
+            props = dict(row.properties or {})
+            props["occurred_at"] = event_time.isoformat()
+            out.append(dataclasses.replace(row, properties=props))
+    return out
+
+
+def _dedupe_activity_rows(
+    rows: Iterable[ClaimRow], *, anchor_keys: Iterable[str], now: datetime
+) -> list[tuple[ClaimRow, int]]:
+    """Collapse multiple timeline edges for the same Activity to one event row.
+
+    Each event row comes with the corroboration of its representative edge:
+    the payload lists every edge's sources, but sources of sibling edges do
+    not independently back the representative's claim.
+    """
     anchors = set(anchor_keys)
     grouped: dict[str, list[ClaimRow]] = {}
     order: list[str] = []
@@ -437,14 +549,21 @@ def _dedupe_activity_rows(
         grouped.setdefault(activity_key, []).append(row)
 
     return [
-        _representative_activity_row(grouped[key], anchors=anchors) for key in order
+        _representative_activity_row(grouped[key], anchors=anchors, now=now)
+        for key in order
     ]
 
 
 def _representative_activity_row(
-    rows: list[ClaimRow], *, anchors: set[str]
-) -> ClaimRow:
-    def sort_key(row: ClaimRow) -> tuple[int, int, float, float]:
+    rows: list[ClaimRow], *, anchors: set[str], now: datetime
+) -> tuple[ClaimRow, int]:
+    reference = _aware(now)
+
+    def sort_key(row: ClaimRow) -> tuple[int, int, int, float, float]:
+        # A row still current at the read's reference time represents the
+        # activity before one that had already ended by then.
+        ended_at = claim_ended_at(row)
+        live = 1 if ended_at is None or _aware(ended_at) > reference else 0
         predicate = row.predicate.upper()
         direct_anchor = 1 if (not anchors or row_in_anchor_set(row, anchors)) else 0
         predicate_priority = {
@@ -456,11 +575,12 @@ def _representative_activity_row(
         similarity = claim_semantic_similarity(row) or 0.0
         event_time = _event_datetime(row)
         event_ts = event_time.timestamp() if event_time else 0.0
-        return (direct_anchor, predicate_priority, similarity, event_ts)
+        return (live, direct_anchor, predicate_priority, similarity, event_ts)
 
     representative = max(rows, key=sort_key)
+    corroboration = claim_corroboration(representative)
     if len(rows) <= 1:
-        return representative
+        return representative, corroboration
 
     related_edges: list[dict[str, Any]] = []
     source_refs: list[str] = []
@@ -485,18 +605,35 @@ def _representative_activity_row(
     if source_refs:
         return dataclasses.replace(
             representative, properties=props, source_refs=tuple(source_refs)
-        )
-    return dataclasses.replace(representative, properties=props)
+        ), corroboration
+    return dataclasses.replace(representative, properties=props), corroboration
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def _event_datetime(row: ClaimRow) -> datetime | None:
-    raw = row.properties.get("occurred_at")
-    if isinstance(raw, str) and raw.strip():
+    return _explicit_event_datetime(row) or _parse_event_datetime(row.valid_at)
+
+
+def _explicit_event_datetime(row: ClaimRow) -> datetime | None:
+    return _parse_event_datetime(row.properties.get("occurred_at"))
+
+
+def _parse_event_datetime(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        parsed = raw
+    elif isinstance(raw, str) and raw.strip():
         try:
-            return datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
         except ValueError:
-            pass
-    return row.valid_at
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _event_time_iso(row: ClaimRow) -> str | None:

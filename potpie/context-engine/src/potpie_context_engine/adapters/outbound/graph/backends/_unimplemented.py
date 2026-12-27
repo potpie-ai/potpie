@@ -15,15 +15,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
-from potpie_context_core.errors import CapabilityNotImplemented
-from potpie_context_core.graph_mutations import ProvenanceContext
-from potpie_context_core.ports.claim_query import ClaimQueryFilter, ClaimRow
-from potpie_context_core.ports.graph.analytics import RepairReport
-from potpie_context_core.ports.graph.inspection import GraphSlice
-from potpie_context_core.ports.graph.mutation import BackendReadiness
-from potpie_context_core.ports.graph.snapshot import SnapshotManifest
-from potpie_context_core.reconciliation import MutationBatch, MutationResult
-from potpie_context_core.reconciliation_config import ReconciliationConfig
+from potpie_context_engine.core.errors import CapabilityNotImplemented
+from potpie_context_engine.core.graph_mutations import ProvenanceContext
+from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.ports.graph.analytics import RepairReport
+from potpie_context_engine.core.ports.graph.inspection import GraphSlice
+from potpie_context_engine.core.ports.graph.mutation import BackendReadiness
+from potpie_context_engine.core.ports.graph.snapshot import SnapshotManifest
+from potpie_context_engine.core.reconciliation import MutationBatch, MutationResult
+from potpie_context_engine.core.reconciliation_config import ReconciliationConfig
 
 
 def _raise(profile: str, capability: str, method: str) -> Any:
@@ -62,12 +62,25 @@ class UnimplementedMutation:
         del plan, expected_pot_id, provenance_context, reconciliation_config
         return _raise(self.profile, "mutation", "apply")
 
+    async def apply_async(
+        self,
+        plan: MutationBatch,
+        *,
+        expected_pot_id: str,
+        provenance_context: ProvenanceContext | None = None,
+        reconciliation_config: ReconciliationConfig | None = None,
+    ) -> MutationResult:
+        del plan, expected_pot_id, provenance_context, reconciliation_config
+        return _raise(self.profile, "mutation", "apply_async")
+
     def invalidate(
         self, *, pot_id: str, claim_keys: Sequence[str], reason: str | None = None
     ) -> int:
         return _raise(self.profile, "mutation", "invalidate")
 
-    def reset_pot(self, pot_id: str) -> dict[str, Any]:
+    def reset_pot(
+        self, pot_id: str, *, mutation_id: str | None = None
+    ) -> dict[str, Any]:
         return _raise(self.profile, "mutation", "reset_pot")
 
     def readiness(self, pot_id: str) -> BackendReadiness:
@@ -144,6 +157,14 @@ class UnimplementedAnalytics:
 @dataclass(slots=True)
 class UnimplementedSnapshot:
     profile: str
+
+    def export_data(self, *, pot_id: str) -> Mapping[str, Any]:
+        return _raise(self.profile, "snapshot", "export_data")
+
+    def import_data(
+        self, *, pot_id: str, payload: Mapping[str, Any]
+    ) -> SnapshotManifest:
+        return _raise(self.profile, "snapshot", "import_data")
 
     def export(self, *, pot_id: str, destination: str) -> SnapshotManifest:
         return _raise(self.profile, "snapshot", "export")

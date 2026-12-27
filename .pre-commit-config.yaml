@@ -17,12 +17,17 @@ repos:
       - id: detect-private-key
       - id: debug-statements
 
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks:
+      - id: actionlint
+
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.14.3
     hooks:
       - id: ruff
         args:
-          - "--extend-ignore=E402,S101,S105,S106,S110,S311,S324,S603,S607,S608,E722"
+          - "--extend-ignore=S101,S105,S106,S110,S311,S324,S603,S607,S608,E722"
       - id: ruff-format
 
   - repo: https://github.com/astral-sh/uv-pre-commit

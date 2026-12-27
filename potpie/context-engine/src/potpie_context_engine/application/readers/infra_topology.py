@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
+    EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
     claim_candidate_key,
@@ -37,11 +39,17 @@ from potpie_context_engine.application.readers._common import (
     rank_candidates,
     service_anchor_keys,
 )
-from potpie_context_core.ports.claim_query import (
+from potpie_context_engine.application.readers._details import entity_details
+from potpie_context_engine.core.graph_views import (
+    DEFAULT_TRAVERSAL_DEPTH,
+    MAX_TRAVERSAL_DEPTH,
+)
+from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
     ClaimRow,
 )
+from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.domain.ranking import Candidate, RankingService
 
 
@@ -53,12 +61,16 @@ _INFRA_PREDICATES: tuple[str, ...] = (
     "USES_ADAPTER",
     "CONFIGURES",
     "DEPLOYED_WITH",
+    "EXPOSES",
     "HOSTED_ON",
     "OWNED_BY",
 )
 
 
-_MAX_TRAVERSAL_DEPTH = 4
+# The traversal budget is the view's, not the reader's: ``graph_views``
+# declares it once and advertises it through the view contract, so the CLI
+# can cap a request before dispatch at the same number this walk enforces.
+_MAX_TRAVERSAL_DEPTH = MAX_TRAVERSAL_DEPTH
 
 
 @dataclass(slots=True)
@@ -66,7 +78,7 @@ class InfraTopologyReader:
     claim_query: ClaimQueryPort
     ranker: RankingService
     family: str = "infra_topology"
-    max_blast_radius_depth: int = 2
+    max_blast_radius_depth: int = DEFAULT_TRAVERSAL_DEPTH
 
     def read(self, req: ReadRequest) -> ReadResponse:
         anchor_keys = service_anchor_keys(req.scope, include_anchor_entity_key=True)
@@ -79,6 +91,22 @@ class InfraTopologyReader:
             anchor_keys=anchor_keys,
             environment_filter=environment_filter,
             include_unqualified_environment=include_unqualified_environment,
+        )
+        endpoint_details = entity_details(
+            self.claim_query,
+            pot_id=req.pot_id,
+            entity_keys=(
+                key for row in rows for key in (row.subject_key, row.object_key)
+            ),
+            fields=(
+                "name",
+                "summary",
+                "description",
+                "method",
+                "path",
+                "url",
+                "protocol",
+            ),
         )
 
         candidates: list[Candidate] = []
@@ -96,9 +124,11 @@ class InfraTopologyReader:
             candidates.append(
                 Candidate(
                     candidate_key=claim_candidate_key(row),
-                    payload=_payload_from_row(row),
+                    payload=_payload_from_row(row, entity_details=endpoint_details),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
                     scope_overlap=overlap,
                     corroboration_count=claim_corroboration(row),
                     semantic_similarity=claim_semantic_similarity(row),
@@ -113,12 +143,29 @@ class InfraTopologyReader:
                 found=len(ranked), requested=req.max_items
             ),
             meta={
+                "ranking_omitted": max(0, len(candidates) - len(ranked)),
+                "candidate_pool_unit": "claims",
                 "anchor_keys": list(anchor_keys),
                 "environment": environment_filter,
                 "include_unqualified_environment": include_unqualified_environment,
                 "candidate_pool": len(rows),
+                # The walk that actually ran. ``requested_depth`` is echoed
+                # verbatim so a caller can see that 100 became 4 even when
+                # the CLI in front did not say so.
+                "requested_depth": req.depth,
+                "effective_depth": (
+                    self._effective_depth(req.depth) if anchor_keys else None
+                ),
+                "max_depth": _MAX_TRAVERSAL_DEPTH,
+                "direction": (req.direction or "both").lower() if anchor_keys else None,
             },
         )
+
+    def _effective_depth(self, requested: int | None) -> int:
+        """The hop count a request walks: default, else the capped request."""
+        if isinstance(requested, int) and requested > 0:
+            return min(requested, _MAX_TRAVERSAL_DEPTH)
+        return self.max_blast_radius_depth
 
     def _traverse(
         self,
@@ -137,6 +184,14 @@ class InfraTopologyReader:
         blast-radius (Service ← DEPENDS_ON — caller, or Service → USES →
         DataStore) without paging through irrelevant subgraphs.
         """
+        # The store filters by environment before its limit, so claims from
+        # other environments cannot fill the page. Unqualified claims still
+        # need the check below.
+        environment_in = (
+            (environment_filter,)
+            if environment_filter and not include_unqualified_environment
+            else ()
+        )
         if not anchor_keys:
             rows = self.claim_query.find_claims(
                 ClaimQueryFilter(
@@ -145,7 +200,9 @@ class InfraTopologyReader:
                     include_invalidated=req.include_invalidated,
                     as_of=req.as_of,
                     source_ref_in=req.source_refs,
+                    subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                     fact_query=req.query,
+                    environment_in=environment_in,
                     limit=max(req.max_items * 4, 16),
                 )
             )
@@ -158,19 +215,15 @@ class InfraTopologyReader:
             )
 
         # Traverse-axis controls: bounded depth and direction-aware walk.
-        depth = self.max_blast_radius_depth
-        if isinstance(req.depth, int) and req.depth > 0:
-            depth = min(req.depth, _MAX_TRAVERSAL_DEPTH)
+        depth = self._effective_depth(req.depth)
         direction = (req.direction or "both").lower()
-        walk_out = direction in ("out", "both")
-        walk_in = direction in ("in", "both")
 
         seen_rows: dict[str, ClaimRow] = {}
         frontier: set[str] = set(anchor_keys)
         visited_anchors: set[str] = set()
         limit_per_hop = max(req.max_items * 4, 16)
 
-        for _ in range(depth):
+        for hop in range(1, depth + 1):
             if not frontier:
                 break
             current = tuple(sorted(frontier - visited_anchors))
@@ -178,57 +231,57 @@ class InfraTopologyReader:
                 break
             visited_anchors.update(current)
 
-            hop_rows: list[ClaimRow] = []
-            if walk_out:
-                hop_rows.extend(
-                    self.claim_query.find_claims(
-                        ClaimQueryFilter(
-                            pot_id=req.pot_id,
-                            predicate_in=_INFRA_PREDICATES,
-                            subject_key_in=current,
-                            include_invalidated=req.include_invalidated,
-                            as_of=req.as_of,
-                            source_ref_in=req.source_refs,
-                            limit=limit_per_hop,
+            with search_span(
+                "hop", hop=hop, direction=direction, frontier=len(current)
+            ) as span:
+                hop_rows: list[ClaimRow] = []
+                for axis in ("out", "in"):
+                    if direction not in (axis, "both"):
+                        continue
+                    hop_rows.extend(
+                        self.claim_query.find_claims(
+                            ClaimQueryFilter(
+                                pot_id=req.pot_id,
+                                predicate_in=_INFRA_PREDICATES,
+                                subject_key_in=current if axis == "out" else (),
+                                object_key_in=current if axis == "in" else (),
+                                include_invalidated=req.include_invalidated,
+                                as_of=req.as_of,
+                                source_ref_in=req.source_refs,
+                                subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
+                                environment_in=environment_in,
+                                limit=limit_per_hop,
+                            )
                         )
                     )
-                )
-            if walk_in:
-                hop_rows.extend(
-                    self.claim_query.find_claims(
-                        ClaimQueryFilter(
-                            pot_id=req.pot_id,
-                            predicate_in=_INFRA_PREDICATES,
-                            object_key_in=current,
-                            include_invalidated=req.include_invalidated,
-                            as_of=req.as_of,
-                            source_ref_in=req.source_refs,
-                            limit=limit_per_hop,
-                        )
-                    )
-                )
-
-            hop_rows = dedupe_claim_rows(
-                _filter_environment(
+                eligible = _filter_environment(
                     hop_rows,
                     environment_filter=environment_filter,
                     include_unqualified_environment=include_unqualified_environment,
                 )
-            )
-            next_frontier: set[str] = set()
-            for row in hop_rows:
-                key = claim_candidate_key(row)
-                if key in seen_rows:
-                    continue
-                seen_rows[key] = row
-                # Expand frontier to opposite endpoint so the next hop
-                # can pick up downstream edges (e.g. Deployment →
-                # DEPLOYED_TO after Service ← OF_SERVICE → Deployment).
-                if row.subject_key in current:
-                    next_frontier.add(row.object_key)
-                if row.object_key in current:
-                    next_frontier.add(row.subject_key)
-            frontier = next_frontier - visited_anchors
+                before = len(seen_rows)
+                next_frontier: set[str] = set()
+                for row in dedupe_claim_rows(eligible):
+                    key = claim_candidate_key(row)
+                    if key in seen_rows:
+                        continue
+                    seen_rows[key] = row
+                    if row.subject_key in current:
+                        next_frontier.add(row.object_key)
+                    if row.object_key in current:
+                        next_frontier.add(row.subject_key)
+                frontier = next_frontier - visited_anchors
+                if span:
+                    new = len(seen_rows) - before
+                    span.set_attributes(
+                        dict(
+                            rows_from_lookups=len(hop_rows),
+                            rows_after_environment=len(eligible),
+                            new_edges=new,
+                            duplicates=len(eligible) - new,
+                            next_frontier=len(frontier),
+                        )
+                    )
 
         return self._stamp_query_similarity(req, list(seen_rows.values()))
 
@@ -256,6 +309,7 @@ class InfraTopologyReader:
                 include_invalidated=req.include_invalidated,
                 as_of=req.as_of,
                 source_ref_in=req.source_refs,
+                subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                 fact_query=req.query,
                 limit=len(claim_keys),
             )
@@ -355,8 +409,22 @@ def _scope_overlap(
     return min(1.0, score / max(bumps, 1))
 
 
-def _payload_from_row(row: ClaimRow) -> dict[str, Any]:
-    return claim_payload(row, environment=_row_environment(row))
+def _payload_from_row(
+    row: ClaimRow, *, entity_details: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    details = {
+        key: value
+        for key, value in (
+            ("subject", entity_details.get(row.subject_key)),
+            ("object", entity_details.get(row.object_key)),
+        )
+        if value
+    }
+    return claim_payload(
+        row,
+        environment=_row_environment(row),
+        extra={"details": details} if details else None,
+    )
 
 
 __all__ = ["InfraTopologyReader"]

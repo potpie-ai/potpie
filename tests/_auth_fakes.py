@@ -3,7 +3,7 @@
 Let auth flow/impl tests inject fakes instead of monkeypatching ``httpx`` or the
 ``credentials_store`` module. ``FakeAuthHttpClient`` records calls and returns
 scripted responses; ``InMemoryCredentialStore`` keeps credentials in dicts and
-satisfies the :class:`~potpie_context_engine.domain.ports.cli_auth.credentials.CredentialStore`
+satisfies the :class:`~potpie.auth.ports.credentials.CredentialStore`
 Protocol.
 """
 
@@ -14,13 +14,13 @@ from typing import Any, Callable, Optional
 
 import httpx
 
-from potpie_context_engine.adapters.outbound.cli_auth.credentials_store import (
+from potpie.auth.adapters.credentials_store import (
     ProviderCredentialError,
 )
 
 
 class FakeAuthHttpClient:
-    """Scriptable :class:`~potpie_context_engine.adapters.outbound.cli_auth.http.HttpClient` for tests.
+    """Scriptable :class:`~potpie.auth.adapters.http.HttpClient` for tests.
 
     Provide either ``responses`` (returned in order) or a ``handler``
     ``(method, url, **kwargs) -> httpx.Response``. Every call is recorded on
@@ -202,15 +202,6 @@ class InMemoryCredentialStore:
     def clear_confluence_credentials(self) -> None:
         self.atlassian.pop("confluence", None)
 
-    def get_atlassian_credentials(self) -> dict[str, Any]:
-        return dict(self.atlassian.get("atlassian", {}))
-
-    def save_atlassian_credentials(self, credentials: dict[str, Any]) -> None:
-        self.atlassian["atlassian"] = dict(credentials)
-
-    def clear_atlassian_credentials(self) -> None:
-        self.atlassian.pop("atlassian", None)
-
     def save_jira_workspace_prefs(self, *, project_key: str) -> None:
         self.workspace_prefs["jira"] = {"project_key": project_key}
 
@@ -276,6 +267,8 @@ class InMemoryCredentialStore:
             self._gitlab_pat_secrets.pop(instance_host, None)
             if instances:
                 gitlab["instances"] = instances
+                if gitlab.get("active_instance_host") == instance_host:
+                    gitlab["active_instance_host"] = next(iter(instances))
                 self.providers["gitlab"] = gitlab
             else:
                 self.providers.pop("gitlab", None)

@@ -16,12 +16,16 @@ scope queries.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping
 
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
+    EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
     claim_candidate_key,
+    claim_corroboration,
     claim_payload,
     claim_semantic_similarity,
     coverage_status_from_count,
@@ -30,7 +34,8 @@ from potpie_context_engine.application.readers._common import (
     row_in_anchor_set,
     service_anchor_keys,
 )
-from potpie_context_core.ports.claim_query import (
+from potpie_context_engine.application.readers._details import entity_details
+from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
     ClaimRow,
@@ -63,11 +68,29 @@ class PriorBugsReader:
                     include_invalidated=req.include_invalidated,
                     as_of=req.as_of,
                     source_ref_in=req.source_refs,
+                    subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                     fact_query=req.query,
                     limit=max(req.max_items * 4, 24),
                 )
             )
         )
+        if anchor_keys:
+            # Other services' bugs can fill the pot-wide limit, so also fetch
+            # the bugs that reproduce in the requested scope.
+            scoped_rows = self.claim_query.find_claims(
+                ClaimQueryFilter(
+                    pot_id=req.pot_id,
+                    predicate_in=("REPRODUCES",),
+                    object_key_in=tuple(anchor_keys),
+                    include_invalidated=req.include_invalidated,
+                    as_of=req.as_of,
+                    source_ref_in=req.source_refs,
+                    subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
+                    fact_query=req.query,
+                    limit=max(req.max_items * 4, 24),
+                )
+            )
+            rows = dedupe_claim_rows([*rows, *scoped_rows])
         rows = self._expand_bug_neighborhood(req, rows=rows, anchor_keys=anchor_keys)
 
         # Verification-count lookup: a Fix with two VERIFIED claims
@@ -75,7 +98,43 @@ class PriorBugsReader:
         # querying, we count VERIFIED rows in the same result set and
         # roll the count into the corroboration_count of the related
         # RESOLVED row.
-        verification_counts = _count_verifications(rows)
+        verification_details = entity_details(
+            self.claim_query,
+            pot_id=req.pot_id,
+            entity_keys=(
+                key
+                for row in rows
+                if row.predicate == "VERIFIED"
+                for key in (row.subject_key, row.object_key)
+            ),
+            fields=(
+                "outcome",
+                "status",
+                "verification_status",
+                "summary",
+                "description",
+            ),
+        )
+        verification_counts = _count_verifications(
+            rows, entity_details=verification_details
+        )
+        verification_outcomes = _verification_outcomes(
+            rows, entity_details=verification_details
+        )
+        fix_details = entity_details(
+            self.claim_query,
+            pot_id=req.pot_id,
+            entity_keys=_fix_keys(rows),
+            fields=(
+                "summary",
+                "description",
+                "root_cause",
+                "fix_steps",
+                "verification_status",
+                "resolution_status",
+                "source_status",
+            ),
+        )
 
         candidates: list[Candidate] = []
         bug_scope = _bug_scope_overlaps(rows, anchor_keys=anchor_keys)
@@ -98,10 +157,19 @@ class PriorBugsReader:
             candidates.append(
                 Candidate(
                     candidate_key=claim_candidate_key(row),
-                    payload=_payload_from_row(row, verifications=verification_boost),
+                    payload=_payload_from_row(
+                        row,
+                        verifications=verification_boost,
+                        details=fix_details.get(fix_key or ""),
+                        verification_outcomes=verification_outcomes.get(
+                            fix_key or "", {}
+                        ),
+                    ),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
-                    corroboration_count=1 + verification_boost,
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
+                    corroboration_count=claim_corroboration(row) + verification_boost,
                     scope_overlap=overlap if anchor_keys else None,
                     semantic_similarity=claim_semantic_similarity(row),
                 )
@@ -115,6 +183,8 @@ class PriorBugsReader:
                 found=len(ranked), requested=req.max_items
             ),
             meta={
+                "ranking_omitted": max(0, len(candidates) - len(ranked)),
+                "candidate_pool_unit": "claims",
                 "anchor_keys": list(anchor_keys),
                 "candidate_pool": len(rows),
             },
@@ -149,6 +219,7 @@ class PriorBugsReader:
                         include_invalidated=req.include_invalidated,
                         as_of=req.as_of,
                         source_ref_in=req.source_refs,
+                        subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                         limit=max(len(bug_keys) * 8, 32),
                     )
                 )
@@ -175,6 +246,7 @@ class PriorBugsReader:
                     include_invalidated=req.include_invalidated,
                     as_of=req.as_of,
                     source_ref_in=req.source_refs,
+                    subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                     limit=max(len(scoped_bug_keys) * 8, 32),
                 )
             )
@@ -182,8 +254,7 @@ class PriorBugsReader:
             fix_keys.update(_fix_keys(fix_rows))
 
         if fix_keys:
-            # Canonical VERIFIED is actor/activity -> Fix. Some legacy/test rows
-            # used Fix -> actor; read both so old memory still contributes.
+            # VERIFIED points from the actor/activity to the Fix.
             expanded.extend(
                 self.claim_query.find_claims(
                     ClaimQueryFilter(
@@ -193,19 +264,7 @@ class PriorBugsReader:
                         include_invalidated=req.include_invalidated,
                         as_of=req.as_of,
                         source_ref_in=req.source_refs,
-                        limit=max(len(fix_keys) * 8, 32),
-                    )
-                )
-            )
-            expanded.extend(
-                self.claim_query.find_claims(
-                    ClaimQueryFilter(
-                        pot_id=req.pot_id,
-                        predicate_in=("VERIFIED",),
-                        subject_key_in=tuple(sorted(fix_keys)),
-                        include_invalidated=req.include_invalidated,
-                        as_of=req.as_of,
-                        source_ref_in=req.source_refs,
+                        subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                         limit=max(len(fix_keys) * 8, 32),
                     )
                 )
@@ -245,14 +304,107 @@ def _scope_overlap(
     return 0.0
 
 
-def _count_verifications(rows: Iterable[ClaimRow]) -> dict[str, int]:
+def _count_verifications(
+    rows: Iterable[ClaimRow], *, entity_details: Mapping[str, Mapping[str, Any]]
+) -> dict[str, int]:
     counts: dict[str, int] = {}
     for row in rows:
-        if row.predicate == "VERIFIED":
+        if row.predicate == "VERIFIED" and _verification_succeeded(
+            row, entity_details=entity_details
+        ):
             fix_key = _fix_key_for_row(row)
             if fix_key:
                 counts[fix_key] = counts.get(fix_key, 0) + 1
     return counts
+
+
+def _verification_succeeded(
+    row: ClaimRow, *, entity_details: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    raw_outcome = _verification_outcome_value(row, entity_details=entity_details)
+    # Only explicit positive outcomes improve rank. Missing, failed, partial,
+    # unknown and malformed values remain visible without adding corroboration.
+    if raw_outcome is None:
+        return False
+    if isinstance(raw_outcome, bool):
+        return raw_outcome
+    if isinstance(raw_outcome, (int, float)):
+        return False
+    outcome = str(raw_outcome).strip().lower()
+    return outcome in {
+        "passed",
+        "pass",
+        "worked",
+        "success",
+        "succeeded",
+        "verified",
+        "true",
+    }
+
+
+def _verification_outcome_value(
+    row: ClaimRow, *, entity_details: Mapping[str, Mapping[str, Any]]
+) -> Any:
+    for field in ("outcome", "verification_status", "status"):
+        if field in row.properties:
+            return row.properties[field]
+    for entity_key in (row.subject_key, row.object_key):
+        details = entity_details.get(entity_key, {})
+        for field in ("outcome", "verification_status", "status"):
+            if field in details:
+                return details[field]
+    return None
+
+
+def _verification_outcomes(
+    rows: Iterable[ClaimRow], *, entity_details: Mapping[str, Mapping[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    outcomes: dict[str, list[dict[str, Any]]] = {}
+    # Newest first on every backend: the latest check is the current word on
+    # the fix. Undated checks come last.
+    verified = sorted(
+        (row for row in rows if row.predicate == "VERIFIED"),
+        key=lambda row: (row.valid_at is None, -_instant(row.valid_at)),
+    )
+    for row in verified:
+        fix_key = _fix_key_for_row(row)
+        if not fix_key:
+            continue
+        raw_outcome = _verification_outcome_value(row, entity_details=entity_details)
+        succeeded = _verification_succeeded(row, entity_details=entity_details)
+        fact = row.fact or ""
+        refs = list(row.source_refs or ((row.source_ref,) if row.source_ref else ()))
+        item: dict[str, Any] = {
+            "succeeded": succeeded,
+            "outcome": raw_outcome,
+            "fact": fact[:2_000] or None,
+            "source_refs": refs[:12],
+        }
+        omitted: dict[str, int] = {}
+        if len(fact) > 2_000:
+            omitted["fact_characters"] = len(fact) - 2_000
+        if len(refs) > 12:
+            omitted["source_refs"] = len(refs) - 12
+        if omitted:
+            item["omitted"] = omitted
+        outcomes.setdefault(fix_key, []).append(item)
+    return {
+        key: {"items": tuple(values[:12]), "omitted": max(0, len(values) - 12)}
+        for key, values in outcomes.items()
+    }
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _instant(value: datetime | None) -> int:
+    # Whole microseconds: a float timestamp cannot tell apart instants a
+    # microsecond apart far from 1970.
+    if value is None:
+        return 0
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return (value - _EPOCH) // timedelta(microseconds=1)
 
 
 def _bug_scope_overlaps(
@@ -302,18 +454,33 @@ def _fix_key_for_row(row: ClaimRow) -> str | None:
     if row.predicate == "VERIFIED":
         if row.object_key.startswith("fix:"):
             return row.object_key
-        if row.subject_key.startswith("fix:"):
-            return row.subject_key
     return None
 
 
-def _payload_from_row(row: ClaimRow, *, verifications: int) -> dict[str, Any]:
+def _payload_from_row(
+    row: ClaimRow,
+    *,
+    verifications: int,
+    details: Mapping[str, Any] | None,
+    verification_outcomes: Mapping[str, Any],
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {
+        "is_attempted_failed_fix": row.predicate == "ATTEMPTED_FIX_FAILED",
+        "verification_count": verifications,
+    }
+    if details:
+        extra["details"] = dict(details)
+    outcomes = list(verification_outcomes.get("items", ()))
+    if outcomes:
+        extra.setdefault("details", {})["verification_outcomes"] = outcomes
+        omitted = verification_outcomes.get("omitted", 0)
+        if omitted:
+            extra["details"].setdefault("omitted", {})["verification_outcomes"] = {
+                "items": omitted
+            }
     return claim_payload(
         row,
-        extra={
-            "is_attempted_failed_fix": row.predicate == "ATTEMPTED_FIX_FAILED",
-            "verification_count": verifications,
-        },
+        extra=extra,
     )
 
 

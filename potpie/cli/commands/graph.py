@@ -1,4 +1,4 @@
-"""Graph + backend commands → ``HostShell.graph`` and the active ``GraphBackend``.
+"""Graph commands through ``EngineClient`` plus root-owned backend administration.
 
 CLI code never touches a store directly; everything goes through the capability
 ports. Unbuilt projections (semantic/inspection/analytics/snapshot on profiles
@@ -9,17 +9,19 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
 import time
 from contextlib import contextmanager
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import typer
 
 from potpie_context_engine.bootstrap.observability_runtime import get_observability
-from potpie_context_core.workbench_service import (
+from potpie_context_engine.core.workbench_service import (
     graph_error_envelope,
     graph_not_implemented_envelope,
     graph_success_envelope,
@@ -28,21 +30,40 @@ from potpie_context_core.workbench_service import (
     normalize_workbench_result,
 )
 from potpie.cli.commands._common import (
+    CliCancellationExit,
+    EngineClientError,
     EXIT_UNAVAILABLE,
     EXIT_VALIDATION,
+    confirm_destructive_operation,
     contract,
+    current_origin,
     empty_pot_warnings,
     emit,
     fail,
-    get_host,
+    get_engine_client,
+    get_root_runtime,
+    get_pot_service,
     is_json,
     json_error_formatter,
+    parse_scope_pairs,
     pot_scope_human,
     pot_scope_info,
     resolve_pot_id,
+    run_engine_operation,
+    run_engine_outcome,
+    set_json,
+)
+from potpie.config.host_registry import MANAGED, persisted_origin, qualify
+from potpie.cli.commands.graph_commits import register_commit_commands
+from potpie.cli.catalog_presenter import render_catalog
+from potpie.cli.snapshot_io import (
+    check_export_destination,
+    read_snapshot,
+    write_snapshot,
 )
 from potpie.cli.read_presenter import (
     build_presentation_context,
+    engine_fetch_was_full,
     prepare_items,
     render_items_bullets,
     render_items_table,
@@ -53,18 +74,77 @@ from potpie.cli.telemetry.product_analytics import AnalyticsValue
 from potpie.cli.telemetry.usage_events import (
     capture_usage_command_succeeded,
 )
-from potpie_context_core.errors import CapabilityNotImplemented
-from potpie_context_core.graph_contract import (
+from potpie_context_engine.core.adjustments import (
+    REASON_CANONICAL_ALIAS,
+    REASON_CANONICAL_CASE,
+    REASON_EXPLICIT_SINCE,
+    REASON_MACHINE_JSON,
+    REASON_MAXIMUM_SUPPORTED,
+    REASON_UNIT_ALIAS,
+    Adjustment,
+    adjustment_dicts,
+    adjustment_lines,
+    with_adjustments,
+)
+from potpie_context_engine.core.agent_envelope import DEFAULT_OUTPUT_BUDGET_BYTES
+from potpie_context_engine.core.cli_commands import (
+    append_pot,
+    graph_read_command,
+    graph_search_entities_command,
+    is_template,
+    join_command,
+)
+from potpie_context_engine.core.errors import CapabilityNotImplemented
+from potpie_context_engine.core.graph_contract import (
     GRAPH_CONTRACT_VERSION as DATA_PLANE_CONTRACT_VERSION,
 )
-from potpie_context_core.graph_contract import ONTOLOGY_VERSION
-from potpie_context_core.graph_workbench import (
+from potpie_context_engine.core.graph_contract import ONTOLOGY_VERSION
+from potpie_context_engine.core.graph_workbench_ontology import ontology_contract
+from potpie_context_engine.core.ports.graph_service import bound_graph_read_result
+from potpie_context_engine.core.resource_projection import project_public_metadata
+from potpie_context_engine.core.vocabulary import (
+    local_claim_subgraphs,
+    local_entity_types,
+    local_predicates,
+    resolve_claim_subgraph,
+    resolve_entity_type,
+    resolve_predicate,
+    vocabulary_from_catalog,
+)
+from potpie_context_engine.core.graph_workbench import (
     GRAPH_WORKBENCH_COMMANDS,
     GraphUnsupported,
     GraphWorkbenchStatus,
 )
 from potpie_context_engine.domain.ports.observability import SPAN_KIND_INTERNAL
-from potpie_context_core.graph_views import INCLUDE_TO_VIEW
+from potpie_context_engine.core.graph_views import (
+    INCLUDE_TO_VIEW,
+    resolve_subgraph_name,
+    resolve_view_selector,
+    view_depth_bounds,
+)
+from potpie_context_engine.requests import (
+    CatalogRequest as EngineCatalogRequest,
+    DataPlaneStatusRequest as EngineDataPlaneStatusRequest,
+    DescribeRequest as EngineDescribeRequest,
+    ExportSnapshotRequest as EngineExportSnapshotRequest,
+    HistoryRequest as EngineHistoryRequest,
+    ImportSnapshotRequest as EngineImportSnapshotRequest,
+    InboxAddRequest as EngineInboxAddRequest,
+    InboxClaimRequest as EngineInboxClaimRequest,
+    InboxCloseRequest as EngineInboxCloseRequest,
+    InboxListRequest as EngineInboxListRequest,
+    InboxMarkAppliedRequest as EngineInboxMarkAppliedRequest,
+    InboxMarkRejectedRequest as EngineInboxMarkRejectedRequest,
+    InboxShowRequest as EngineInboxShowRequest,
+    NeighborhoodRequest as EngineNeighborhoodRequest,
+    NudgeRequest as EngineNudgeRequest,
+    ProposeRequest as EngineProposeRequest,
+    QualityRequest as EngineQualityRequest,
+    ReadRequest as EngineReadRequest,
+    RepairRequest as EngineRepairRequest,
+    SearchEntitiesRequest as EngineSearchEntitiesRequest,
+)
 from potpie_context_engine.domain.nudge import NUDGE_EVENT_HELP
 
 graph_app = typer.Typer(help="Graph reads/admin via capability ports.")
@@ -77,6 +157,12 @@ timeline_app = typer.Typer(help="Timeline reads over the active project pot.")
 graph_app.add_typer(inbox_app, name="inbox")
 graph_app.add_typer(quality_app, name="quality")
 graph_app.add_typer(bulk_app, name="bulk")
+
+# Graph command bodies are bounded to the shared agent output budget minus a
+# reserve for the workbench envelope wrapped around them, so the emitted JSON
+# as a whole stays within ``DEFAULT_OUTPUT_BUDGET_BYTES``.
+_ENVELOPE_RESERVE_BYTES = 2_048
+_GRAPH_BODY_BUDGET_BYTES = DEFAULT_OUTPUT_BUDGET_BYTES - _ENVELOPE_RESERVE_BYTES
 
 
 class _GraphCliCommandContext:
@@ -154,7 +240,9 @@ def _graph_command(command: str):
                     yield ctx
         except BaseException as exc:
             if ctx.telemetry_error_code == "none":
-                if isinstance(exc, typer.Exit):
+                if isinstance(exc, CliCancellationExit):
+                    ctx.mark_result(result="cancelled")
+                elif isinstance(exc, typer.Exit):
                     result = "ok" if (exc.exit_code in (None, 0)) else "exit"
                     ctx.mark_result(result=result, error_code="exit")
                 else:
@@ -263,7 +351,6 @@ def _record_graph_command_telemetry(
             unit="millisecond",
             attributes=metric_attrs,
         )
-        sentry_metrics_runtime.flush(timeout=2.0)
     except Exception:  # noqa: BLE001 - Sentry metrics must never fail a command
         pass
 
@@ -358,6 +445,7 @@ def _emit_graph_result(
     warnings: tuple[str, ...] = (),
     unsupported: tuple[GraphUnsupported, ...] = (),
     recommended_next_action: str | None = None,
+    adjustments: tuple[Adjustment, ...] = (),
 ) -> None:
     result, versions, payload_warnings, payload_unsupported = (
         normalize_workbench_result(payload)
@@ -402,16 +490,30 @@ def _emit_graph_result(
             unsupported=merged_unsupported,
             recommended_next_action=recommended_next_action
             or payload.get("recommended_next_action"),
+            adjustments=adjustment_dicts(adjustments),
         )
-    emit(env.to_dict(), human=_with_graph_warnings(human, merged_warnings))
+    emit(
+        env.to_dict(),
+        human=_with_graph_warnings(human, merged_warnings, adjustments=adjustments),
+    )
     if payload.get("ok", True) is False:
         raise typer.Exit(code=EXIT_VALIDATION)
 
 
-def _with_graph_warnings(human: str, warnings: tuple[str, ...]) -> str:
-    if not warnings:
-        return human
-    return "\n".join([human, *(f"! {warning}" for warning in warnings)])
+def _with_graph_warnings(
+    human: str,
+    warnings: tuple[str, ...],
+    *,
+    adjustments: tuple[Adjustment, ...] = (),
+) -> str:
+    """``human`` plus one ``~`` line per adjustment and one ``!`` per warning.
+
+    Adjustments come first because they describe what the result *is*
+    (depth-4 context, the canonical view); warnings describe what to do next.
+    """
+    lines = [human, *adjustment_lines(adjustments)]
+    lines.extend(f"! {warning}" for warning in warnings)
+    return "\n".join(lines)
 
 
 def _emit_inbox_result(ctx: _GraphCliCommandContext, result) -> None:
@@ -466,12 +568,6 @@ def _error_message_from_result(payload: Mapping[str, Any]) -> str:
     return f"Graph command failed with status {status!r}."
 
 
-def _legacy_warning(command: str, replacement: str) -> tuple[str, ...]:
-    return (
-        f"{command} is a legacy transition command and is not part of the canonical V2 workbench command set; use {replacement}.",
-    )
-
-
 # --- Graph Surface Lite (V1.5) ----------------------------------------------
 
 
@@ -487,26 +583,38 @@ def graph_catalog(
     format_: str = typer.Option(
         "auto",
         "--format",
-        help="auto | table",
+        help="auto | table | json (json = the machine envelope, like --json)",
     ),
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     """Discover the graph contract: versions, views, mutation ops, ontology."""
-    from potpie_context_core.ports.graph_service import (
-        GraphCatalogRequest,
-    )
-
     with _graph_command("graph.catalog") as ctx:
-        host = get_host()
+        adjustments: list[Adjustment] = []
+        # Presentation is decided locally, before the engine is asked: an
+        # unknown --format must not cost a catalog fetch.
+        format_ = _preflight_machine_format(format_, adjustments)
+        profile = _preflight_catalog_profile(profile)
+        _preflight_catalog_format(format_)
+        if subgraph:
+            subgraph, subgraph_adjustments = resolve_subgraph_name(subgraph)
+            adjustments.extend(subgraph_adjustments)
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph.catalog(
-            GraphCatalogRequest(pot_id=pot_id, task=task, subgraph=subgraph)
+        result = run_engine_operation(
+            get_engine_client(pot_id).catalog(
+                EngineCatalogRequest(task=task, subgraph=subgraph)
+            )
         )
         payload = normalize_catalog_result(result.to_dict(), task=task)
-        payload = _catalog_payload_for_profile(payload, profile=profile)
-        human = _catalog_human(payload, format_=format_)
-        _emit_graph_result(ctx, payload, human=human)
+        payload = _catalog_payload_for_profile(payload, profile=profile, pot_id=pot_id)
+        human = render_catalog(payload, format_=format_)
+        _emit_graph_result(
+            ctx,
+            payload,
+            human=human,
+            adjustments=tuple(adjustments),
+        )
 
 
 @graph_app.command("read")
@@ -518,10 +626,14 @@ def graph_read(
         None, "--view", help="View name within --subgraph, e.g. prior_occurrences"
     ),
     query: str = typer.Option(None, "--query"),
-    query_threshold: float = typer.Option(
-        0.70,
+    query_threshold: float | None = typer.Option(
+        None,
         "--query-threshold",
-        help="Minimum semantic similarity for --query matches (0.0-1.0).",
+        help=(
+            "Minimum semantic similarity (0.0-1.0). Passage reads require a "
+            "calibrated index and exclude hits without measured similarity. "
+            "Omit to use the view's default filtering."
+        ),
     ),
     scope: str = typer.Option(None, "--scope", help="key:value[,key:value]"),
     current: bool = typer.Option(
@@ -564,7 +676,10 @@ def graph_read(
     format_: str = typer.Option(
         "auto",
         "--format",
-        help="auto | raw | events | table | jsonl (timeline defaults to events)",
+        help=(
+            "auto | raw | events | table | jsonl | json (timeline defaults to "
+            "events; json = the machine envelope, like --json)"
+        ),
     ),
     detail: str = typer.Option(
         "compact",
@@ -579,31 +694,45 @@ def graph_read(
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     """V2-style read over a named view (routes through the read trunk)."""
-    from potpie_context_core.ports.graph_service import (
-        GraphReadRequest,
-    )
-
     with _graph_command("graph.read") as ctx:
-        if not subgraph:
-            raise ValueError("--subgraph is required")
+        adjustments: list[Adjustment] = []
+        # Everything decidable without the engine is decided first: a bad
+        # --format, --detail or --limit costs zero engine calls, and an
+        # accepted alias costs exactly one.
+        format_, detail, relations, sort, dedupe = _preflight_read_presentation(
+            format_=format_,
+            detail=detail,
+            relations=relations,
+            sort=sort,
+            dedupe=dedupe,
+            adjustments=adjustments,
+        )
+        _require_positive_limit(limit)
         if not view:
             raise ValueError("--view is required")
-        if "." in view:
-            raise ValueError(
-                "graph read now requires --subgraph <name> --view <view>; "
-                f"got fully-qualified view {view!r}"
-            )
-        host = get_host()
-        pot_id = resolve_pot_id(host, pot)
-        ctx.set_pot_id(pot_id)
-        del current  # pot resolution already considers the current working tree.
-        since_dt, until_dt = _resolve_time_bounds(
-            since=since, until=until, window=time_window
+        if not subgraph and "." not in view:
+            raise ValueError("--subgraph is required")
+        selector = resolve_view_selector(subgraph, view)
+        adjustments.extend(selector.adjustments)
+        subgraph, view = selector.subgraph, selector.view
+        if direction is not None:
+            direction = direction.strip().lower()
+            if direction not in {"out", "in", "both"}:
+                raise ValueError("--direction must be one of: out, in, both")
+        depth = _bounded_read_depth(
+            subgraph=subgraph, view=view, depth=depth, adjustments=adjustments
         )
+        bounds = _resolve_time_bounds(since=since, until=until, window=time_window)
+        adjustments.extend(bounds.adjustments)
+        since_dt, until_dt = bounds.since, bounds.until
         query_threshold = _normalize_query_threshold(query_threshold)
         parsed_scope = _parse_scope(scope)
         if repo:
             parsed_scope["repo"] = _resolve_repo_scope(repo)
+        host = get_root_runtime()
+        pot_id = resolve_pot_id(host, pot)
+        ctx.set_pot_id(pot_id)
+        del current  # pot resolution already considers the current working tree.
         effective_format = _effective_requested_format(
             subgraph=subgraph, view=view, requested=format_
         )
@@ -613,29 +742,33 @@ def graph_read(
             format_=effective_format,
             requested_limit=limit,
         )
-        result = host.graph.read(
-            GraphReadRequest(
-                pot_id=pot_id,
-                subgraph=subgraph,
-                view=view,
-                query=query,
-                scope=parsed_scope,
-                environment=environment,
-                source_refs=tuple(source_ref or ()),
-                since=since_dt,
-                until=until_dt,
-                depth=depth,
-                direction=direction,
-                limit=read_limit,
-                detail=detail,
-                relations=relations,
-                query_threshold=query_threshold,
-                freshness_preference=(
-                    "fresh"
-                    if _is_timeline_view(f"{subgraph}.{view}") and not query
-                    else "balanced"
-                ),
+        result = run_engine_operation(
+            get_engine_client(pot_id).read(
+                EngineReadRequest(
+                    subgraph=subgraph,
+                    view=view,
+                    query=query,
+                    scope=parsed_scope,
+                    environment=environment,
+                    source_refs=tuple(source_ref or ()),
+                    since=since_dt,
+                    until=until_dt,
+                    depth=depth,
+                    direction=direction,
+                    limit=read_limit,
+                    detail=detail,
+                    relations=relations,
+                    query_threshold=query_threshold,
+                    freshness_preference=(
+                        "fresh"
+                        if _is_timeline_view(f"{subgraph}.{view}") and not query
+                        else "balanced"
+                    ),
+                )
             )
+        )
+        result = bound_graph_read_result(
+            result, pot_id=pot_id, max_bytes=_GRAPH_BODY_BUDGET_BYTES
         )
         _emit_graph_read(
             ctx,
@@ -645,7 +778,8 @@ def graph_read(
             dedupe=dedupe,
             event_limit=limit,
             human_prefix=pot_scope_human(host, pot_id),
-            warnings=empty_pot_warnings(host, pot_id),
+            warnings=_empty_read_warnings(host, pot_id, result),
+            adjustments=tuple(adjustments),
         )
 
 
@@ -687,17 +821,23 @@ def timeline_recent(
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     """Recent project events from the active/current pot, across all repo sources."""
-    from potpie_context_core.ports.graph_service import (
-        GraphReadRequest,
-    )
-
     with contract():
-        host = get_host()
-        pot_id = resolve_pot_id(host, pot)
-        since_dt, until_dt = _resolve_time_bounds(
-            since=since, until=until, window=time_window
+        adjustments: list[Adjustment] = []
+        format_, detail, relations, _sort, _dedupe = _preflight_read_presentation(
+            format_=format_,
+            detail=detail,
+            relations=relations,
+            sort="occurred_at",
+            dedupe="source_ref",
+            adjustments=adjustments,
         )
+        _require_positive_limit(limit)
+        bounds = _resolve_time_bounds(since=since, until=until, window=time_window)
+        adjustments.extend(bounds.adjustments)
+        since_dt, until_dt = bounds.since, bounds.until
         query_threshold = _normalize_query_threshold(query_threshold)
+        host = get_root_runtime()
+        pot_id = resolve_pot_id(host, pot)
         scope = {"service": service} if service else {}
         read_limit = _service_limit_for_read(
             subgraph="recent_changes",
@@ -705,22 +845,39 @@ def timeline_recent(
             format_="events",
             requested_limit=limit,
         )
-        result = host.graph.read(
-            GraphReadRequest(
-                pot_id=pot_id,
-                subgraph="recent_changes",
-                view="timeline",
-                query=query,
-                scope=scope,
-                since=since_dt,
-                until=until_dt,
-                limit=read_limit,
-                detail=detail,
-                relations=relations,
-                query_threshold=query_threshold,
-                freshness_preference="fresh" if not query else "balanced",
+        result = run_engine_operation(
+            get_engine_client(pot_id).read(
+                EngineReadRequest(
+                    subgraph="recent_changes",
+                    view="timeline",
+                    query=query,
+                    scope=scope,
+                    since=since_dt,
+                    until=until_dt,
+                    limit=read_limit,
+                    detail=detail,
+                    relations=relations,
+                    query_threshold=query_threshold,
+                    freshness_preference=("fresh" if not query else "balanced"),
+                )
             )
         )
+        if getattr(result, "ok", True) is False:
+            # A refused read is an error, as it is for graph read; printed as
+            # an empty timeline with exit 0 it reads as "nothing happened".
+            payload = _read_payload(
+                result,
+                format_="raw",
+                sort="occurred_at",
+                dedupe="source_ref",
+                event_limit=limit,
+            )
+            fail(
+                code=_error_code_from_result(payload),
+                message=_error_message_from_result(payload),
+                detail=with_adjustments(payload, tuple(adjustments)),
+                next_action=payload.get("recommended_next_action"),
+            )
         _emit_read(
             result,
             format_=format_,
@@ -728,7 +885,8 @@ def timeline_recent(
             dedupe="source_ref",
             event_limit=limit,
             human_prefix=pot_scope_human(host, pot_id),
-            warnings=empty_pot_warnings(host, pot_id),
+            warnings=_empty_read_warnings(host, pot_id, result),
+            adjustments=tuple(adjustments),
         )
 
 
@@ -763,38 +921,45 @@ def graph_search_entities(
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     """Narrow entity/claim lookup for identity resolution before a write."""
-    from potpie_context_core.ports.graph_service import (
-        GraphEntitySearchRequest,
-    )
-
     with _graph_command("graph.search-entities") as ctx:
+        adjustments: list[Adjustment] = []
         effective_query = query or query_arg
         if not effective_query:
             raise ValueError("query is required")
         if supporting_claims < 0:
             raise ValueError("--supporting-claims must be >= 0")
-        host = get_host()
+        _require_positive_limit(limit)
+        bounds = _resolve_time_bounds(since=since, until=until, window=None)
+        since_dt, until_dt = bounds.since, bounds.until
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        since_dt, until_dt = _resolve_time_bounds(since=since, until=until, window=None)
-        result = host.graph.search_entities(
-            GraphEntitySearchRequest(
-                pot_id=pot_id,
-                query=effective_query,
-                type=type_,
-                predicate=predicate,
-                subgraph=subgraph,
-                scope=_parse_scope(scope),
-                truth=truth,
-                source_system=source_system,
-                source_family=source_family,
-                since=since_dt,
-                until=until_dt,
-                environment=environment,
-                external_id=external_id,
-                source_refs=tuple(source_ref or ()),
-                limit=limit,
-                supporting_claims=supporting_claims,
+        type_, predicate, subgraph = _canonical_search_vocabulary(
+            pot_id,
+            type_=type_,
+            predicate=predicate,
+            subgraph=subgraph,
+            adjustments=adjustments,
+        )
+        result = run_engine_operation(
+            get_engine_client(pot_id).search_entities(
+                EngineSearchEntitiesRequest(
+                    query=effective_query,
+                    type=type_,
+                    predicate=predicate,
+                    subgraph=subgraph,
+                    scope=_parse_scope(scope),
+                    truth=truth,
+                    source_system=source_system,
+                    source_family=source_family,
+                    since=since_dt,
+                    until=until_dt,
+                    environment=environment,
+                    external_id=external_id,
+                    source_refs=tuple(source_ref or ()),
+                    limit=limit,
+                    supporting_claims=supporting_claims,
+                )
             )
         )
         payload = result.to_dict()
@@ -805,7 +970,15 @@ def graph_search_entities(
             )
             or "(no matching entities)"
         )
-        warnings = empty_pot_warnings(host, pot_id)
+        human = f"identity={payload.get('match_status', 'unknown')}\n" + human
+        if payload.get("match_status") == "possible_matches":
+            human += "\nCandidates only; confirm the canonical key before traversing."
+        if payload.get("more_results_available"):
+            human += (
+                "\nMore candidates exist within the searched pool; narrow the "
+                "query or increase --limit."
+            )
+        warnings = empty_pot_warnings(host, pot_id) if not payload["entities"] else ()
         _emit_graph_result(
             ctx,
             payload,
@@ -816,73 +989,8 @@ def graph_search_entities(
             ),
             warnings=warnings,
             recommended_next_action=warnings[0] if warnings else None,
+            adjustments=tuple(adjustments),
         )
-
-
-@graph_app.command("mutate")
-def graph_mutate(
-    file: str = typer.Option(
-        None, "--file", help="mutation JSON path; omit to read stdin"
-    ),
-    dry_run: bool = typer.Option(False, "--dry-run"),
-    allow_review_required: bool = typer.Option(False, "--allow-review-required"),
-    approved_by: str = typer.Option(
-        None, "--approved-by", help="user-ref for medium-risk approval"
-    ),
-    pot: str = typer.Option(None, "--pot"),
-) -> None:
-    """Legacy transition wrapper over graph propose + commit."""
-    with _graph_command("graph.mutate") as ctx:
-        host = get_host()
-        pot_id = resolve_pot_id(host, pot)
-        ctx.set_pot_id(pot_id)
-        payload = _load_json(file)
-        proposal = host.graph_workbench.propose(payload, pot_id=pot_id)
-        legacy_warning = _legacy_warning(
-            "graph.mutate", "graph.propose and graph.commit"
-        )
-        if dry_run or not proposal.ok:
-            _emit_graph_result(
-                ctx,
-                proposal.to_dict(),
-                human=_proposal_human(proposal),
-                warnings=legacy_warning,
-            )
-            if not proposal.ok:
-                raise typer.Exit(code=EXIT_VALIDATION)
-            return
-        if proposal.status == "review_required" and not (
-            allow_review_required and approved_by
-        ):
-            _emit_graph_result(
-                ctx,
-                proposal.to_dict(),
-                human=_proposal_human(proposal),
-                warnings=legacy_warning,
-                recommended_next_action=(
-                    f"Review the plan, then run `potpie graph commit {proposal.plan_id} "
-                    "--approved-by <user-ref> --json` when policy allows."
-                ),
-            )
-            return
-
-        result = host.graph_workbench.commit(
-            proposal.plan_id,
-            pot_id=pot_id,
-            approved_by=approved_by if allow_review_required else None,
-        )
-        _emit_graph_result(
-            ctx,
-            result.to_dict(),
-            human=_commit_human(result),
-            warnings=legacy_warning,
-            recommended_next_action=(
-                "Use `potpie graph propose --file <mutation.json> --json` followed "
-                "by `potpie graph commit <plan_id> --json`."
-            ),
-        )
-        if not result.ok:
-            raise typer.Exit(code=EXIT_VALIDATION)
 
 
 # Static, schema-only mutation skeletons (Stage 5 ergonomics). These are
@@ -891,7 +999,6 @@ def graph_mutate(
 # the contract tests can pin them against ENTITY_TYPES / EDGE_TYPES.
 _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
     "repo-baseline": {
-        "pot_id": "<pot-id>",
         "idempotency_key": "baseline:<owner>/<repo>:v1",
         "created_by": {"surface": "cli", "harness": "<harness>"},
         "operations": [
@@ -944,7 +1051,6 @@ _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
     "feature": {
-        "pot_id": "<pot-id>",
         "operations": [
             {
                 "op": "assert_claim",
@@ -967,7 +1073,6 @@ _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
     "preference": {
-        "pot_id": "<pot-id>",
         "idempotency_key": "preference:<owner>/<repo>:<preference-slug>",
         "created_by": {"surface": "cli", "harness": "<harness>"},
         "operations": [
@@ -1002,7 +1107,6 @@ _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
     "preference-policy": {
-        "pot_id": "<pot-id>",
         "idempotency_key": "preference:<owner>/<repo>:<preference-slug>",
         "created_by": {"surface": "cli", "harness": "<harness>"},
         "operations": [
@@ -1040,7 +1144,6 @@ _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
     "infra-snapshot": {
-        "pot_id": "<pot-id>",
         "idempotency_key": "infra:<owner>/<repo>:<service-slug>:<environment>",
         "created_by": {"surface": "cli", "harness": "<harness>"},
         "operations": [
@@ -1114,7 +1217,6 @@ _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
     "bug-fix": {
-        "pot_id": "<pot-id>",
         "idempotency_key": "bug-fix:<bug-slug>:<fix-hash>",
         "created_by": {"surface": "cli", "harness": "<harness>"},
         "operations": [
@@ -1169,7 +1271,6 @@ _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
     "decision": {
-        "pot_id": "<pot-id>",
         "operations": [
             {
                 "op": "assert_claim",
@@ -1190,7 +1291,6 @@ _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
     "timeline-event": {
-        "pot_id": "<pot-id>",
         "operations": [
             {
                 "op": "append_event",
@@ -1204,7 +1304,6 @@ _MUTATION_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
     "timeline-change": {
-        "pot_id": "<pot-id>",
         "idempotency_key": "timeline:<source>:<id>",
         "created_by": {"surface": "cli", "harness": "<harness>"},
         "operations": [
@@ -1236,13 +1335,20 @@ def graph_mutation_template(
         "--kind",
         help=f"template kind: {' | '.join(sorted(_MUTATION_TEMPLATES))}",
     ),
+    pot: str | None = typer.Option(
+        None,
+        "--pot",
+        help="Accepted for uniform invocation; not resolved or validated (schema-only).",
+    ),
 ) -> None:
     """Print a schema-only mutation skeleton for `graph propose`.
 
     Pure schema helper: emits placeholders for the harness to fill from
     sources it has actually read. It never inspects the repository or infers
-    graph facts.
+    graph facts. This command is unscoped and needs no engine connection.
+    An optional --pot is ignored: it is not resolved or validated.
     """
+    del pot
     with _graph_command("graph.mutation-template") as ctx:
         template = _MUTATION_TEMPLATES.get(kind.strip().lower())
         if template is None:
@@ -1258,12 +1364,11 @@ def graph_mutation_template(
                 request_id=ctx.request_id,
                 pot_id=ctx.pot_id,
                 result={"kind": kind, "template": template},
-                warnings=_legacy_warning(
-                    "graph.mutation-template", "graph.describe mutation examples"
-                ),
                 recommended_next_action=(
-                    "Use `potpie graph describe <subgraph> --examples --json` once "
-                    "describe is implemented."
+                    "Fill the placeholders from sources you have read, then "
+                    "`potpie graph propose --file <mutation.json> --pot <pot> --json`; "
+                    "`potpie graph describe <subgraph> --json` shows the entity "
+                    "types and predicates the payload must use."
                 ),
             ).to_dict(),
             human=rendered,
@@ -1293,32 +1398,31 @@ def graph_nudge(
     """Event→action policy brain: inject ranked context, prompt a write, or stay silent.
 
     Deterministic and free — reads via the local embedder, never calls a model.
-    Hooks forward their event + path here and inject the result.
+    A harness forwards its lifecycle event + path here and injects the result.
     """
-    from potpie_context_engine.domain.nudge import GraphNudgeRequest
-
     with _graph_command("graph.nudge") as ctx:
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.nudge.nudge(
-            GraphNudgeRequest(
-                pot_id=pot_id,
-                event=event,
-                session_id=session,
-                scope=_parse_scope(scope),
-                path=path,
-                query=query,
-                limit=limit,
+        result = run_engine_operation(
+            get_engine_client(pot_id).nudge(
+                EngineNudgeRequest(
+                    event=event,
+                    session_id=session,
+                    scope=_parse_scope(scope),
+                    path=path,
+                    query=query,
+                    limit=limit,
+                )
             )
         )
         _emit_graph_result(
             ctx,
             result.to_dict(),
             human=_nudge_human(result),
-            warnings=_legacy_warning("graph.nudge", "the installed hook adapter"),
             recommended_next_action=(
-                "Hooks should read the `result` object from this workbench envelope."
+                "A harness should read the `result` object from this workbench "
+                "envelope."
             ),
         )
 
@@ -1326,10 +1430,12 @@ def graph_nudge(
 @graph_app.command("status")
 def graph_status(pot: str = typer.Option(None, "--pot")) -> None:
     with _graph_command("graph.status") as ctx:
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        dp = host.graph.data_plane_status(pot_id)
+        dp = run_engine_operation(
+            get_engine_client(pot_id).data_plane_status(EngineDataPlaneStatusRequest())
+        )
         versions = {"_global": int(dict(dp.counts).get("claims", 0))}
         ctx.set_subgraph_versions(versions)
         payload = _graph_status_payload(host, pot_id, dp)
@@ -1368,30 +1474,69 @@ def graph_describe(
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     with _graph_command("graph.describe") as ctx:
-        from potpie_context_core.ports.graph_service import (
-            GraphDescribeRequest,
-        )
-
-        _set_optional_pot(ctx, pot)
-        payload = get_host().graph.describe(
-            GraphDescribeRequest(
-                subgraph=subgraph,
-                view=view,
-                include_examples=examples,
+        if not subgraph:
+            raise ValueError("subgraph is required")
+        adjustments: list[Adjustment] = []
+        if view:
+            selector = resolve_view_selector(subgraph, view)
+            adjustments.extend(selector.adjustments)
+            subgraph, view = selector.subgraph or subgraph, selector.view
+        else:
+            subgraph, subgraph_adjustments = resolve_subgraph_name(subgraph)
+            adjustments.extend(subgraph_adjustments)
+        pot_ref = None
+        if pot is not None:
+            # Resolve like every other graph command: refuse an unknown or
+            # archived pot, and describe the host that `--host` or a
+            # `managed:` ref selects. No runtime is passed, so the local graph
+            # is built only when the pot is on this machine.
+            pot_id = resolve_pot_id(None, pot)
+            ctx.set_pot_id(pot_id)
+            # Suggested commands run later without `--host`, so they name the
+            # host whenever it is not the one a bare ref would reach.
+            origin = current_origin()
+            pot_ref = (
+                qualify(origin, pot_id)
+                if MANAGED in (origin, persisted_origin())
+                else pot_id
+            )
+        payload = run_engine_operation(
+            get_engine_client(pot_ref).describe(
+                EngineDescribeRequest(
+                    subgraph=subgraph,
+                    view=view,
+                    include_examples=examples,
+                )
             )
         )
+        payload = _scoped_describe_payload(payload, pot_id=pot_ref)
         subgraph_name = payload["subgraph"]["name"]
-        described = payload["view"]["name"] if view else subgraph_name
-        described_view = described.split(".", 1)[1] if "." in described else described
+        if view:
+            view_payload = payload["view"]
+            next_read = graph_read_command(
+                subgraph_name,
+                str(view_payload.get("view") or view),
+                pot_id=pot_ref,
+                required_scope=view_payload.get("required_scope") or (),
+                required_any_scope=view_payload.get("required_any_scope") or (),
+                json_output=True,
+            )
+            recommended = (
+                f"Fill the placeholders, then run `{next_read}`."
+                if is_template(next_read)
+                else f"Run `{next_read}`."
+            )
+        else:
+            next_describe = append_pot(
+                "potpie graph describe <subgraph> --view <view> --json", pot_ref
+            )
+            recommended = f"Use `{next_describe}` for one backed view."
         _emit_graph_result(
             ctx,
             payload,
             human=_describe_human(payload),
-            recommended_next_action=(
-                f"Use `potpie graph read --subgraph {subgraph_name} --view {described_view} --json` after choosing a scope."
-                if view
-                else "Use `potpie graph describe <subgraph> --view <view> --json` for one backed view."
-            ),
+            recommended_next_action=recommended,
+            adjustments=tuple(adjustments),
         )
 
 
@@ -1403,6 +1548,14 @@ def graph_neighborhood(
     direction: str = typer.Option("both", "--direction"),
     limit: int = typer.Option(50, "--limit"),
     detail: str = typer.Option("summary", "--detail", help="summary | full"),
+    unbounded: bool = typer.Option(
+        False,
+        "--unbounded",
+        help=(
+            "Return the complete selected slice even if it exceeds the normal "
+            "output budget."
+        ),
+    ),
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     with _graph_command("graph.neighborhood") as ctx:
@@ -1413,32 +1566,56 @@ def graph_neighborhood(
             raise ValueError("--depth must be >= 1")
         if limit < 1:
             raise ValueError("--limit must be >= 1")
+        adjustments: list[Adjustment] = []
         detail_mode = (detail or "summary").strip().lower()
+        if detail_mode == "compact":
+            # The graph-read spelling of the same idea; one execution, disclosed.
+            adjustments.append(
+                Adjustment(
+                    field="detail",
+                    requested=detail,
+                    effective="summary",
+                    reason=REASON_CANONICAL_ALIAS,
+                    message=(
+                        "--detail compact is spelled summary on graph "
+                        "neighborhood; returned the summary detail"
+                    ),
+                )
+            )
+            detail_mode = "summary"
         if detail_mode not in {"summary", "full"}:
             raise ValueError("--detail must be one of: summary, full")
-        host = get_host()
-        _require_backend_capability(
-            host,
-            capability="inspection",
-            method="neighborhood",
-            command="graph neighborhood",
-        )
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         predicates = _parse_predicates(predicate)
-        sl = host.backend.inspection.neighborhood(
-            pot_id=pot_id,
-            entity_key=entity,
-            depth=depth,
-            direction=normalized_direction,
-            predicates=predicates,
-            limit=limit,
+        sl = run_engine_operation(
+            get_engine_client(pot_id).neighborhood(
+                EngineNeighborhoodRequest(
+                    entity_key=entity,
+                    depth=depth,
+                    direction=normalized_direction,
+                    predicates=predicates,
+                    limit=limit,
+                )
+            )
         )
         relations = [_neighborhood_relation(edge) for edge in sl.edges]
+        anchor_present = any(node.key == entity for node in sl.nodes)
+        if relations:
+            identity_status = "exact"
+        elif not anchor_present:
+            identity_status = "missing"
+        elif predicates or normalized_direction != "both":
+            identity_status = "no_matching_relations"
+        else:
+            identity_status = "isolated"
         payload = {
+            "identity_status": identity_status,
             "entity_key": entity,
             "depth": depth,
             "direction": normalized_direction,
+            "limit": limit,
             "predicates": list(predicates),
             "detail": detail_mode,
             "node_count": len(sl.nodes),
@@ -1451,7 +1628,7 @@ def graph_neighborhood(
                 {
                     "key": n.key,
                     "labels": list(n.labels),
-                    "properties": dict(n.properties),
+                    "properties": project_public_metadata(n.properties),
                 }
                 for n in sl.nodes
             ]
@@ -1460,14 +1637,21 @@ def graph_neighborhood(
                     "predicate": e.predicate,
                     "from": e.from_key,
                     "to": e.to_key,
-                    "properties": dict(e.properties),
+                    "properties": project_public_metadata(e.properties),
                 }
                 for e in sl.edges
             ]
+        if identity_status == "missing":
+            payload["recommended_next_action"] = graph_search_entities_command(
+                entity, pot_id=pot_id
+            )
+        if not unbounded:
+            payload = _bound_neighborhood_payload(payload, pot_id=pot_id)
         _emit_graph_result(
             ctx,
             payload,
             human=_neighborhood_human(payload),
+            adjustments=tuple(adjustments),
         )
 
 
@@ -1477,17 +1661,30 @@ def graph_propose(
         None, "--file", help="mutation JSON path; omit to read stdin"
     ),
     ttl: str = typer.Option("1h", "--ttl", help="plan expiry such as 30m, 1h, 2d"),
+    approved_by: str = typer.Option(
+        None,
+        "--approved-by",
+        help=(
+            "user-ref that pre-approves medium-risk operations; the plan then "
+            "commits with `graph commit <plan_id> --verify` and no second "
+            "--approved-by"
+        ),
+    ),
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     with _graph_command("graph.propose") as ctx:
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         payload = _load_json(file)
-        result = host.graph_workbench.propose(
-            payload,
-            pot_id=pot_id,
-            ttl_seconds=_parse_ttl_seconds(ttl),
+        result = run_engine_operation(
+            get_engine_client(pot_id).propose(
+                EngineProposeRequest(
+                    mutation=_context_bound_mutation(payload),
+                    ttl_seconds=_parse_ttl_seconds(ttl),
+                    approved_by=(approved_by or "").strip() or None,
+                )
+            )
         )
         _emit_graph_result(
             ctx,
@@ -1507,31 +1704,86 @@ def graph_commit(
     verify: bool = typer.Option(
         False,
         "--verify",
-        help="read back committed claim keys and run post-commit quality checks",
+        help=(
+            "read back committed claim keys and run post-commit quality checks; "
+            "exits 1 when a committed claim or its content does not read back or "
+            "verification did not complete — a quality regression alone is "
+            "reported in verification.status and as a warning"
+        ),
+    ),
+    recover_stale: bool = typer.Option(
+        True,
+        "--recover-stale/--no-recover-stale",
+        help="Permit recovery of stale attempts after authoritative execution lookup",
     ),
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     with _graph_command("graph.commit") as ctx:
         if not plan_id:
             fail(code="validation_error", message="plan_id is required")
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph_workbench.commit(
-            plan_id,
+        from potpie.cli.commit_recovery import commit_with_recovery
+
+        quoted_plan = shlex.quote(plan_id)
+        quoted_pot = shlex.quote(pot_id)
+        result = commit_with_recovery(
+            get_engine_client(pot_id),
+            plan_id=plan_id,
             pot_id=pot_id,
             approved_by=approved_by,
             verify=verify,
+            recover_stale=recover_stale,
+            history_command=(
+                f"potpie --json graph history --plan {quoted_plan} --pot {quoted_pot}"
+            ),
+            retry_command=(
+                f"potpie --json graph commit {quoted_plan} --verify --pot {quoted_pot}"
+            ),
+            run=run_engine_outcome,
         )
         _emit_graph_result(
             ctx,
             result.to_dict(),
             human=_commit_human(result),
+            warnings=_verification_warnings(result),
         )
         if not result.ok:
             raise typer.Exit(code=EXIT_VALIDATION)
-        if verify and result.verification is not None and not result.verification.ok:
+        # The commit landed (`ok: true`). A quality regression alone does not
+        # contradict that, so it is a warning: a script must not treat a
+        # successful write as failed and retry it. Missing readback, lost
+        # content, or a verification that did not complete still exit 1.
+        if verify and _verification_failed(result):
             raise typer.Exit(code=EXIT_VALIDATION)
+
+
+def _verification_failed(result) -> bool:
+    verification = getattr(result, "verification", None)
+    if verification is None or verification.ok:
+        return False
+    return not _only_quality_regressed(verification)
+
+
+def _only_quality_regressed(verification) -> bool:
+    content = verification.content_readback
+    mismatches = content.get("mismatches") if isinstance(content, Mapping) else None
+    return bool(
+        verification.quality_regressions
+        and not verification.missing_claim_keys
+        and not mismatches
+        and verification.status not in {"error", "unknown_completion"}
+    )
+
+
+def _verification_warnings(result) -> tuple[str, ...]:
+    """The verification outcome as a warning, when it is not the exit code."""
+    verification = getattr(result, "verification", None)
+    if verification is None or verification.ok or verification.missing_claim_keys:
+        return ()
+    head = f"post-commit verification {verification.status}"
+    return (f"{head}: {verification.detail}" if verification.detail else head,)
 
 
 @bulk_app.command("apply")
@@ -1564,7 +1816,10 @@ def graph_bulk_apply(
     verify: bool = typer.Option(
         False,
         "--verify",
-        help="include graph data-plane status after the run",
+        help=(
+            "verify each committed chunk and include graph data-plane status "
+            "after the run"
+        ),
     ),
     manifest: str = typer.Option(
         None,
@@ -1594,7 +1849,7 @@ def graph_bulk_apply(
         if start_chunk < 1:
             raise ValueError("--start-chunk must be >= 1")
 
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         ttl_seconds = _parse_ttl_seconds(ttl)
@@ -1618,7 +1873,23 @@ def graph_bulk_apply(
             start_chunk=start_chunk,
             manifest=manifest,
         )
+        client = get_engine_client(pot_id)
         ok = True
+        from potpie.cli.commit_recovery import commit_with_recovery, outcome_unknown
+
+        # A resume script reads this file, so it exists before the first
+        # engine call and is rewritten after every chunk, including one the
+        # daemon failed on.
+        _write_bulk_manifest(manifest, run)
+        # Suggested commands run later without `--host`, so they name the host
+        # whenever a bare pot ID would reach a different one.
+        origin = current_origin()
+        pot_ref = (
+            qualify(origin, pot_id)
+            if MANAGED in (origin, persisted_origin())
+            else pot_id
+        )
+        quoted_pot = shlex.quote(pot_ref)
 
         for chunk in chunks:
             index = int(chunk["index"])
@@ -1629,11 +1900,22 @@ def graph_bulk_apply(
             entry = _bulk_chunk_entry(chunk)
             run["chunks_attempted"] += 1
             run["operations_attempted"] += entry["operation_count"]
-            proposal = host.graph_workbench.propose(
-                chunk["payload"],
-                pot_id=pot_id,
-                ttl_seconds=ttl_seconds,
-            )
+            try:
+                proposal = run_engine_operation(
+                    client.propose(
+                        EngineProposeRequest(
+                            mutation=_context_bound_mutation(chunk["payload"]),
+                            ttl_seconds=ttl_seconds,
+                        )
+                    )
+                )
+            except EngineClientError as exc:
+                ok = False
+                _bulk_record_engine_error(run, entry, exc, status="proposal_failed")
+                _write_bulk_manifest(manifest, run)
+                if not continue_on_error:
+                    break
+                continue
             entry["proposal"] = _bulk_proposal_summary(proposal)
             entry["plan_id"] = proposal.plan_id
 
@@ -1678,13 +1960,54 @@ def graph_bulk_apply(
                     break
                 continue
 
-            commit = host.graph_workbench.commit(
-                proposal.plan_id,
-                pot_id=pot_id,
-                approved_by=approved_by,
+            quoted_plan = shlex.quote(proposal.plan_id)
+            history_command = (
+                f"potpie --json graph history --plan {quoted_plan} --pot {quoted_pot}"
             )
+            try:
+                commit = commit_with_recovery(
+                    client,
+                    plan_id=proposal.plan_id,
+                    pot_id=pot_id,
+                    approved_by=approved_by,
+                    verify=verify,
+                    history_command=history_command,
+                    retry_command=(
+                        f"potpie --json graph commit {quoted_plan} --verify "
+                        f"--pot {quoted_pot}"
+                    ),
+                    run=run_engine_outcome,
+                )
+            except EngineClientError as exc:
+                ok = False
+                if outcome_unknown(exc.error):
+                    # The chunk may have landed. Say so, and name the read that
+                    # settles it, so a resume does not apply it a second time.
+                    _bulk_record_engine_error(
+                        run, entry, exc, status="commit_outcome_unknown"
+                    )
+                    entry["outcome_unknown"] = True
+                    entry["history_command"] = history_command
+                    run["issues"][-1]["code"] = "commit_outcome_unknown"
+                else:
+                    _bulk_record_engine_error(run, entry, exc, status="commit_failed")
+                _write_bulk_manifest(manifest, run)
+                if not continue_on_error:
+                    break
+                continue
             entry["commit"] = _bulk_commit_summary(commit)
-            entry["ok"] = bool(commit.ok)
+            verification = getattr(commit, "verification", None)
+            if verification is not None and not verification.ok:
+                ok = False
+                run["issues"].append(
+                    {
+                        "code": "verification_failed",
+                        "message": verification.detail or verification.status,
+                        "severity": "error",
+                        "chunk": index,
+                    }
+                )
+            entry["ok"] = bool(commit.ok) and (verification is None or verification.ok)
             entry["status"] = commit.status
             if commit.ok:
                 run["chunks_committed"] += 1
@@ -1703,21 +2026,45 @@ def graph_bulk_apply(
                 )
             run["chunks"].append(entry)
             _write_bulk_manifest(manifest, run)
-            if not commit.ok and not continue_on_error:
+            if not entry["ok"] and not continue_on_error:
                 break
+
+        if verify:
+            # Committed counts are saved now, but the run stays nonterminal
+            # until the status read settles, so an interrupted read cannot
+            # leave a finished-and-verified manifest behind.
+            run["verification"] = {"status": "pending"}
+            _write_bulk_manifest(manifest, run)
+            try:
+                status = run_engine_operation(
+                    client.data_plane_status(EngineDataPlaneStatusRequest())
+                )
+                run["verification"] = _data_plane_status_payload(status)
+            except EngineClientError as exc:
+                # The committed counts stand; the run is not verified.
+                ok = False
+                code = str(getattr(exc.error, "code", "context_operation_failed"))
+                run["verification"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "error": {"code": code, "message": str(exc)},
+                }
+                run["issues"].append(
+                    {
+                        "code": "verification_unavailable",
+                        "message": f"graph data-plane status failed: {exc}",
+                        "severity": "error",
+                    }
+                )
 
         run["ok"] = ok
         run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
-        if verify:
-            status = host.graph.data_plane_status(pot_id)
-            run["verification"] = _data_plane_status_payload(status)
-
         _write_bulk_manifest(manifest, run)
         _emit_graph_result(
             ctx,
             run,
             human=_bulk_human(run),
-            recommended_next_action=_bulk_next_action(run),
+            recommended_next_action=_bulk_next_action(run, pot_ref=pot_ref),
         )
         if not ok:
             raise typer.Exit(code=EXIT_VALIDATION)
@@ -1732,24 +2079,32 @@ def graph_history(
     mutation: str = typer.Option(None, "--mutation"),
     since: str = typer.Option(None, "--since"),
     until: str = typer.Option(None, "--until"),
+    until_plan: str = typer.Option(
+        None, "--until-plan", help="Continue after this plan (next_until_plan_id)."
+    ),
     limit: int = typer.Option(50, "--limit"),
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     with _graph_command("graph.history") as ctx:
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        since_dt, until_dt = _resolve_time_bounds(since=since, until=until, window=None)
-        result = host.graph_workbench.history(
-            pot_id=pot_id,
-            entity_key=entity,
-            claim_key=claim,
-            subgraph=subgraph,
-            plan_id=plan,
-            mutation_id=mutation,
-            since=since_dt,
-            until=until_dt,
-            limit=limit,
+        bounds = _resolve_time_bounds(since=since, until=until, window=None)
+        since_dt, until_dt = bounds.since, bounds.until
+        result = run_engine_operation(
+            get_engine_client(pot_id).history(
+                EngineHistoryRequest(
+                    entity_key=entity,
+                    claim_key=claim,
+                    subgraph=subgraph,
+                    plan_id=plan,
+                    mutation_id=mutation,
+                    since=since_dt,
+                    until=until_dt,
+                    until_plan_id=until_plan,
+                    limit=limit,
+                )
+            )
         )
         _emit_graph_result(
             ctx,
@@ -1769,17 +2124,20 @@ def graph_inbox_add(
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     with _graph_command("graph.inbox.add") as ctx:
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph_workbench.inbox_add(
-            pot_id=pot_id,
-            summary=summary,
-            details=details,
-            evidence=tuple(evidence or ()),
-            source_refs=tuple(source_ref or ()),
-            suspected_subgraphs=tuple(subgraph or ()),
-            created_by=_parse_created_by(created_by),
+        result = run_engine_operation(
+            get_engine_client(pot_id).inbox_add(
+                EngineInboxAddRequest(
+                    summary=summary,
+                    details=details,
+                    evidence=tuple(evidence or ()),
+                    source_refs=tuple(source_ref or ()),
+                    suspected_subgraphs=tuple(subgraph or ()),
+                    created_by=_parse_created_by(created_by),
+                )
+            )
         )
         _emit_inbox_result(ctx, result)
 
@@ -1796,19 +2154,23 @@ def graph_inbox_list(
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
     with _graph_command("graph.inbox.list") as ctx:
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        since_dt, until_dt = _resolve_time_bounds(since=since, until=until, window=None)
-        result = host.graph_workbench.inbox_list(
-            pot_id=pot_id,
-            status=tuple(status or ()),
-            claimed_by=claimed_by,
-            suspected_subgraph=subgraph,
-            source_ref=source_ref,
-            since=since_dt,
-            until=until_dt,
-            limit=limit,
+        bounds = _resolve_time_bounds(since=since, until=until, window=None)
+        since_dt, until_dt = bounds.since, bounds.until
+        result = run_engine_operation(
+            get_engine_client(pot_id).inbox_list(
+                EngineInboxListRequest(
+                    status=tuple(status or ()),
+                    claimed_by=claimed_by,
+                    suspected_subgraph=subgraph,
+                    source_ref=source_ref,
+                    since=since_dt,
+                    until=until_dt,
+                    limit=limit,
+                )
+            )
         )
         _emit_inbox_result(ctx, result)
 
@@ -1821,10 +2183,14 @@ def graph_inbox_show(
     with _graph_command("graph.inbox.show") as ctx:
         if not item_id:
             raise ValueError("item_id is required")
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph_workbench.inbox_show(pot_id=pot_id, item_id=item_id)
+        result = run_engine_operation(
+            get_engine_client(pot_id).inbox_show(
+                EngineInboxShowRequest(item_id=item_id)
+            )
+        )
         _emit_inbox_result(ctx, result)
 
 
@@ -1837,13 +2203,13 @@ def graph_inbox_claim(
     with _graph_command("graph.inbox.claim") as ctx:
         if not item_id:
             raise ValueError("item_id is required")
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph_workbench.inbox_claim(
-            pot_id=pot_id,
-            item_id=item_id,
-            claimed_by=claimed_by,
+        result = run_engine_operation(
+            get_engine_client(pot_id).inbox_claim(
+                EngineInboxClaimRequest(item_id=item_id, claimed_by=claimed_by)
+            )
         )
         _emit_inbox_result(ctx, result)
 
@@ -1859,15 +2225,18 @@ def graph_inbox_mark_applied(
     with _graph_command("graph.inbox.mark-applied") as ctx:
         if not item_id:
             raise ValueError("item_id is required")
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph_workbench.inbox_mark_applied(
-            pot_id=pot_id,
-            item_id=item_id,
-            closed_by=closed_by,
-            linked_plan_id=plan,
-            linked_mutation_id=mutation,
+        result = run_engine_operation(
+            get_engine_client(pot_id).inbox_mark_applied(
+                EngineInboxMarkAppliedRequest(
+                    item_id=item_id,
+                    closed_by=closed_by,
+                    linked_plan_id=plan,
+                    linked_mutation_id=mutation,
+                )
+            )
         )
         _emit_inbox_result(ctx, result)
 
@@ -1882,14 +2251,17 @@ def graph_inbox_mark_rejected(
     with _graph_command("graph.inbox.mark-rejected") as ctx:
         if not item_id:
             raise ValueError("item_id is required")
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph_workbench.inbox_mark_rejected(
-            pot_id=pot_id,
-            item_id=item_id,
-            closed_by=closed_by,
-            rejection_reason=reason,
+        result = run_engine_operation(
+            get_engine_client(pot_id).inbox_mark_rejected(
+                EngineInboxMarkRejectedRequest(
+                    item_id=item_id,
+                    closed_by=closed_by,
+                    rejection_reason=reason,
+                )
+            )
         )
         _emit_inbox_result(ctx, result)
 
@@ -1906,16 +2278,19 @@ def graph_inbox_close(
     with _graph_command("graph.inbox.close") as ctx:
         if not item_id:
             raise ValueError("item_id is required")
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph_workbench.inbox_close(
-            pot_id=pot_id,
-            item_id=item_id,
-            closed_by=closed_by,
-            linked_plan_id=plan,
-            linked_mutation_id=mutation,
-            rejection_reason=reason,
+        result = run_engine_operation(
+            get_engine_client(pot_id).inbox_close(
+                EngineInboxCloseRequest(
+                    item_id=item_id,
+                    closed_by=closed_by,
+                    linked_plan_id=plan,
+                    linked_mutation_id=mutation,
+                    rejection_reason=reason,
+                )
+            )
         )
         _emit_inbox_result(ctx, result)
 
@@ -2044,95 +2419,202 @@ def _run_quality_report(
     confidence_threshold: float = 0.5,
 ) -> None:
     with _graph_command(command) as ctx:
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        result = host.graph_workbench.quality(
-            pot_id=pot_id,
-            report=report,
-            subgraph=subgraph,
-            limit=limit,
-            confidence_threshold=confidence_threshold,
+        result = run_engine_operation(
+            get_engine_client(pot_id).quality(
+                EngineQualityRequest(
+                    report=report,
+                    subgraph=subgraph,
+                    limit=limit,
+                    confidence_threshold=confidence_threshold,
+                )
+            )
         )
         _emit_quality_result(ctx, result)
 
 
-@graph_app.command("inspect")
-def graph_inspect(
-    entity_key: str = typer.Argument(...),
-    depth: int = typer.Option(2, "--depth"),
-    pot: str = typer.Option(None, "--pot"),
-) -> None:
-    with _graph_command("graph.inspect") as ctx:
-        host = get_host()
-        _require_backend_capability(
-            host,
-            capability="inspection",
-            method="neighborhood",
-            command="graph inspect",
-        )
-        pot_id = resolve_pot_id(host, pot)
-        ctx.set_pot_id(pot_id)
-        sl = host.backend.inspection.neighborhood(
-            pot_id=pot_id, entity_key=entity_key, depth=depth
-        )
-        _emit_graph_result(
-            ctx,
-            {
-                "nodes": [{"key": n.key, "labels": list(n.labels)} for n in sl.nodes],
-                "edges": [
-                    {"predicate": e.predicate, "from": e.from_key, "to": e.to_key}
-                    for e in sl.edges
-                ],
-            },
-            human=f"{len(sl.nodes)} nodes, {len(sl.edges)} edges around {entity_key}",
-            warnings=_legacy_warning("graph.inspect", "graph.neighborhood"),
-            recommended_next_action="Use `potpie graph neighborhood --entity <key> --json` once implemented.",
-        )
-
-
 @graph_app.command("export")
 def graph_export(
-    file: str = typer.Argument(...), pot: str = typer.Option(None, "--pot")
+    file: str = typer.Argument(...),
+    pot: str = typer.Option(None, "--pot"),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Replace an existing export file or folder atomically.",
+    ),
+    graph_only: bool = typer.Option(
+        False,
+        "--graph-only",
+        "--no-resources",
+        help="Export graph entities and claims without document resource text.",
+    ),
 ) -> None:
+    """Write a pot's portable snapshot (folder, or one file ending in .json)."""
     with _graph_command("graph.export") as ctx:
-        host = get_host()
-        _require_backend_capability(
-            host,
-            capability="snapshot",
-            method="export",
-            command="graph export",
-        )
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        manifest = host.backend.snapshot.export(pot_id=pot_id, destination=file)
+        # The snapshot comes back as data and this process writes it, so a
+        # destination it must not replace is refused before the engine reads
+        # anything.
+        check_export_destination(file, overwrite=overwrite)
+        exported = run_engine_operation(
+            get_engine_client(pot_id).export_snapshot(
+                EngineExportSnapshotRequest(version=2, include_resources=not graph_only)
+            )
+        )
+        payload = getattr(exported, "payload", None)
+        if not isinstance(payload, Mapping):
+            raise CapabilityNotImplemented(
+                "graph.snapshot.export_data",
+                detail="the engine returned no portable snapshot payload",
+                recommended_next_action=(
+                    "restart the daemon so it runs this Potpie version, then retry"
+                ),
+            )
+        payload = _plain_snapshot_payload(payload)
+        path = write_snapshot(file, payload, overwrite=overwrite)
+        entities = len(payload.get("entities") or ())
+        claims = len(payload.get("claims") or ())
+        result: dict[str, Any] = {
+            "path": str(path),
+            # Kept from the version-1 output, which named only the location.
+            "location": str(path),
+            "format_version": str(payload.get("format_version") or "2"),
+            "entities": entities,
+            "claims": claims,
+        }
+        documents = _snapshot_documents(payload)
+        if documents is not None:
+            result["documents"] = documents
+        document_human = f", {documents} documents" if documents is not None else ""
         _emit_graph_result(
             ctx,
-            {"location": manifest.location, "claims": manifest.claim_count},
-            human=f"exported {manifest.claim_count} claims → {manifest.location}",
+            result,
+            human=(
+                f"exported {entities} entities and {claims} claims"
+                f"{document_human} → {path}"
+            ),
         )
 
 
 @graph_app.command("import")
 def graph_import(
-    file: str = typer.Argument(...), pot: str = typer.Option(None, "--pot")
+    file: str = typer.Argument(...),
+    pot: str = typer.Option(None, "--pot"),
+    graph_only: bool = typer.Option(
+        False,
+        "--graph-only",
+        "--no-resources",
+        help="Import only graph entities and claims, ignoring bundled resources.",
+    ),
+    mutation_id: str = typer.Option(
+        None,
+        "--mutation-id",
+        help="Fresh identity for an intentional restore; reuse only to retry that import.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Confirm the destructive snapshot import.",
+    ),
 ) -> None:
+    """Merge a snapshot folder or JSON file into a pot."""
     with _graph_command("graph.import") as ctx:
-        host = get_host()
-        _require_backend_capability(
-            host,
-            capability="snapshot",
-            method="import_",
-            command="graph import",
-        )
+        # Read and validate the whole snapshot before resolving the pot or
+        # asking for confirmation: a missing claims file must never become a
+        # partial import.
+        payload, path = read_snapshot(file)
+        if graph_only:
+            payload = {
+                key: value for key, value in payload.items() if key != "resources"
+            }
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        manifest = host.backend.snapshot.import_(pot_id=pot_id, source=file)
+        rerun_parts = [
+            "potpie",
+            "graph",
+            "import",
+            shlex.quote(str(path)),
+            "--pot",
+            shlex.quote(pot_id),
+        ]
+        if graph_only:
+            rerun_parts.append("--graph-only")
+        if mutation_id is not None:
+            rerun_parts.extend(["--mutation-id", shlex.quote(mutation_id)])
+        rerun_parts.append("--yes")
+        documents_clause = " and document text" if "resources" in payload else ""
+        confirmation = confirm_destructive_operation(
+            confirmed_by_flag=yes,
+            prompt=(
+                f"Import snapshot '{path}' into context '{pot_id}'? This merges "
+                f"its graph data{documents_clause} into the pot."
+            ),
+            rerun_command=" ".join(rerun_parts),
+        )
+        manifest = run_engine_operation(
+            get_engine_client(pot_id).import_snapshot(
+                EngineImportSnapshotRequest(
+                    version=2, payload=payload, mutation_id=mutation_id
+                ),
+                confirmation=confirmation,
+            )
+        )
+        entities = int(
+            getattr(manifest, "entity_count", len(payload.get("entities") or ()))
+        )
+        claims = int(getattr(manifest, "claim_count", len(payload.get("claims") or ())))
+        metadata = getattr(manifest, "metadata", None)
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        manifest_warnings = tuple(
+            str(item) for item in metadata.get("warnings") or () if str(item).strip()
+        )
+        result: dict[str, Any] = {
+            "path": str(path),
+            # Kept from the version-1 output, which named only the location.
+            "location": str(path),
+            "format_version": str(payload.get("format_version") or "1"),
+            "entities": entities,
+            "claims": claims,
+        }
+        documents = metadata.get("documents")
+        if documents is not None:
+            result["documents"] = int(documents)
+        document_human = f", {documents} documents" if documents is not None else ""
         _emit_graph_result(
             ctx,
-            {"location": manifest.location, "claims": manifest.claim_count},
-            human=f"imported {manifest.claim_count} claims from {manifest.location}",
+            result,
+            human=(
+                f"imported {entities} entities and {claims} claims"
+                f"{document_human} from {path}"
+            ),
+            warnings=manifest_warnings,
         )
+
+
+def _plain_snapshot_payload(value: Any) -> Any:
+    """A JSON-plain copy of a snapshot payload, whichever client returned it."""
+
+    if isinstance(value, Mapping):
+        return {str(key): _plain_snapshot_payload(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_snapshot_payload(item) for item in value]
+    return value
+
+
+def _snapshot_documents(payload: Mapping[str, Any]) -> int | None:
+    resources = payload.get("resources")
+    if not isinstance(resources, Mapping):
+        return None
+    files = resources.get("files")
+    if not isinstance(files, Mapping):
+        return 0
+    return len({str(name).split("/", 1)[0] for name in files})
 
 
 @graph_app.command("repair")
@@ -2142,9 +2624,15 @@ def graph_repair(
     entity_labels: bool = typer.Option(False, "--entity-labels"),
     all_: bool = typer.Option(False, "--all"),
     pot: str = typer.Option(None, "--pot"),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Confirm the destructive graph repair.",
+    ),
 ) -> None:
     with _graph_command("graph.repair") as ctx:
-        host = get_host()
+        host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         targets = []
@@ -2155,11 +2643,54 @@ def graph_repair(
                 targets.append("entity_summaries")
             if entity_labels:
                 targets.append("entity_labels")
-        report = host.backend.analytics.repair(pot_id, targets=targets)
+        target_label = ", ".join(targets) if targets else "all repair targets"
+        rerun_parts = ["potpie", "graph", "repair"]
+        if semantic_index:
+            rerun_parts.append("--semantic-index")
+        if entity_summaries:
+            rerun_parts.append("--entity-summaries")
+        if entity_labels:
+            rerun_parts.append("--entity-labels")
+        if all_:
+            rerun_parts.append("--all")
+        rerun_parts.extend(("--pot", shlex.quote(pot_id)))
+        rerun_parts.append("--yes")
+        confirmation = confirm_destructive_operation(
+            confirmed_by_flag=yes,
+            prompt=(
+                f"Repair {target_label} in context '{pot_id}'? "
+                "This can mutate graph data."
+            ),
+            rerun_command=" ".join(rerun_parts),
+        )
+        report = run_engine_operation(
+            get_engine_client(pot_id).repair(
+                EngineRepairRequest(targets=tuple(targets)),
+                confirmation=confirmation,
+            )
+        )
+        result = {"targets": list(report.targets), "repaired": dict(report.repaired)}
+        if report.findings:
+            # Whole-pot integrity issues, which writes no longer check, land here.
+            result["findings"] = [
+                {
+                    "target": finding.target,
+                    "count": finding.count,
+                    "samples": list(finding.samples),
+                    "detail": finding.detail,
+                    "recommended_next_action": finding.recommended_next_action,
+                }
+                for finding in report.findings
+            ]
         _emit_graph_result(
             ctx,
-            {"targets": list(report.targets), "repaired": dict(report.repaired)},
-            human=report.detail or f"repaired {dict(report.repaired)}",
+            result,
+            human=(report.detail or f"repaired {dict(report.repaired)}")
+            + "".join(
+                f"\n{finding.target}: {finding.recommended_next_action}"
+                for finding in report.findings
+                if finding.recommended_next_action
+            ),
         )
 
 
@@ -2170,7 +2701,7 @@ def backend_list() -> None:
             KNOWN_PROFILES,
         )
 
-        active = get_host().backend.profile
+        active = get_root_runtime().backend.profile
         emit(
             {"profiles": list(KNOWN_PROFILES), "active": active},
             human="\n".join(
@@ -2182,7 +2713,7 @@ def backend_list() -> None:
 @backend_app.command("status")
 def backend_status() -> None:
     with contract():
-        host = get_host()
+        host = get_root_runtime()
         caps = host.backend.capabilities()
         emit(
             {"profile": host.backend.profile, "capabilities": list(caps.implemented())},
@@ -2204,8 +2735,8 @@ def backend_use(profile: str) -> None:
 @backend_app.command("doctor")
 def backend_doctor() -> None:
     with contract():
-        host = get_host()
-        pot = host.pots.active_pot()
+        host = get_root_runtime()
+        pot = get_pot_service(host).active_pot()
         readiness = host.backend.mutation.readiness(pot.pot_id if pot else "")
         emit(
             {
@@ -2222,11 +2753,11 @@ def backend_doctor() -> None:
 
 
 def _set_optional_pot(ctx: _GraphCliCommandContext, pot: str | None) -> None:
-    host = get_host()
+    host = get_root_runtime()
     if pot:
         ctx.set_pot_id(resolve_pot_id(host, pot))
         return
-    active = _safe(lambda: host.pots.active_pot(), None)
+    active = _safe(lambda: get_pot_service(host).active_pot(), None)
     if active is not None:
         ctx.set_pot_id(getattr(active, "pot_id", None))
 
@@ -2235,7 +2766,7 @@ def _graph_status_payload(host: Any, pot_id: str, dp) -> dict[str, Any]:
     caps = _safe(lambda: host.backend.capabilities(), None)
     implemented = list(caps.implemented()) if caps is not None else []
     pot_info = pot_scope_info(host, pot_id)
-    quality_summary = _graph_status_quality_summary(host, pot_id, dp)
+    quality_summary = _graph_status_quality_summary(pot_id, dp)
     health_status = str(quality_summary.get("health_status") or "unknown")
     status = GraphWorkbenchStatus(
         host={
@@ -2289,18 +2820,18 @@ def _graph_status_payload(host: Any, pot_id: str, dp) -> dict[str, Any]:
     return payload
 
 
-def _graph_status_quality_summary(host: Any, pot_id: str, dp) -> dict[str, Any]:
+def _graph_status_quality_summary(pot_id: str, dp) -> dict[str, Any]:
     fallback = _data_plane_quality_summary(dp)
-    workbench = getattr(host, "graph_workbench", None)
-    if workbench is None or not getattr(workbench, "quality", None):
-        return fallback
     try:
-        result = workbench.quality(
-            pot_id=pot_id,
-            report="summary",
-            subgraph=None,
-            limit=20,
-            confidence_threshold=0.5,
+        result = run_engine_operation(
+            get_engine_client(pot_id).quality(
+                EngineQualityRequest(
+                    report="summary",
+                    subgraph=None,
+                    limit=20,
+                    confidence_threshold=0.5,
+                )
+            )
         )
     except CapabilityNotImplemented as exc:
         fallback["health_status"] = "unavailable"
@@ -2366,12 +2897,15 @@ def _describe_human(payload: Mapping[str, Any]) -> str:
     if isinstance(view, Mapping):
         filters = ", ".join(str(v) for v in view.get("supported_filters", ())) or "-"
         relations = ", ".join(str(v) for v in view.get("inline_relations", ())) or "-"
-        return (
-            f"{view.get('name')} ({view.get('result_shape')})\n"
-            f"purpose: {view.get('purpose')}\n"
-            f"filters: {filters}\n"
-            f"relations: {relations}"
-        )
+        lines = [
+            f"{view.get('name')} ({view.get('result_shape')})",
+            f"purpose: {view.get('purpose')}",
+            f"requires: {_describe_requirements(view)}",
+            f"filters: {filters}",
+            f"relations: {relations}",
+        ]
+        lines.extend(_describe_example_lines(view.get("examples")))
+        return "\n".join(lines)
     views = subgraph.get("views", ())
     view_names = ", ".join(str(v.get("name")) for v in views if isinstance(v, Mapping))
     relation_names = ", ".join(
@@ -2379,11 +2913,81 @@ def _describe_human(payload: Mapping[str, Any]) -> str:
         for r in subgraph.get("relation_types", ())
         if isinstance(r, Mapping)
     )
-    return (
-        f"{subgraph.get('name')}: {subgraph.get('purpose')}\n"
-        f"views: {view_names}\n"
-        f"relations: {relation_names}"
-    )
+    lines = [
+        f"{subgraph.get('name')}: {subgraph.get('purpose')}",
+        f"views: {view_names}",
+        f"relations: {relation_names}",
+    ]
+    lines.extend(_describe_example_lines(subgraph.get("examples")))
+    return "\n".join(lines)
+
+
+def _describe_requirements(view: Mapping[str, Any]) -> str:
+    required = [str(v) for v in view.get("required_scope", ()) or ()]
+    required_any = [str(v) for v in view.get("required_any_scope", ()) or ()]
+    parts: list[str] = []
+    if required:
+        parts.append("all of " + ", ".join(required))
+    if required_any:
+        parts.append("one of " + ", ".join(required_any))
+    return "; ".join(parts) or "nothing (pot-wide)"
+
+
+def _describe_example_lines(examples: Any) -> list[str]:
+    """Text rendering of contract examples, so ``--examples`` changes the
+    human output as well as the JSON body."""
+    if not isinstance(examples, list) or not examples:
+        return []
+    lines = ["examples (templates: substitute your own scope/query values):"]
+    for example in examples:
+        if not isinstance(example, Mapping) or not example.get("command"):
+            continue
+        description = str(example.get("description") or "").strip()
+        suffix = f"  # {description}" if description else ""
+        lines.append(f"  - {example['command']}{suffix}")
+    return lines
+
+
+def _plain_document(value: Any) -> Any:
+    """A JSON-shaped, mutable copy of a contract document."""
+    if isinstance(value, Mapping):
+        return {str(key): _plain_document(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_document(item) for item in value]
+    return value
+
+
+def _scoped_describe_payload(
+    payload: Mapping[str, Any], *, pot_id: str | None
+) -> dict[str, Any]:
+    """The contract with the selected pot attached to its example commands.
+
+    The examples are authored inside the ontology, so they cannot know the
+    caller's pot; a copied example that omits it runs against whatever pot is
+    active later. Every example is a template (its scope values are
+    illustrative) and says so.
+    """
+    document = _plain_document(payload)
+
+    def _rewrite(examples: Any) -> None:
+        if not isinstance(examples, list):
+            return
+        for example in examples:
+            if not isinstance(example, dict) or not example.get("command"):
+                continue
+            example["command"] = append_pot(str(example["command"]), pot_id)
+            example["template"] = True
+
+    view = document.get("view")
+    if isinstance(view, dict):
+        _rewrite(view.get("examples"))
+    subgraph = document.get("subgraph")
+    if isinstance(subgraph, dict):
+        _rewrite(subgraph.get("examples"))
+        for entry in subgraph.get("views", ()) or ():
+            if isinstance(entry, dict):
+                _rewrite(entry.get("examples"))
+    return document
 
 
 def _safe(fn, default):
@@ -2393,52 +2997,9 @@ def _safe(fn, default):
         return default
 
 
-def _require_backend_capability(
-    host: Any,
-    *,
-    capability: str,
-    method: str,
-    command: str,
-) -> None:
-    caps = host.backend.capabilities()
-    if bool(getattr(caps, capability, False)):
-        return
-    profile = getattr(caps, "profile", getattr(host.backend, "profile", "unknown"))
-    raise CapabilityNotImplemented(
-        f"graph.{profile}.{capability}.{method}",
-        detail=f"{command} is not supported by the active '{profile}' backend",
-        recommended_next_action=(
-            "run 'potpie backend status' to inspect capabilities, or switch to "
-            f"a backend that implements {capability}"
-        ),
-    )
-
-
 def _parse_scope(scope: str | None) -> dict[str, str]:
-    if not scope:
-        return {}
-    out: dict[str, str] = {}
-    for pair in scope.split(","):
-        pair = pair.strip()
-        if not pair:
-            continue
-        if ":" not in pair:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; expected key:value pairs"
-            )
-        key, value = pair.split(":", 1)
-        key = key.strip()
-        if not key:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; scope keys must not be empty"
-            )
-        value = value.strip()
-        if not value:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; scope values must not be empty"
-            )
-        out[key] = value
-    return out
+    """The shared strict parser; see ``_common.parse_scope_pairs``."""
+    return parse_scope_pairs(scope)
 
 
 def _parse_created_by(value: str | None) -> dict[str, Any]:
@@ -2690,6 +3251,9 @@ def _bulk_commit_summary(result) -> dict[str, Any]:
     }
     if result.diff:
         out["diff"] = result.diff.to_dict()
+    verification = getattr(result, "verification", None)
+    if verification is not None:
+        out["verification"] = verification.to_dict()
     return out
 
 
@@ -2715,6 +3279,33 @@ def _bulk_issues_from_proposal(result, chunk_index: int) -> list[dict[str, Any]]
     return issues
 
 
+def _bulk_record_engine_error(
+    run: dict[str, Any],
+    entry: dict[str, Any],
+    exc: EngineClientError,
+    *,
+    status: str,
+) -> None:
+    """Record a daemon failure against its chunk instead of aborting the run."""
+    error = exc.error
+    entry["ok"] = False
+    entry["status"] = status
+    entry["error"] = {
+        "code": str(getattr(error, "code", "context_operation_failed")),
+        "message": str(exc),
+        "recommended_next_action": getattr(error, "recommended_next_action", None),
+    }
+    run["issues"].append(
+        {
+            "code": entry["error"]["code"],
+            "message": str(exc),
+            "severity": "error",
+            "chunk": entry["index"],
+        }
+    )
+    run["chunks"].append(entry)
+
+
 def _bulk_run_status(
     run: Mapping[str, Any],
     *,
@@ -2728,15 +3319,113 @@ def _bulk_run_status(
     return "validated" if dry_run else "committed"
 
 
-def _bulk_next_action(run: Mapping[str, Any]) -> str | None:
+def _bulk_next_action(run: Mapping[str, Any], *, pot_ref: str) -> str | None:
     if run.get("ok"):
         if run.get("dry_run"):
             return "Rerun without --dry-run to commit the proposed chunks."
         return None
-    for issue in run.get("issues") or ():
-        if isinstance(issue, Mapping) and issue.get("code") == "approval_required":
-            return "Review the chunk plan, then rerun with --approved-by when policy allows."
-    return "Inspect the failed chunk, fix the mutation input, and rerun with --start-chunk if earlier chunks succeeded."
+    issues = [i for i in run.get("issues") or () if isinstance(i, Mapping)]
+    if issues and all(i.get("code") == "verification_unavailable" for i in issues):
+        # Every chunk succeeded; only the read-only status check failed.
+        pot = shlex.quote(pot_ref)
+        if run.get("dry_run"):
+            return (
+                "All chunks validated and nothing was committed. Once the daemon "
+                f"is ready, check it with 'potpie --json graph status --pot {pot}', "
+                "then rerun without --dry-run to commit."
+            )
+        return (
+            "All chunks committed; do not rerun them. Once the daemon is ready, "
+            f"check the graph with 'potpie --json graph status --pot {pot}'."
+        )
+    return _bulk_recovery_advice(run, pot_ref=pot_ref)
+
+
+def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
+    """Advice built from every chunk's outcome, so nothing applied is rerun.
+
+    With --continue-on-error, chunks after a failure can still commit, so the
+    first failure alone does not say where a resume is safe.
+    """
+    chunks = [
+        chunk
+        for chunk in run.get("chunks") or ()
+        if isinstance(chunk, Mapping) and chunk.get("status") != "skipped"
+    ]
+    pot = shlex.quote(pot_ref)
+    parts: list[str] = []
+    committed: list[int] = []
+    not_applied: list[int] = []
+    keyed = {
+        int(chunk.get("index") or 0): bool(chunk.get("idempotency_key"))
+        for chunk in chunks
+    }
+    for chunk in chunks:
+        index = int(chunk.get("index") or 0)
+        commit = chunk.get("commit")
+        if chunk.get("outcome_unknown"):
+            # It may have landed, so a resume from before it is not safe.
+            committed.append(index)
+            parts.append(
+                f"Chunk {index} may already be applied: check with "
+                f"'{chunk.get('history_command')}' before retrying it."
+            )
+        elif isinstance(commit, Mapping) and commit.get("ok"):
+            committed.append(index)
+            verification = commit.get("verification")
+            if isinstance(verification, Mapping) and not verification.get("ok"):
+                # Applied already; only its check can be repeated, through
+                # the saved plan.
+                plan = shlex.quote(str(chunk.get("plan_id") or ""))
+                advice = verification.get("recommended_next_action")
+                parts.append(
+                    f"Chunk {index} committed but did not verify; do not rerun it."
+                    + (f" {advice}" if advice and " --verify" not in advice else "")
+                    + f" Recheck it with 'potpie --json graph commit {plan} "
+                    f"--verify --pot {pot}'."
+                )
+        elif chunk.get("status") == "review_required":
+            not_applied.append(index)
+            parts.append(
+                f"Chunk {index} needs approval: review its plan, then rerun it "
+                "with --approved-by when policy allows."
+            )
+        else:
+            not_applied.append(index)
+    if not_applied:
+        first = min(not_applied)
+        listed = ", ".join(str(i) for i in not_applied)
+        later = [i for i in committed if i > first]
+        unkeyed = [i for i in later if not keyed.get(i)]
+        if unkeyed:
+            # Without its original key, a resumed chunk gets a new plan and
+            # its operations are written a second time.
+            parts.append(
+                f"Do not rerun with --start-chunk {first}: chunks "
+                f"{', '.join(str(i) for i in unkeyed)} committed or may have and "
+                f"have no idempotency key, so they would be written again. Retry "
+                f"chunks {listed} on their own instead."
+            )
+        elif later:
+            parts.append(
+                f"Chunks {listed} did not apply. Rerun with --start-chunk {first} "
+                "only with the original input and flags unchanged, including "
+                "--idempotency-key exactly as the first run passed or omitted it, "
+                "so every chunk keeps its key and reuses its plan."
+            )
+        else:
+            parts.append(
+                f"Chunks {listed} did not apply: fix their input and rerun with "
+                f"--start-chunk {first}."
+            )
+    else:
+        last = max((int(chunk.get("index") or 0) for chunk in chunks), default=0)
+        if last and last < int(run.get("chunks_total") or 0):
+            parts.append(f"Resume the rest with --start-chunk {last + 1}.")
+    return " ".join(parts) or (
+        "Inspect the failed chunk, fix the mutation input, and rerun with "
+        "--start-chunk if earlier chunks succeeded."
+    )
 
 
 def _bulk_human(run: Mapping[str, Any]) -> str:
@@ -2814,29 +3503,253 @@ def _neighborhood_relation(edge) -> dict[str, Any]:
     }
 
 
+#: Answer-bearing fields on a fix-like anchor; rendered whole (bounded) rather
+#: than folded into the one-line property dump.
+_NEIGHBORHOOD_ANSWER_FIELDS = (
+    "root_cause",
+    "fix_steps",
+    "verification_status",
+    "resolution_status",
+    "source_status",
+)
+
+
 def _neighborhood_human(payload: Mapping[str, Any]) -> str:
     relations = payload.get("relations") or ()
     lines = [
         (
-            f"entity={payload.get('entity_key')} relations={len(relations)} "
+            f"entity={payload.get('entity_key')} "
+            f"identity={payload.get('identity_status', 'unknown')} "
+            f"relations={len(relations)} "
             f"nodes={payload.get('node_count')} detail={payload.get('detail')}"
         )
     ]
+    if payload.get("recommended_next_action"):
+        lines.append(f"Next: {payload['recommended_next_action']}")
     for rel in list(relations)[:20]:
         if not isinstance(rel, Mapping):
             continue
         refs = ", ".join(_string_list(rel.get("source_refs"))) or "no-source-ref"
         fact = rel.get("fact") or f"{rel.get('from')} -> {rel.get('to')}"
         lines.append(f"  • {rel.get('predicate')} [{refs}] {fact}")
+    if len(relations) > 20:
+        lines.append(
+            f"  … {len(relations) - 20} relations hidden; use --json for the "
+            "returned slice."
+        )
+    if payload.get("omitted_relation_count"):
+        lines.append(
+            f"  … {payload['omitted_relation_count']} relations omitted by output "
+            "budget."
+        )
+    if payload.get("detail") == "full":
+        lines.extend(_neighborhood_full_lines(payload))
+    if payload.get("truncated"):
+        lines.append("Bounded neighborhood; completeness is unknown beyond this slice.")
     return "\n".join(lines)
 
 
-def _catalog_payload_for_profile(
-    payload: Mapping[str, Any], *, profile: str
+def _neighborhood_full_lines(payload: Mapping[str, Any]) -> list[str]:
+    """Node and edge detail for ``--detail full``: the anchor first, with its
+    root cause, fix steps, verification and source status spelled out."""
+    lines: list[str] = []
+    nodes = list(payload.get("nodes") or ())
+    edges = list(payload.get("edges") or ())
+    anchor = next(
+        (node for node in nodes if node.get("key") == payload.get("entity_key")),
+        None,
+    )
+    displayed_nodes = ([anchor] if anchor else []) + [
+        node for node in nodes if node is not anchor
+    ][: 4 if anchor else 5]
+    for node in displayed_nodes:
+        properties = dict(node["properties"])
+        others = {
+            key: value
+            for key, value in properties.items()
+            if key not in _NEIGHBORHOOD_ANSWER_FIELDS
+        }
+        lines.append(
+            f"  node {node['key']} [{', '.join(node['labels'])}] "
+            f"properties={_bounded_neighborhood_properties(others)}"
+        )
+        if node is anchor:
+            for field in _NEIGHBORHOOD_ANSWER_FIELDS:
+                if field in properties:
+                    rendered, omitted = _bounded_neighborhood_answer(properties[field])
+                    lines.append(f"    {field}: {rendered}")
+                    if omitted:
+                        lines.append(f"    {field} omitted: {omitted}")
+    if len(nodes) > len(displayed_nodes):
+        lines.append(
+            f"  … {len(nodes) - len(displayed_nodes)} node details hidden; use "
+            "--json for the returned slice."
+        )
+    for edge in edges[:5]:
+        lines.append(
+            f"  edge {edge['from']} {edge['predicate']} {edge['to']} "
+            f"properties={_bounded_neighborhood_properties(edge['properties'])}"
+        )
+    if len(edges) > 5:
+        lines.append(
+            f"  … {len(edges) - 5} edge details hidden; use --json for the "
+            "returned slice."
+        )
+    return lines
+
+
+def _bounded_neighborhood_properties(properties: Mapping[str, Any]) -> str:
+    rendered = json.dumps(
+        dict(properties), ensure_ascii=False, default=str, separators=(",", ":")
+    )
+    return rendered if len(rendered) <= 320 else rendered[:317] + "…"
+
+
+def _bounded_neighborhood_answer(value: Any) -> tuple[str, str | None]:
+    if isinstance(value, (list, tuple)):
+        selected = [str(item)[:500] for item in value[:12]]
+        omitted = len(value) - len(selected)
+        clipped = sum(max(0, len(str(item)) - 500) for item in value[:12])
+        note = ", ".join(
+            part
+            for part in (
+                f"{omitted} items" if omitted else "",
+                f"{clipped} characters" if clipped else "",
+            )
+            if part
+        )
+        return json.dumps(selected, ensure_ascii=False), note or None
+    rendered = str(value)
+    if len(rendered) > 2_000:
+        return rendered[:2_000], f"{len(rendered) - 2_000} characters"
+    return rendered, None
+
+
+def _bound_neighborhood_payload(
+    payload: dict[str, Any], *, pot_id: str
 ) -> dict[str, Any]:
+    """Bound a neighborhood body to the graph output budget.
+
+    Long facts and property values are clipped first, then trailing relations
+    are dropped, then non-essential node properties. The anchor's answer
+    fields survive, and the reply names the exact ``--unbounded`` rerun.
+    """
+
+    def size(value: dict[str, Any]) -> int:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+
+    if size(payload) <= _GRAPH_BODY_BUDGET_BYTES:
+        return payload
+    bounded = dict(payload)
+    relations = [dict(row) for row in payload["relations"]]
+    edges = [dict(row) for row in payload.get("edges", ())]
+    nodes = [dict(row) for row in payload.get("nodes", ())]
+    bounded["relations"] = relations
+    if "edges" in payload:
+        bounded["edges"] = edges
+    if "nodes" in payload:
+        bounded["nodes"] = nodes
+    omitted_fields = 0
+    for row in relations:
+        if len(str(row.get("fact") or "")) > 2_000:
+            omitted_fields += 1
+            row["fact"] = str(row["fact"])[:2_000]
+        if len(row.get("source_refs") or ()) > 12:
+            omitted_fields += 1
+        row["source_refs"] = list(row.get("source_refs") or ())[:12]
+
+    def bound_value(value: Any) -> Any:
+        nonlocal omitted_fields
+        if isinstance(value, str):
+            if len(value) > 2_000:
+                omitted_fields += 1
+            return value[:2_000]
+        if isinstance(value, (list, tuple)):
+            if len(value) > 12:
+                omitted_fields += 1
+            return [bound_value(item) for item in value[:12]]
+        if isinstance(value, Mapping):
+            return {key: bound_value(item) for key, item in value.items()}
+        return value
+
+    for row in [*nodes, *edges]:
+        properties = row.get("properties")
+        if isinstance(properties, Mapping):
+            row["properties"] = {
+                key: bound_value(value) for key, value in properties.items()
+            }
+    total_relations = len(relations)
+    total_nodes = len(nodes)
+    while size(bounded) > _GRAPH_BODY_BUDGET_BYTES and relations:
+        relations.pop()
+        if edges:
+            edges.pop()
+    if nodes:
+        visible_keys = {payload["entity_key"]}
+        for row in relations:
+            visible_keys.update((row.get("from_key"), row.get("to_key")))
+        nodes[:] = [node for node in nodes if node.get("key") in visible_keys]
+    if size(bounded) > _GRAPH_BODY_BUDGET_BYTES:
+        essential = {"name", "summary", "description", *_NEIGHBORHOOD_ANSWER_FIELDS}
+        for node in nodes:
+            properties = node.get("properties")
+            if isinstance(properties, Mapping):
+                node["properties"] = {
+                    key: value for key, value in properties.items() if key in essential
+                }
+                omitted_fields += len(properties) - len(node["properties"])
+        for edge in edges:
+            omitted_fields += len(edge.get("properties") or ())
+            edge["properties"] = {}
+    bounded["relation_count"] = len(relations)
+    bounded["node_count"] = len(nodes) if "nodes" in payload else payload["node_count"]
+    bounded["total_relation_count"] = total_relations
+    bounded["total_node_count"] = total_nodes
+    bounded["omitted_relation_count"] = total_relations - len(relations)
+    bounded["omitted_node_count"] = total_nodes - len(nodes)
+    bounded["omitted_field_count"] = omitted_fields
+    bounded["output_budget_bytes"] = DEFAULT_OUTPUT_BUDGET_BYTES
+    bounded["truncated"] = True
+    tokens = [
+        "potpie",
+        "graph",
+        "neighborhood",
+        "--entity",
+        payload["entity_key"],
+        "--depth",
+        str(payload["depth"]),
+        "--direction",
+        payload["direction"],
+        "--limit",
+        str(payload["limit"]),
+        "--detail",
+        payload["detail"],
+    ]
+    if payload.get("predicates"):
+        tokens.extend(("--predicate", ",".join(payload["predicates"])))
+    tokens.extend(("--unbounded", "--pot", pot_id))
+    bounded["recommended_next_action"] = join_command(tokens)
+    return bounded
+
+
+def _preflight_catalog_profile(profile: str) -> str:
     mode = (profile or "full").strip().lower()
     if mode not in {"full", "read"}:
         raise ValueError("--profile must be one of: full, read")
+    return mode
+
+
+def _preflight_catalog_format(format_: str) -> str:
+    mode = (format_ or "auto").strip().lower()
+    if mode not in {"auto", "table"}:
+        raise ValueError("--format must be one of: auto, table, json")
+    return mode
+
+
+def _catalog_payload_for_profile(
+    payload: Mapping[str, Any], *, profile: str, pot_id: str | None = None
+) -> dict[str, Any]:
+    mode = _preflight_catalog_profile(profile)
     result = dict(payload)
     result["profile"] = mode
     if mode == "full":
@@ -2856,7 +3769,9 @@ def _catalog_payload_for_profile(
         }
     ]
     result["commands"] = read_commands
-    result["views"] = [_compact_catalog_view(view) for view in result.get("views", ())]
+    result["views"] = [
+        _compact_catalog_view(view, pot_id=pot_id) for view in result.get("views", ())
+    ]
     if "task_ranking" in result:
         result["task_ranking"] = [
             _compact_catalog_ranking(entry, rank=index + 1)
@@ -2864,7 +3779,6 @@ def _catalog_payload_for_profile(
         ]
     for key in (
         "admin_commands",
-        "legacy_commands",
         "mutation_operations",
         "review_required_operations",
         "deferred_operations",
@@ -2876,7 +3790,16 @@ def _catalog_payload_for_profile(
     return result
 
 
-def _compact_catalog_view(view: Mapping[str, Any]) -> dict[str, Any]:
+def _compact_catalog_view(
+    view: Mapping[str, Any], *, pot_id: str | None = None
+) -> dict[str, Any]:
+    """The read-profile projection of one catalog view.
+
+    The data-plane catalog entry carries ``inputs`` but not the selector rules,
+    so the requirements come from the ontology contract (or the entry's own
+    ``extra`` for an extension view), and the next read is templated over them
+    and pinned to the selected pot.
+    """
     out = {
         key: view[key]
         for key in (
@@ -2892,10 +3815,36 @@ def _compact_catalog_view(view: Mapping[str, Any]) -> dict[str, Any]:
         )
         if key in view
     }
-    if "subgraph" in out and "view" in out:
-        out["next_read"] = (
-            f"potpie graph read --subgraph {out['subgraph']} --view {out['view']}"
+    contract = ontology_contract().view(str(view.get("name") or ""))
+    extra = view.get("extra") if isinstance(view.get("extra"), Mapping) else {}
+    if contract is not None:
+        out.setdefault("required_scope", list(contract.required_scope))
+        out.setdefault("required_any_scope", list(contract.required_any_scope))
+        out.setdefault("supported_filters", list(contract.supported_filters))
+        if "result_shape" not in out:
+            out["result_shape"] = contract.result_shape
+    else:
+        out.setdefault(
+            "required_scope", [str(v) for v in extra.get("required_scope", ())]
         )
+        out.setdefault(
+            "required_any_scope",
+            [str(v) for v in extra.get("required_any_scope", ())],
+        )
+        out.setdefault(
+            "supported_filters",
+            [str(v) for v in extra.get("supported_filters", view.get("inputs", ()))],
+        )
+    if "subgraph" in out and "view" in out:
+        command = graph_read_command(
+            str(out["subgraph"]),
+            str(out["view"]),
+            pot_id=pot_id,
+            required_scope=out.get("required_scope") or (),
+            required_any_scope=out.get("required_any_scope") or (),
+        )
+        out["next_read"] = command
+        out["next_read_is_template"] = is_template(command)
     return out
 
 
@@ -2910,48 +3859,6 @@ def _compact_catalog_ranking(entry: Mapping[str, Any], *, rank: int) -> dict[str
     return out
 
 
-def _catalog_human(payload: Mapping[str, Any], *, format_: str) -> str:
-    mode = (format_ or "auto").strip().lower()
-    if mode not in {"auto", "table"}:
-        raise ValueError("--format must be one of: auto, table")
-    if mode == "table" or payload.get("profile") == "read":
-        lines = [
-            f"graph catalog profile={payload.get('profile', 'full')} "
-            f"match={payload.get('match_mode')}"
-        ]
-        task = payload.get("task")
-        if task:
-            lines.append(f"task={task}")
-        rankings = payload.get("task_ranking") or ()
-        if rankings:
-            lines.append("rank | score | view | reason")
-            lines.append("--- | --- | --- | ---")
-            for entry in rankings[:8]:
-                reason = str(entry.get("reason") or "")
-                lines.append(
-                    f"{entry.get('rank')} | {entry.get('score')} | "
-                    f"{entry.get('view')} | {reason}"
-                )
-        lines.append("view | backed | filters")
-        lines.append("--- | --- | ---")
-        for view in payload.get("views", ()):
-            filters = ", ".join(view.get("supported_filters") or ()) or "-"
-            lines.append(
-                f"{view.get('name')} | {str(bool(view.get('backed'))).lower()} | {filters}"
-            )
-        return "\n".join(lines)
-
-    return (
-        f"graph contract v2 / ontology {ONTOLOGY_VERSION} "
-        f"(data-plane={payload['data_plane_graph_contract_version']}, match={payload['match_mode']})\n"
-        f"commands: {', '.join(payload['commands'])}\n"
-        f"views: {', '.join(v['name'] for v in payload['views'])}\n"
-        f"mutation ops: {', '.join(payload['mutation_operations'])}\n"
-        f"review-required: {', '.join(payload['review_required_operations'])}\n"
-        f"deferred: {', '.join(payload['deferred_operations'])}"
-    )
-
-
 def _emit_graph_read(
     ctx: _GraphCliCommandContext,
     result,
@@ -2962,6 +3869,7 @@ def _emit_graph_read(
     event_limit: int | None = None,
     human_prefix: str | None = None,
     warnings: tuple[str, ...] = (),
+    adjustments: tuple[Adjustment, ...] = (),
 ) -> None:
     normalized_format = _effective_read_format(result, format_)
     payload = _read_payload(
@@ -2972,10 +3880,39 @@ def _emit_graph_read(
         event_limit=event_limit,
     )
     if payload.get("ok", True) is False:
+        if normalized_format == "jsonl" and not is_json():
+            # A refused or partial stream has one structured receipt, never
+            # prose or supplemental rows that could be mistaken for the answer.
+            typer.echo(json.dumps(with_adjustments(payload, adjustments), default=str))
+            raise typer.Exit(code=EXIT_VALIDATION)
         human = _error_message_from_result(payload)
+        fallback = payload.get("fallback_context")
+        if fallback:
+            human += (
+                "\n\n"
+                + fallback["label"]
+                + "\n"
+                + _read_human(
+                    replace(
+                        result,
+                        items=tuple(fallback.get("items", ())),
+                        coverage=tuple(fallback.get("coverage", ())),
+                        quality=fallback.get("quality", {}),
+                        ok=True,
+                        effective_request=fallback.get("effective_request", {}),
+                        fallback_context={},
+                    ),
+                    format_=normalized_format,
+                    sort=sort,
+                    dedupe=dedupe,
+                    event_limit=event_limit,
+                )
+            )
         if human_prefix:
             human = "\n".join((human_prefix, human))
-        _emit_graph_result(ctx, payload, human=human, warnings=warnings)
+        _emit_graph_result(
+            ctx, payload, human=human, warnings=warnings, adjustments=adjustments
+        )
         raise typer.Exit(code=EXIT_VALIDATION)
 
     if not is_json():
@@ -2987,11 +3924,14 @@ def _emit_graph_read(
             event_limit=event_limit,
             human_prefix=human_prefix,
             warnings=warnings,
+            adjustments=adjustments,
         )
         return
 
     if normalized_format == "jsonl":
-        rows = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        rows, omitted = _limit_events(
+            _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+        )
         if not rows:
             rows = _raw_item_rows(result)
         payload = _read_payload(
@@ -3006,6 +3946,8 @@ def _emit_graph_read(
         payload["read_shape"] = "jsonl"
         payload["rows"] = rows
         payload["row_count"] = len(rows)
+        payload["omitted_event_count"] = omitted
+        payload["more_events_may_exist"] = engine_fetch_was_full(result)
     else:
         payload = _read_payload(
             result,
@@ -3029,6 +3971,7 @@ def _emit_graph_read(
             warnings=warnings,
         ),
         warnings=warnings,
+        adjustments=adjustments,
     )
 
 
@@ -3041,10 +3984,30 @@ def _emit_read(
     event_limit: int | None = None,
     human_prefix: str | None = None,
     warnings: tuple[str, ...] = (),
+    adjustments: tuple[Adjustment, ...] = (),
 ) -> None:
+    warnings = warnings + tuple(getattr(result, "warnings", ()))
     normalized_format = _effective_read_format(result, format_)
     if normalized_format == "jsonl":
-        rows = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        # The row stream on stdout stays rows only; notices ride stderr.
+        for line in adjustment_lines(adjustments):
+            typer.echo(line, err=True)
+        for warning in warnings:
+            typer.echo(f"! {warning}", err=True)
+        rows, omitted = _limit_events(
+            _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+        )
+        if omitted:
+            typer.echo(
+                f"! omitted_events={omitted}: rerun with a larger --limit for more",
+                err=True,
+            )
+        if engine_fetch_was_full(result):
+            typer.echo(
+                "! more_events_may_exist: the read returned as many items as it "
+                "fetched",
+                err=True,
+            )
         if not rows:
             rows = _raw_item_rows(result)
         for row in rows:
@@ -3058,7 +4021,7 @@ def _emit_read(
         event_limit=event_limit,
     )
     emit(
-        payload,
+        with_adjustments(payload, adjustments),
         human=_with_read_context(
             _read_human(
                 result,
@@ -3069,19 +4032,273 @@ def _emit_read(
             ),
             human_prefix=human_prefix,
             warnings=warnings,
+            adjustments=adjustments,
         ),
     )
 
 
+def _empty_read_warnings(host: Any, pot_id: str, result: Any) -> tuple[str, ...]:
+    """Empty-pot guidance, asked for only when the read came back empty.
+
+    A populated answer needs no guidance, and asking costs the pot's graph
+    counts plus, on an empty pot, a sibling-pot lookup.
+    """
+    if getattr(result, "items", ()):
+        return ()
+    return empty_pot_warnings(host, pot_id)
+
+
 def _with_read_context(
-    human: str, *, human_prefix: str | None, warnings: tuple[str, ...]
+    human: str,
+    *,
+    human_prefix: str | None,
+    warnings: tuple[str, ...],
+    adjustments: tuple[Adjustment, ...] = (),
 ) -> str:
     lines: list[str] = []
     if human_prefix:
         lines.append(human_prefix)
     lines.append(human)
+    lines.extend(adjustment_lines(adjustments))
     lines.extend(f"! {warning}" for warning in warnings)
     return "\n".join(lines)
+
+
+# --- Preflight: decided locally, before any engine call --------------------
+
+_READ_FORMATS = frozenset({"auto", "raw", "events", "table", "jsonl"})
+_READ_SORTS = frozenset({"auto", "score", "occurred_at"})
+_READ_DEDUPES = frozenset({"auto", "none", "source_ref", "activity"})
+
+
+def _preflight_machine_format(format_: str, adjustments: list[Adjustment]) -> str:
+    """``--format json`` means the machine envelope the root ``--json`` emits.
+
+    The request preserves the caller's information contract exactly, so it is
+    honoured and disclosed. ``jsonl`` is a different contract (a row stream)
+    and is left alone.
+    """
+    value = (format_ or "auto").strip().lower()
+    if value != "json":
+        return value
+    if not is_json():
+        set_json(True)
+    adjustments.append(
+        Adjustment(
+            field="format",
+            requested=format_,
+            effective="auto",
+            reason=REASON_MACHINE_JSON,
+            message=(
+                "--format json emits the machine JSON envelope (the same "
+                "output as the root --json flag); layout format left at auto"
+            ),
+        )
+    )
+    return "auto"
+
+
+def _preflight_read_presentation(
+    *,
+    format_: str,
+    detail: str,
+    relations: str,
+    sort: str,
+    dedupe: str,
+    adjustments: list[Adjustment],
+) -> tuple[str, str, str, str, str]:
+    """Validate and canonicalize every presentation value before the read.
+
+    Unknown values fail here, with zero engine calls. Exact aliases with a
+    canonical equivalent — ``json`` for the machine envelope, ``summary`` for
+    graph read's ``compact`` detail — execute once and are disclosed. Unknown
+    serialization formats are refused, never downgraded to prose.
+    """
+    format_ = _preflight_machine_format(format_, adjustments)
+    if format_ not in _READ_FORMATS:
+        raise ValueError(
+            "--format must be one of: auto, raw, events, table, jsonl, json"
+        )
+    detail_value = (detail or "compact").strip().lower()
+    if detail_value == "summary":
+        adjustments.append(
+            Adjustment(
+                field="detail",
+                requested=detail,
+                effective="compact",
+                reason=REASON_CANONICAL_ALIAS,
+                message=(
+                    "--detail summary is spelled compact on graph read; "
+                    "returned the compact detail"
+                ),
+            )
+        )
+        detail_value = "compact"
+    if detail_value not in {"compact", "full"}:
+        raise ValueError("--detail must be one of: compact, full")
+    relations_value = (relations or "summary").strip().lower()
+    if relations_value not in {"summary", "full"}:
+        raise ValueError("--relations must be one of: summary, full")
+    sort_value = (sort or "auto").strip().lower()
+    if sort_value not in _READ_SORTS:
+        raise ValueError("--sort must be one of: auto, score, occurred_at")
+    dedupe_value = (dedupe or "auto").strip().lower()
+    if dedupe_value not in _READ_DEDUPES:
+        raise ValueError("--dedupe must be one of: auto, none, source_ref, activity")
+    return format_, detail_value, relations_value, sort_value, dedupe_value
+
+
+def _require_positive_limit(limit: int) -> None:
+    """``--limit`` is a result budget; zero and negative values are refused
+    rather than reinterpreted as "everything"."""
+    if limit is None or limit < 1:
+        raise ValueError("--limit must be >= 1")
+
+
+def _bounded_read_depth(
+    *,
+    subgraph: str,
+    view: str,
+    depth: int | None,
+    adjustments: list[Adjustment],
+) -> int | None:
+    """Cap ``--depth`` at the view's advertised maximum, disclosed.
+
+    ``--depth 100`` on the service neighbourhood returns the deepest supported
+    slice with one notice instead of a refusal. Zero and negative depths are
+    refused. Views that advertise no budget pass the value through so the
+    engine can report it as an unsupported filter.
+    """
+    if depth is None:
+        return None
+    bounds = view_depth_bounds(f"{subgraph}.{view}")
+    if depth < 1:
+        supported = f" (this view walks 1..{bounds[1]})" if bounds else ""
+        raise ValueError(f"--depth must be >= 1{supported}")
+    if bounds is None:
+        return depth
+    _default, maximum = bounds
+    if depth <= maximum:
+        return depth
+    adjustments.append(
+        Adjustment(
+            field="depth",
+            requested=depth,
+            effective=maximum,
+            reason=REASON_MAXIMUM_SUPPORTED,
+            max_supported=maximum,
+            message=(
+                f"Depth {depth} exceeds the supported maximum {maximum}; "
+                f"returned depth-{maximum} context."
+            ),
+        )
+    )
+    return maximum
+
+
+def _advertised_vocabulary(pot: str | None) -> dict[str, tuple[str, ...]]:
+    """The serving engine's entity types / predicates / subgraphs, or ``{}``.
+
+    Asked for only when a value is unknown to the in-process registry, so
+    ordinary lookups keep their cost and a valid extension is still accepted.
+    """
+    try:
+        catalog = run_engine_operation(
+            get_engine_client(pot).catalog(EngineCatalogRequest())
+        )
+    except Exception:  # noqa: BLE001 - discovery is best-effort guidance
+        return {}
+    return vocabulary_from_catalog(catalog)
+
+
+def _canonical_search_vocabulary(
+    pot: str | None,
+    *,
+    type_: str | None,
+    predicate: str | None,
+    subgraph: str | None,
+    adjustments: list[Adjustment],
+) -> tuple[str | None, str | None, str | None]:
+    """``--type`` / ``--predicate`` / ``--subgraph`` as the graph spells them.
+
+    An exact case/spacing variant executes once as the canonical token and is
+    disclosed. A value neither the local registry nor the engine's catalog
+    advertises is refused before retrieval with a bounded list of valid
+    choices: a confident zero-match answer cannot be told apart from a filter
+    that was impossible. Nothing here picks a near miss.
+    """
+    advertised: dict[str, tuple[str, ...]] | None = None
+
+    def _resolve(value, *, argument, field, resolver, local, catalog_key, noun):
+        nonlocal advertised
+        if not value:
+            return None
+        match = resolver(value, known=local)
+        if match.canonical is None:
+            if advertised is None:
+                advertised = _advertised_vocabulary(pot)
+            remote = advertised.get(catalog_key) or ()
+            if remote:
+                match = resolver(value, known=tuple(dict.fromkeys((*local, *remote))))
+        if match.canonical is None:
+            candidates = list(match.candidates)
+            fail(
+                code="unsupported_filter",
+                message=(
+                    f"unknown {argument} value {value!r}: the graph vocabulary "
+                    f"has no such {noun}, so the filter cannot be applied."
+                ),
+                detail={
+                    "argument": argument,
+                    "requested": value,
+                    "candidates": candidates,
+                },
+                next_action=(
+                    f"use one of: {', '.join(candidates)}; "
+                    "`potpie graph catalog --profile full --json` lists the "
+                    "full vocabulary"
+                ),
+            )
+        if match.canonical != value:
+            adjustments.append(
+                Adjustment(
+                    field=field,
+                    requested=value,
+                    effective=match.canonical,
+                    reason=REASON_CANONICAL_CASE,
+                    message=f"{argument} {value!r} read as {match.canonical!r}",
+                )
+            )
+        return match.canonical
+
+    canonical_type = _resolve(
+        type_,
+        argument="--type",
+        field="type",
+        resolver=resolve_entity_type,
+        local=local_entity_types(),
+        catalog_key="entity_types",
+        noun="entity type",
+    )
+    canonical_predicate = _resolve(
+        predicate,
+        argument="--predicate",
+        field="predicate",
+        resolver=resolve_predicate,
+        local=local_predicates(),
+        catalog_key="predicates",
+        noun="predicate",
+    )
+    canonical_subgraph = _resolve(
+        subgraph,
+        argument="--subgraph",
+        field="subgraph",
+        resolver=resolve_claim_subgraph,
+        local=local_claim_subgraphs(),
+        catalog_key="subgraphs",
+        noun="subgraph",
+    )
+    return canonical_type, canonical_predicate, canonical_subgraph
 
 
 def _read_payload(
@@ -3093,15 +4310,36 @@ def _read_payload(
     event_limit: int | None = None,
 ) -> dict:
     payload = result.to_dict()
-    if format_ in ("events", "table"):
-        events = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
-        if payload.get("detail") != "full":
-            payload.pop("items", None)
-        payload["read_shape"] = "events"
-        payload["events"] = events
-        payload["event_count"] = len(events)
-        payload["freshness"] = _timeline_freshness(events)
+    if format_ not in ("events", "table"):
+        return payload
+    if not _is_timeline_view(payload.get("view")):
+        # Only the timeline view has an event projection. Outside it,
+        # `--format` is a rendering choice over the same items, so they stay
+        # in the machine body too.
+        return payload
+    events, omitted = _limit_events(
+        _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+    )
+    if payload.get("detail") != "full":
+        payload.pop("items", None)
+    payload["read_shape"] = "events"
+    payload["events"] = events
+    payload["event_count"] = len(events)
+    # Counts only what --limit cut from this fetch; a full fetch can leave
+    # more behind in the graph, which more_events_may_exist reports.
+    payload["omitted_event_count"] = omitted
+    payload["more_events_may_exist"] = engine_fetch_was_full(result)
+    payload["freshness"] = _timeline_freshness(events)
     return payload
+
+
+def _context_bound_mutation(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Require mutation bodies to use the operation context for their selector."""
+    if "pot_id" in payload:
+        raise ValueError(
+            "Select the context with --pot; mutation bodies cannot contain pot_id."
+        )
+    return dict(payload)
 
 
 def _read_human(
@@ -3112,6 +4350,45 @@ def _read_human(
     dedupe: str = "auto",
     event_limit: int | None = None,
 ) -> str:
+    """The read body plus its truthful scope, bounds and output budget."""
+    body = _read_human_body(
+        result, format_=format_, sort=sort, dedupe=dedupe, event_limit=event_limit
+    )
+    effective = getattr(result, "effective_request", {})
+    lines = []
+    if effective:
+        scope = effective.get("scope") or "selected pot"
+        lines.append(f"scope={scope} limit={effective.get('limit')}")
+        if effective.get("since") or effective.get("until"):
+            lines.append(
+                f"window={effective.get('since') or 'unbounded'} .. "
+                f"{effective.get('until') or 'unbounded'}"
+            )
+    for report in result.coverage:
+        meta = report.get("metadata", {})
+        if report.get("completeness") in {"truncated", "unknown"}:
+            lines.append(
+                f"Bounded result: completeness={report['completeness']} "
+                f"ranking_omitted={meta.get('ranking_omitted', 'unknown')} "
+                f"projection_omitted={meta.get('projection_omitted', 0)}. "
+                "Narrow the scope/query or increase --limit for more context; "
+                "this is not a continuation."
+            )
+    budget = getattr(result, "output_budget", None)
+    if budget:
+        lines.append(
+            f"Output budget {budget.get('max_bytes')} bytes; "
+            f"omitted_items={budget.get('omitted_items', 0)}; "
+            f"bounded_entities={len(budget.get('omitted_fields_by_entity', {}))}."
+        )
+        if budget.get("recommended_next_action"):
+            lines.append(f"Next: {budget['recommended_next_action']}")
+    return "\n".join([*lines, body])
+
+
+def _read_human_body(
+    result, *, format_: str, sort: str, dedupe: str, event_limit: int | None
+) -> str:
     ctx = build_presentation_context(
         result,
         format_=format_,
@@ -3121,7 +4398,7 @@ def _read_human(
     )
     shaped_items = prepare_items(result)
     if _is_timeline_view(ctx.view):
-        events = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        events = _timeline_events(result, sort=sort, dedupe=dedupe)
         if format_ == "table":
             return render_timeline_table(result, events, shaped_items, ctx)
         if format_ == "events":
@@ -3172,7 +4449,6 @@ def _timeline_events(
     *,
     sort: str = "auto",
     dedupe: str = "auto",
-    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     payload = result.to_dict()
     if not _is_timeline_view(payload.get("view")):
@@ -3196,8 +4472,20 @@ def _timeline_events(
             ordered.append(event)
             if key is not None:
                 by_key[key] = event
-    events = _sort_events(ordered, sort=sort)
-    return events[:limit] if limit is not None and limit >= 0 else events
+    return _sort_events(ordered, sort=sort)
+
+
+def _limit_events(
+    events: list[dict[str, Any]], limit: int | None
+) -> tuple[list[dict[str, Any]], int]:
+    """The first ``limit`` events, and how many that leaves out.
+
+    Timeline reads ask the engine for several times ``--limit`` so dedupe has
+    enough to work with, so the cut here is where results go missing.
+    """
+    if limit is None or limit < 0:
+        return events, 0
+    return events[:limit], max(0, len(events) - limit)
 
 
 def _events_from_item(item: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -3370,22 +4658,77 @@ def _timeline_freshness(events: list[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _TimeBounds:
+    """Parsed ``--since`` / ``--until`` / ``--time-window`` plus disclosures."""
+
+    since: datetime | None
+    until: datetime | None
+    adjustments: tuple[Adjustment, ...] = ()
+
+
 def _resolve_time_bounds(
     *, since: str | None, until: str | None, window: str | None
-) -> tuple[datetime | None, datetime | None]:
+) -> _TimeBounds:
+    """Effective UTC bounds, with every deviation from the request disclosed.
+
+    An explicit ``--since`` still wins over a relative ``--time-window``, and
+    the unused window is reported as an adjustment naming the bound applied
+    instead. Reversed bounds are refused before retrieval with both instants;
+    the dates are never swapped, and no unfiltered read runs in their place.
+    """
+    adjustments: list[Adjustment] = []
     until_dt = _parse_instant(until) if until else None
     since_dt = _parse_instant(since) if since else None
+    if since_dt is not None and until_dt is not None and since_dt > until_dt:
+        raise ValueError(
+            f"--since {since_dt.isoformat()} is after --until {until_dt.isoformat()}; "
+            "the window is empty. Swap the bounds or drop one; dates were not "
+            "reordered for you."
+        )
     if since_dt is not None:
-        return since_dt, until_dt
+        if window:
+            adjustments.append(
+                Adjustment(
+                    field="time_window",
+                    requested=window,
+                    effective=None,
+                    reason=REASON_EXPLICIT_SINCE,
+                    message=(
+                        f"--time-window {window} ignored: the explicit --since "
+                        f"{since_dt.isoformat()} was applied instead"
+                    ),
+                )
+            )
+        return _TimeBounds(
+            since=since_dt, until=until_dt, adjustments=tuple(adjustments)
+        )
     if window:
+        duration, canonical = _parse_window(window)
         end = until_dt or datetime.now(timezone.utc)
-        return end - _parse_duration(window), until_dt
-    return None, until_dt
+        start = end - duration
+        if canonical != window.strip():
+            adjustments.append(
+                Adjustment(
+                    field="time_window",
+                    requested=window,
+                    effective=canonical,
+                    reason=REASON_UNIT_ALIAS,
+                    message=(
+                        f"--time-window {window!r} read as {canonical} "
+                        f"(since {start.isoformat()})"
+                    ),
+                )
+            )
+        return _TimeBounds(since=start, until=until_dt, adjustments=tuple(adjustments))
+    return _TimeBounds(since=None, until=until_dt)
 
 
-def _normalize_query_threshold(value: float) -> float:
+def _normalize_query_threshold(value: float | None) -> float | None:
+    if value is None:
+        return None
     threshold = float(value)
-    if threshold < 0.0 or threshold > 1.0:
+    if not 0.0 <= threshold <= 1.0:
         raise ValueError("--query-threshold must be between 0.0 and 1.0")
     return threshold
 
@@ -3405,19 +4748,53 @@ def _parse_instant(value: str) -> datetime:
     return dt
 
 
-def _parse_duration(value: str) -> timedelta:
-    m = re.fullmatch(r"\s*(\d+)\s*([mhdw])\s*", value.strip().lower())
-    if not m:
-        raise ValueError("--time-window must look like 30m, 24h, 7d, or 2w")
+#: Explicit unit aliases. Each spelled-out form has exactly one canonical
+#: single-letter reading, so ``7days`` is ``7d`` and nothing else; anything
+#: outside this table (``7 fortnights``, ``yesterday``) stays a refusal.
+_DURATION_UNITS: dict[str, str] = {
+    "m": "m",
+    "min": "m",
+    "mins": "m",
+    "minute": "m",
+    "minutes": "m",
+    "h": "h",
+    "hr": "h",
+    "hrs": "h",
+    "hour": "h",
+    "hours": "h",
+    "d": "d",
+    "day": "d",
+    "days": "d",
+    "w": "w",
+    "wk": "w",
+    "wks": "w",
+    "week": "w",
+    "weeks": "w",
+}
+
+
+def _parse_window(value: str) -> tuple[timedelta, str]:
+    """``(duration, canonical spelling)`` for a relative window."""
+    m = re.fullmatch(r"\s*(\d+)\s*([a-z]+)\s*", (value or "").lower())
+    unit = _DURATION_UNITS.get(m.group(2)) if m else None
+    if not m or unit is None:
+        raise ValueError(
+            "--time-window must look like 30m, 24h, 7d, or 2w "
+            "(minutes/hours/days/weeks are accepted spellings)"
+        )
     amount = int(m.group(1))
-    unit = m.group(2)
+    canonical = f"{amount}{unit}"
     if unit == "m":
-        return timedelta(minutes=amount)
+        return timedelta(minutes=amount), canonical
     if unit == "h":
-        return timedelta(hours=amount)
+        return timedelta(hours=amount), canonical
     if unit == "d":
-        return timedelta(days=amount)
-    return timedelta(weeks=amount)
+        return timedelta(days=amount), canonical
+    return timedelta(weeks=amount), canonical
+
+
+def _parse_duration(value: str) -> timedelta:
+    return _parse_window(value)[0]
 
 
 def _parse_ttl_seconds(value: str) -> int:
@@ -3459,21 +4836,12 @@ def _resolve_repo_scope(repo: str) -> str:
 
 
 def _current_repo_remote_for_scope() -> str | None:
-    import subprocess
+    from potpie_context_engine.domain.git_probe import run_git_probe
 
-    try:
-        proc = subprocess.run(
-            ["git", "config", "--get", "remote.origin.url"],
-            capture_output=True,
-            text=True,
-            timeout=1,
-            check=False,
-        )
-    except Exception:  # noqa: BLE001
+    remote = run_git_probe(["config", "--get", "remote.origin.url"], timeout=1)
+    if not remote:
         return None
-    if proc.returncode != 0:
-        return None
-    return _normalize_repo_for_scope(proc.stdout.strip())
+    return _normalize_repo_for_scope(remote)
 
 
 def _normalize_repo_for_scope(value: str) -> str:
@@ -3572,8 +4940,14 @@ def _commit_human(result) -> str:
             )
         if verification.missing_claim_keys:
             lines.append(f"missing_claim_keys={list(verification.missing_claim_keys)}")
+        if not verification.ok and verification.detail:
+            lines.append(verification.detail)
     if result.detail:
         lines.append(result.detail)
+    if result.recommended_next_action:
+        lines.append(f"next: {result.recommended_next_action}")
+    if verification is not None and verification.recommended_next_action:
+        lines.append(f"next: {verification.recommended_next_action}")
     return "\n".join(lines)
 
 
@@ -3633,3 +5007,6 @@ def _quality_human(result) -> str:
 
 
 __all__ = ["backend_app", "graph_app", "timeline_app"]
+
+
+register_commit_commands(graph_app)

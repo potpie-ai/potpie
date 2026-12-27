@@ -1,35 +1,50 @@
 """FalkorDB ``GraphBackend`` profile.
 
 This backend wraps the existing FalkorDB reader/writer adapters behind the same
-capability bundle used by Neo4j. Application services see only
+capability bundle as the other backends. Application services see only
 ``GraphBackend``; Falkor-specific graph handles, Lite/server mode, and Cypher
 shim details stay in outbound adapters.
 """
 
 from __future__ import annotations
 
-from copy import deepcopy
-from dataclasses import dataclass, field, replace
-from typing import Any, Mapping
+import asyncio
 import uuid
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+from potpie_context_engine.core.definition import (
+    DEFAULT_GRAPH_DEFINITION,
+    GraphDefinition,
+)
+from potpie_context_engine.core.errors import (
+    CapabilityNotImplemented,
+)
+from potpie_context_engine.core.graph_mutations import InvalidationOp, ProvenanceContext
+from potpie_context_engine.core.mutation_execution import (
+    MutationCapabilities,
+    MutationPersistenceError,
+)
+from potpie_context_engine.core.ports.claim_query import ClaimQueryPort
+from potpie_context_engine.core.ports.graph.backend import BackendCapabilities
+from potpie_context_engine.core.ports.graph.mutation import (
+    BackendReadiness,
+    MutationExecutionLookup,
+    MutationExecutionState,
+)
+from potpie_context_engine.core.reconciliation import MutationBatch, MutationResult
+from potpie_context_engine.core.reconciliation_config import ReconciliationConfig
 
 from potpie_context_engine.adapters.outbound.graph._mutation_execution import (
-    MutationExecutionRegistry,
-)
-from potpie_context_engine.adapters.outbound.graph.apply_plan import (
-    apply_mutation_batch,
-)
-from potpie_context_engine.adapters.outbound.graph.backends._unimplemented import (
-    UnimplementedSnapshot,
-)
-from potpie_context_engine.adapters.outbound.graph.backends.claim_query_analytics import (
-    ClaimQueryAnalytics,
-)
-from potpie_context_engine.adapters.outbound.graph.backends.falkordb_analytics import (
-    FalkorDBAnalytics,
+    mutation_batch_fingerprint,
+    validate_prepared_execution,
 )
 from potpie_context_engine.adapters.outbound.graph.backends.claim_query_semantic import (
     ClaimQuerySemanticSearch,
+)
+from potpie_context_engine.adapters.outbound.graph.backends.falkordb_analytics import (
+    FalkorDBAnalytics,
+    PotSummaryCache,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
     FalkorDBInspection,
@@ -38,36 +53,14 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_reader import (
     FalkorDBClaimQueryStore,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
-    FalkorDBGraphProvider,
     FalkorDBGraphWriter,
-    _records_from_result,
+    _local_extra_next_action,
 )
-from potpie_context_engine.adapters.outbound.graph.entity_summary_repair import (
-    ENTITY_SUMMARY_REPAIR_LIMIT,
-    ENTITY_SUMMARY_SCAN_CYPHER,
-    ENTITY_SUMMARY_UPDATE_CYPHER,
-    repaired_entity_properties,
-)
-from potpie_context_engine.adapters.outbound.graph.entity_label_repair import (
-    ENTITY_LABEL_REPAIR_LIMIT,
-    ENTITY_LABEL_SCAN_CYPHER,
-    canonical_label_changes,
-    repaired_entity_labels,
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    FalkorDBGraphProvider,
 )
 from potpie_context_engine.adapters.outbound.graph.writer_port import GraphWriterPort
-from potpie_context_core.definition import DEFAULT_GRAPH_DEFINITION, GraphDefinition
-from potpie_context_core.errors import CapabilityNotImplemented
-from potpie_context_core.graph_mutations import ProvenanceContext
-from potpie_context_core.lifecycle import DONE, FAILED, SetupPlan, StepResult
-from potpie_context_core.ports.claim_query import ClaimQueryPort
-from potpie_context_core.ports.graph.backend import BackendCapabilities
-from potpie_context_core.ports.graph.mutation import BackendReadiness
-from potpie_context_core.ports.graph.mutation import (
-    MutationExecutionLookup,
-    MutationExecutionState,
-)
-from potpie_context_core.reconciliation import MutationBatch, MutationResult
-from potpie_context_core.reconciliation_config import ReconciliationConfig
+from potpie_context_engine.domain.ports.provisioning import BackendProvisionResult
 
 _PROFILE = "falkordb"
 _LITE_PROFILE = "falkordb_lite"
@@ -87,19 +80,53 @@ class _FalkorDBModeSettings:
         return self._mode
 
 
-def _run_sync(coro: Any) -> Any:
-    """Drive an async writer call from a sync backend port."""
-    import asyncio
+def _missing_driver_module(settings: Any) -> str | None:
+    """The driver module this profile needs and does not have, if any.
 
+    Readiness used to be answered from what was *wired* — ``writer.enabled`` is
+    set during construction and stays true whether or not a handle can ever be
+    opened. Where the driver is absent (an engine install without the
+    ``local`` extra, or Windows, where FalkorDBLite publishes no build), that
+    produced the worst available ordering of two facts: ``potpie backend
+    doctor`` said ``ready: true`` with every capability ``true``, and the very
+    next read crashed. The diagnostic an operator runs first has to be the one
+    that is right.
+
+    A spec probe rather than an open: importability is exactly the question
+    ("was the extra installed?"), and it costs nothing and starts no server.
+    A driver that is present but broken is a different failure and still
+    surfaces where it always did.
+    """
+    import importlib.util
+
+    module = "falkordb" if settings.falkordb_mode() == "server" else "redislite"
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):  # pragma: no cover - malformed installation
+        found = False
+    return None if found else module
+
+
+def _refuse_running_loop() -> None:
+    """A sync mutation would block the event loop it is called from."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(coro)
-    coro.close()
+        return
     raise RuntimeError(
         "FalkorDBGraphBackend sync mutation cannot run inside an event loop; "
         "use the async door (mutation.apply_async)."
     )
+
+
+def _run_sync(coro: Any) -> Any:
+    """Drive an async writer call from a sync backend port."""
+    try:
+        _refuse_running_loop()
+    except RuntimeError:
+        coro.close()
+        raise
+    return asyncio.run(coro)
 
 
 @dataclass(slots=True)
@@ -108,9 +135,39 @@ class _FalkorDBMutation:
     writer: GraphWriterPort
     profile: str = _PROFILE
     definition: GraphDefinition = DEFAULT_GRAPH_DEFINITION
-    execution_registry: MutationExecutionRegistry = field(
-        default_factory=MutationExecutionRegistry
-    )
+
+    @property
+    def atomic_mutations_supported(self) -> bool:
+        return hasattr(self.writer, "_get_graph")
+
+    @property
+    def capabilities(self) -> MutationCapabilities:
+        native = self.atomic_mutations_supported
+        return MutationCapabilities(
+            atomic_writes=native,
+            revision_check=native,
+            execution_lookup=native,
+            durable_receipts=native,
+        )
+
+    def _require_native(self) -> None:
+        if not self.atomic_mutations_supported:
+            raise CapabilityNotImplemented(
+                f"graph.{self.profile}.mutation.atomic",
+                detail="the injected writer has no authoritative native execution surface",
+            )
+
+    @staticmethod
+    def _context(provenance_context: ProvenanceContext | None) -> ProvenanceContext:
+        """The caller's provenance with a mutation ID, generated when absent."""
+        mutation_id = (
+            provenance_context.mutation_id
+            if provenance_context is not None and provenance_context.mutation_id
+            else uuid.uuid4().hex
+        )
+        return replace(
+            provenance_context or ProvenanceContext(), mutation_id=mutation_id
+        )
 
     async def apply_async(
         self,
@@ -120,27 +177,87 @@ class _FalkorDBMutation:
         provenance_context: ProvenanceContext | None = None,
         reconciliation_config: ReconciliationConfig | None = None,
     ) -> MutationResult:
-        mutation_id = (
-            provenance_context.mutation_id
-            if provenance_context is not None and provenance_context.mutation_id
-            else uuid.uuid4().hex
+        # Without a graph handle a write would bypass the guarded single-query
+        # path: no revision check, no version bump, and no durable receipt.
+        self._require_native()
+        context = self._context(provenance_context)
+        mutation_id = context.mutation_id
+        validate_prepared_execution(
+            plan, pot_id=expected_pot_id, mutation_id=mutation_id, provenance=context
         )
-        context = replace(
-            provenance_context or ProvenanceContext(),
-            mutation_id=mutation_id,
+        return await asyncio.to_thread(
+            self._compare_and_apply_sync,
+            plan,
+            expected_pot_id,
+            None,
+            context,
+            reconciliation_config,
         )
-        return await self.execution_registry.execute_async(
+
+    def current_version(self, pot_id: str) -> int:
+        self._require_native()
+        from potpie_context_engine.adapters.outbound.graph.falkordb_atomic import (
+            current_version,
+        )
+
+        return current_version(self.writer._get_graph(pot_id, for_write=False), pot_id)
+
+    async def current_version_async(self, pot_id: str) -> int:
+        return await asyncio.to_thread(self.current_version, pot_id)
+
+    async def compare_and_apply_async(
+        self,
+        plan: MutationBatch,
+        *,
+        expected_pot_id: str,
+        expected_version: int,
+        provenance_context: ProvenanceContext | None = None,
+        reconciliation_config: ReconciliationConfig | None = None,
+    ) -> MutationResult:
+        return await asyncio.to_thread(
+            self.compare_and_apply,
             plan,
             expected_pot_id=expected_pot_id,
-            mutation_id=mutation_id,
-            operation=lambda: apply_mutation_batch(
-                self.writer,
-                deepcopy(plan),
-                expected_pot_id=expected_pot_id,
-                provenance_context=context,
-                definition=self.definition,
-                reconciliation_config=reconciliation_config,
-            ),
+            expected_version=expected_version,
+            provenance_context=provenance_context,
+            reconciliation_config=reconciliation_config,
+        )
+
+    def compare_and_apply(
+        self,
+        plan: MutationBatch,
+        *,
+        expected_pot_id: str,
+        expected_version: int,
+        provenance_context: ProvenanceContext | None = None,
+        reconciliation_config: ReconciliationConfig | None = None,
+    ) -> MutationResult:
+        context = replace(
+            provenance_context or ProvenanceContext(),
+            mutation_id=(provenance_context.mutation_id if provenance_context else None)
+            or uuid.uuid4().hex,
+        )
+        return self._compare_and_apply_sync(
+            plan, expected_pot_id, expected_version, context, reconciliation_config
+        )
+
+    def _compare_and_apply_sync(self, plan, pot_id, expected_version, context, config):
+        self._require_native()
+        from potpie_context_engine.adapters.outbound.graph.falkordb_atomic import (
+            apply_atomic,
+        )
+
+        # With no expected version the write applies at whichever revision it
+        # reads inside its own bracket, and retries there when it loses a race.
+        return apply_atomic(
+            self.writer._get_graph(pot_id),
+            plan,
+            expected_pot_id=pot_id,
+            expected_version=expected_version,
+            provenance_context=context,
+            definition=self.definition,
+            reconciliation_config=config,
+            embedder=getattr(self.writer, "_embedder", None),
         )
 
     def lookup_execution(
@@ -150,18 +267,36 @@ class _FalkorDBMutation:
         expected_pot_id: str,
         mutation_id: str,
     ) -> MutationExecutionLookup:
-        lookup = self.execution_registry.lookup(
+        if not self.atomic_mutations_supported:
+            return MutationExecutionLookup(
+                MutationExecutionState.unsupported.value,
+                mutation_id,
+                mutation_batch_fingerprint(plan),
+                detail="the injected writer has no authoritative durable receipt lookup",
+            )
+        from potpie_context_engine.adapters.outbound.graph.falkordb_atomic import (
+            lookup_execution,
+        )
+
+        return lookup_execution(
+            self.writer._get_graph(expected_pot_id, for_write=False),
             plan,
             expected_pot_id=expected_pot_id,
             mutation_id=mutation_id,
         )
-        if lookup.state != MutationExecutionState.absent.value:
-            return lookup
-        return MutationExecutionLookup(
-            state=MutationExecutionState.unsupported.value,
+
+    async def lookup_execution_async(
+        self,
+        plan: MutationBatch,
+        *,
+        expected_pot_id: str,
+        mutation_id: str,
+    ) -> MutationExecutionLookup:
+        return await asyncio.to_thread(
+            self.lookup_execution,
+            plan,
+            expected_pot_id=expected_pot_id,
             mutation_id=mutation_id,
-            batch_fingerprint=lookup.batch_fingerprint,
-            detail="FalkorDB mutation receipts are not durable across processes",
         )
 
     def apply(
@@ -172,45 +307,121 @@ class _FalkorDBMutation:
         provenance_context: ProvenanceContext | None = None,
         reconciliation_config: ReconciliationConfig | None = None,
     ) -> MutationResult:
-        return _run_sync(
-            self.apply_async(
-                plan,
-                expected_pot_id=expected_pot_id,
-                provenance_context=provenance_context,
-                reconciliation_config=reconciliation_config,
+        if not self.atomic_mutations_supported:
+            return _run_sync(
+                self.apply_async(
+                    plan,
+                    expected_pot_id=expected_pot_id,
+                    provenance_context=provenance_context,
+                    reconciliation_config=reconciliation_config,
+                )
             )
+        # The native write is synchronous already; an event loop and a worker
+        # thread per call would only add time.
+        _refuse_running_loop()
+        context = self._context(provenance_context)
+        validate_prepared_execution(
+            plan,
+            pot_id=expected_pot_id,
+            mutation_id=context.mutation_id,
+            provenance=context,
+        )
+        return self._compare_and_apply_sync(
+            plan, expected_pot_id, None, context, reconciliation_config
         )
 
     def invalidate(
         self, *, pot_id: str, claim_keys: Any, reason: str | None = None
     ) -> int:
-        raise CapabilityNotImplemented(
-            f"graph.{self.profile}.mutation.invalidate",
-            detail=f"claim-key invalidation is not implemented for {self.profile} yet",
-            recommended_next_action="use mutation.apply with InvalidationOp, or implement claim-key Cypher invalidation",
+        if not self.atomic_mutations_supported:
+            raise CapabilityNotImplemented(
+                f"graph.{self.profile}.mutation.invalidate",
+                detail="the injected legacy writer has no atomic mutation surface",
+            )
+        plan = MutationBatch(
+            invalidations=[
+                InvalidationOp(
+                    target_entity_key=None,
+                    target_edge=None,
+                    target_claim_keys=(claim_key,),
+                    reason=reason or "claim invalidated",
+                )
+                for claim_key in claim_keys
+            ]
         )
+        result = self.apply(
+            plan,
+            expected_pot_id=pot_id,
+            provenance_context=ProvenanceContext(
+                mutation_id=uuid.uuid4().hex,
+                source_event_id=f"invalidation:{uuid.uuid4().hex}",
+            ),
+        )
+        return result.mutation_summary.invalidations_applied
 
-    def reset_pot(self, pot_id: str) -> dict[str, Any]:
-        return _run_sync(self.writer.reset_pot(pot_id))
+    def reset_pot(
+        self, pot_id: str, *, mutation_id: str | None = None
+    ) -> dict[str, Any]:
+        if not self.atomic_mutations_supported:
+            return _run_sync(self.writer.reset_pot(pot_id))
+        result = self.apply(
+            MutationBatch(reset_pot=True),
+            expected_pot_id=pot_id,
+            provenance_context=ProvenanceContext(
+                mutation_id=mutation_id or uuid.uuid4().hex
+            ),
+        )
+        if result.execution is None:
+            # A replay of a reset stored before execution metadata existed.
+            raise MutationPersistenceError("reset receipt has no execution metadata")
+        return {
+            "ok": result.ok,
+            **result.administrative_summary,
+            "version": result.execution.version_after,
+            "mutation_id": result.mutation_id,
+            "execution": result.execution.to_dict(),
+        }
+
+    async def reset_pot_async(
+        self, pot_id: str, *, mutation_id: str | None = None
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.reset_pot, pot_id, mutation_id=mutation_id)
 
     def readiness(self, pot_id: str) -> BackendReadiness:
-        ready = bool(getattr(self.writer, "enabled", False))
+        driver = _missing_driver_module(self.settings)
+        ready = bool(getattr(self.writer, "enabled", False)) and driver is None
+        if driver is not None:
+            remedy = (
+                _local_extra_next_action()
+                if driver == "redislite"
+                else "install it with `pip install 'potpie-context-engine[local]'`"
+            )
+            detail = (
+                f"{self.profile} is selected but its driver ({driver!r}) is not "
+                f"installed — {remedy}"
+            )
+        elif ready:
+            detail = (
+                f"{self.profile} claim_query + mutation + semantic + analytics + "
+                "inspection + snapshot wired; atomic revision checks and durable "
+                "mutation receipts supported"
+            )
+        else:
+            detail = (
+                f"{self.profile} backend is not configured or context graph is disabled"
+            )
         return BackendReadiness(
             profile=self.profile,
             ready=ready,
-            detail=(
-                f"{self.profile} claim_query + mutation + semantic + analytics + "
-                "inspection wired; snapshot pending"
-                if ready
-                else f"{self.profile} backend is not configured or context graph is disabled"
-            ),
+            detail=detail,
             capability_ready={
                 "mutation": ready,
+                "atomic_mutation": ready and self.atomic_mutations_supported,
                 "claim_query": ready,
                 "analytics": ready,
                 "semantic": ready,
                 "inspection": ready,
-                "snapshot": False,
+                "snapshot": ready,
             },
         )
 
@@ -226,10 +437,9 @@ class FalkorDBGraphBackend:
     profile_name: str = _PROFILE
     force_mode: str | None = None
     definition: GraphDefinition = DEFAULT_GRAPH_DEFINITION
-    execution_registry: MutationExecutionRegistry = field(
-        default_factory=MutationExecutionRegistry,
-        repr=False,
-    )
+    resource_exists: Any = None
+    # Kept on the backend because ``analytics`` builds a new adapter per access.
+    summary_cache: PotSummaryCache = field(default_factory=PotSummaryCache, repr=False)
     _claim_query: ClaimQueryPort = field(init=False)
     _mutation: _FalkorDBMutation = field(init=False)
     _semantic: ClaimQuerySemanticSearch = field(init=False)
@@ -237,7 +447,9 @@ class FalkorDBGraphBackend:
     def __post_init__(self) -> None:
         if self.force_mode is not None:
             self.settings = _FalkorDBModeSettings(self.settings, self.force_mode)
-        provider = self.graph_provider or FalkorDBGraphProvider(self.settings)
+        provider = self.graph_provider or FalkorDBGraphProvider(
+            self.settings, ensure_indexes=True
+        )
         writer = self.writer or FalkorDBGraphWriter(
             self.settings,
             graph_provider=provider,
@@ -257,7 +469,6 @@ class FalkorDBGraphBackend:
             writer,
             profile=self.profile_name,
             definition=self.definition,
-            execution_registry=self.execution_registry,
         )
         self._semantic = ClaimQuerySemanticSearch(self._claim_query)
 
@@ -269,11 +480,27 @@ class FalkorDBGraphBackend:
     def profile(self) -> str:
         return self.profile_name
 
+    def text_tokens_enabled(self, pot_id: str) -> bool:
+        """Whether the pot's exact-text token index is building or ready, which
+        refuses a reset of the pot."""
+        from potpie_context_engine.adapters.outbound.graph.falkordb_text_tokens import (
+            text_tokens_state,
+        )
+
+        return text_tokens_state(self.graph_provider(pot_id), pot_id) is not None
+
     @property
-    def graph_writer(self) -> GraphWriterPort:
-        """Compatibility alias for old ingestion paths that seed via writer."""
-        assert self.writer is not None
-        return self.writer
+    def journal(self):
+        from potpie_context_engine.adapters.outbound.graph.falkordb_journal import (
+            FalkorJournal,
+        )
+
+        return FalkorJournal(
+            self.graph_provider,
+            self.definition,
+            profile=self.profile_name,
+            resource_exists=self.resource_exists,
+        )
 
     @property
     def claim_query(self) -> ClaimQueryPort:
@@ -299,18 +526,25 @@ class FalkorDBGraphBackend:
     @property
     def analytics(self) -> FalkorDBAnalytics:
         assert self.graph_provider is not None
+        from potpie_context_engine.adapters.outbound.graph.falkordb_repair import (
+            FalkorDBRepair,
+        )
+
         return FalkorDBAnalytics(
             graph_provider=self.graph_provider,
-            fallback=ClaimQueryAnalytics(
-                self._claim_query,
-                entity_summary_repair=self._repair_entity_summaries,
-                entity_label_repair=self._repair_entity_labels,
+            fallback=FalkorDBRepair(
+                self._claim_query, self.graph_provider, self.mutation, self.definition
             ),
+            cache=self.summary_cache,
         )
 
     @property
-    def snapshot(self) -> UnimplementedSnapshot:
-        return UnimplementedSnapshot(self.profile_name)
+    def snapshot(self) -> Any:
+        from potpie_context_engine.adapters.outbound.graph.falkordb_snapshot import (
+            FalkorDBSnapshot,
+        )
+
+        return FalkorDBSnapshot(self.graph_provider, self.mutation)
 
     def capabilities(self) -> BackendCapabilities:
         return BackendCapabilities(
@@ -320,32 +554,29 @@ class FalkorDBGraphBackend:
             analytics=True,
             semantic=True,
             inspection=True,
-            snapshot=False,
+            snapshot=True,
         )
 
     def bind_definition(self, definition: GraphDefinition) -> FalkorDBGraphBackend:
         return replace(self, definition=definition)
 
-    def provision(self, plan: SetupPlan) -> StepResult:
+    def provision(self) -> BackendProvisionResult:
         if not self.enabled:
-            return StepResult(
-                step="backend.provision",
-                state=FAILED,
+            return BackendProvisionResult(
+                ok=False,
                 detail=f"{self.profile_name} backend is not configured or context graph is disabled",
                 metadata={"profile": self.profile_name},
             )
         try:
-            ok = bool(_run_sync(self.graph_writer.ensure_indexes()))
+            ok = bool(_run_sync(self.writer.ensure_indexes()))
         except Exception as exc:  # noqa: BLE001
-            return StepResult(
-                step="backend.provision",
-                state=FAILED,
+            return BackendProvisionResult(
+                ok=False,
                 detail=str(exc),
                 metadata={"profile": self.profile_name},
             )
-        return StepResult(
-            step="backend.provision",
-            state=DONE if ok else FAILED,
+        return BackendProvisionResult(
+            ok=ok,
             detail=(
                 f"{self.profile_name} backend ready"
                 if ok
@@ -353,83 +584,6 @@ class FalkorDBGraphBackend:
             ),
             metadata={"profile": self.profile_name},
         )
-
-    def _repair_entity_summaries(self, pot_id: str) -> int:
-        graph = self.graph_provider()
-        rows = _records_from_result(
-            graph.query(
-                ENTITY_SUMMARY_SCAN_CYPHER,
-                params={"gid": pot_id, "limit": ENTITY_SUMMARY_REPAIR_LIMIT},
-            )
-        )
-        repaired = 0
-        for row in rows:
-            key = str(row.get("key") or "").strip()
-            if not key:
-                continue
-            raw_props = row.get("props")
-            fixed = repaired_entity_properties(
-                key, raw_props if isinstance(raw_props, Mapping) else {}
-            )
-            if fixed is None:
-                continue
-            result = graph.query(
-                ENTITY_SUMMARY_UPDATE_CYPHER,
-                params={"gid": pot_id, "key": key, "props": fixed},
-            )
-            records = _records_from_result(result)
-            if not records:
-                repaired += 1
-                continue
-            repaired += int(records[0].get("cnt") or 0)
-        return repaired
-
-    def _repair_entity_labels(self, pot_id: str) -> int:
-        graph = self.graph_provider()
-        repaired = 0
-        after = ""
-        while True:
-            rows = _records_from_result(
-                graph.query(
-                    ENTITY_LABEL_SCAN_CYPHER,
-                    params={
-                        "gid": pot_id,
-                        "after": after,
-                        "limit": ENTITY_LABEL_REPAIR_LIMIT,
-                    },
-                )
-            )
-            if not rows:
-                break
-            for row in rows:
-                key = str(row.get("key") or "").strip()
-                labels = tuple(row.get("labels") or ())
-                fixed = repaired_entity_labels(
-                    key,
-                    labels,
-                    entity_types=self.definition.entity_types,
-                )
-                if not key or fixed is None:
-                    continue
-                remove, add = canonical_label_changes(
-                    labels,
-                    fixed,
-                    entity_types=self.definition.entity_types,
-                )
-                clauses = [*(f"REMOVE e:{label}" for label in remove)]
-                clauses.extend(f"SET e:{label}" for label in add)
-                if not clauses:
-                    continue
-                result = graph.query(
-                    "MATCH (e:Entity {group_id: $gid, entity_key: $key}) "
-                    + " ".join(clauses)
-                    + " RETURN count(e) AS cnt",
-                    params={"gid": pot_id, "key": key},
-                )
-                records = _records_from_result(result)
-                repaired += int(records[0].get("cnt") or 0) if records else 1
-            after = str(rows[-1].get("key") or "")
-        return repaired
 
 
 class FalkorDBLiteGraphBackend(FalkorDBGraphBackend):

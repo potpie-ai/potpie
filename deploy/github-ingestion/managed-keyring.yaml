@@ -1,0 +1,28 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Retain the hosted ledger payload keyring and grant reads to its three consumers.
+Parameters:
+  SecretName: {Type: String}
+  ApiRoleName: {Type: String}
+  DispatcherRoleName: {Type: String}
+  MigrationRoleName: {Type: String, Description: Execution role if ECS injects the keyring as a secret.}
+Resources:
+  LedgerPayloadKeys:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Ref SecretName
+      Description: Versioned AES-256-GCM keys for hosted ledger records
+  ReadPayloadKeys:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-read-payload-keyring'
+      Roles: [!Ref ApiRoleName, !Ref DispatcherRoleName, !Ref MigrationRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: 'secretsmanager:GetSecretValue'
+            Resource: !Ref LedgerPayloadKeys
+Outputs:
+  PayloadKeyringArn: {Value: !Ref LedgerPayloadKeys}

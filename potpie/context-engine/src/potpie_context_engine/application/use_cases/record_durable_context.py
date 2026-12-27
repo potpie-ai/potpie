@@ -13,12 +13,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Mapping
 
-from potpie_context_core.actor import Actor
-from potpie_context_core.agent_context_port import (
+from potpie_context_engine.core.actor import Actor
+from potpie_context_engine.core.agent_context_port import (
     build_context_record_source_id,
     normalize_record_type,
 )
-from potpie_context_core.context_records import (
+from potpie_context_engine.core.context_records import (
     has_structured_schema,
     record_to_dict,
     validate_record_payload,
@@ -85,6 +85,7 @@ def record_durable_context(
         scope=scope_payload,
         source_refs=source_refs,
         idempotency_key=idempotency_key,
+        details=dict(record.details),
     )
     req = IngestionSubmissionRequest(
         pot_id=pot_id,

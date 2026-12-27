@@ -1,0 +1,270 @@
+"""ResourceIndexPort capability conformance.
+
+Every index profile satisfies the same contract, and the suite gates each
+assertion on the capability the profile *declares* — so ``none`` passes by
+honestly answering nothing and ``qdrant_hybrid`` passes by actually retrieving.
+New profiles drop into ``RUNNABLE_PROFILES``.
+
+The suite deliberately runs ``qdrant_hybrid`` twice: once as configured, and
+once with the embedder switched off. The second run is the labeled-degradation
+case, which is the one that regresses silently — a hybrid profile that quietly
+becomes lexical looks identical from the outside until recall is measured.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import replace
+
+import pytest
+
+from potpie_context_engine.adapters.outbound.resources.index import (
+    KNOWN_PROFILES,
+    build_resource_index,
+    default_resource_index_profile,
+)
+from potpie_context_engine.core.ports.resource_index import (
+    MATCH_MODE_DISABLED,
+    ResourceIndexError,
+)
+from potpie_context_engine.core.ports.resource_store import format_resource_id
+from potpie_context_engine.testing.conformance import (
+    build_conformance_document,
+    run_resource_index_conformance,
+)
+
+RUNNABLE_PROFILES = ["qdrant_hybrid", "sqlite_fts", "none"]
+
+
+@pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
+def test_resource_index_conformance(profile, tmp_path):
+    def create_index():
+        index = build_resource_index(profile, home=tmp_path / profile)
+        if profile in {"qdrant_hybrid"} and os.getenv("POTPIE_REQUIRE_QDRANT") == "1":
+            assert index.capabilities().semantic, index.status().detail
+        return index
+
+    run_resource_index_conformance(create_index)
+
+
+def test_hybrid_without_an_embedder_degrades_in_a_labeled_way(tmp_path):
+    """No embedder must mean "lexical, and here is why" — never silent hybrid."""
+    # Constructed directly: ``build_resource_index`` fills in the bundled
+    # embedder when none is passed, which is the right default and the wrong
+    # thing for this test.
+    from potpie_context_engine.adapters.outbound.resources.index.qdrant_hybrid import (
+        QdrantHybridResourceIndex,
+    )
+
+    index = QdrantHybridResourceIndex(home=tmp_path, embedder=None)
+    caps = index.capabilities()
+    assert caps.lexical is True
+    assert caps.semantic is False and caps.hybrid is False
+    assert caps.match_mode() == "lexical"
+
+    manifest, chunks = build_conformance_document()
+    report = index.index_document(pot_id="p", manifest=manifest, chunks=chunks)
+    # Nothing is pending, because nothing will ever embed it. Reporting a
+    # backlog here would send a caller to wait on a drain that cannot run.
+    assert report.pending_embeddings == 0
+
+    found = index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED", limit=5)
+    assert found.hits and found.match_mode == "lexical"
+    assert all(hit.similarity is None for hit in found.hits)
+
+    drained = index.drain()
+    # A successful cleanup-only pass is not an error. Availability diagnostics
+    # belong to status; the worker uses drain.detail to back off failed work.
+    assert drained.embedded == 0 and drained.remaining == 0
+
+    status = index.status(pot_id="p")
+    assert status.ready is True
+    assert "embedder" in (status.detail or "")
+
+
+def test_lexical_search_keeps_revision_when_a_writer_reimports(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+        SqliteFtsResourceIndex,
+    )
+
+    reader = SqliteFtsResourceIndex(home=tmp_path)
+    writer = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(pot_id="p")
+    original = tuple(
+        replace(
+            chunk,
+            resource_id=format_resource_id(
+                chunk.doc, chunk.section, chunk.seq, revision=1
+            ),
+        )
+        for chunk in chunks
+    )
+    writer.index_document(pot_id="p", manifest=manifest, chunks=original)
+    lexical = SqliteFtsResourceIndex._lexical_arm
+
+    def replace_after_ranking(index, conn, **kwargs):
+        ranked = lexical(index, conn, **kwargs)
+        assert ranked
+        body = "Updated operating guidance"
+        replacement = tuple(
+            replace(
+                chunk,
+                resource_id=format_resource_id(
+                    chunk.doc, chunk.section, chunk.seq, revision=2
+                ),
+                text=body,
+                chars=len(body),
+                revision=2,
+            )
+            for chunk in original
+        )
+        writer.index_document(
+            pot_id="p", manifest=replace(manifest, revision=2), chunks=replacement
+        )
+        return ranked
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "_lexical_arm", replace_after_ranking)
+            result = reader.search(pot_id="p", query="ERR_QUOTA_EXCEEDED")
+            assert len(result.hits) == 1
+            assert result.hits[0].revision == 1
+            assert result.hits[0].resource_id.endswith("@rev1")
+            assert "ERR_QUOTA_EXCEEDED" in result.hits[0].snippet
+        assert not reader.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits
+        assert (
+            reader.search(pot_id="p", query="operating guidance").hits[0].revision == 2
+        )
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_none_profile_never_raises(tmp_path):
+    """The disabled profile answers every method rather than failing a read."""
+    index = build_resource_index("none", home=tmp_path)
+    manifest, chunks = build_conformance_document()
+
+    assert (
+        index.index_document(pot_id="p", manifest=manifest, chunks=chunks).chunks == 0
+    )
+    result = index.search(pot_id="p", query="anything", limit=5)
+    assert result.hits == () and result.match_mode == MATCH_MODE_DISABLED
+    assert index.drop_document(pot_id="p", slug="q3-review") is False
+    assert index.purge_pot("p") is False
+    assert index.drain().embedded == 0
+    assert index.status().ready is False
+
+
+def test_delayed_index_write_cannot_replace_a_newer_revision(tmp_path):
+    from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+        SqliteFtsResourceIndex,
+    )
+
+    earlier = SqliteFtsResourceIndex(home=tmp_path)
+    later = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(pot_id="p")
+    body = "replacementmarker"
+    replacement = tuple(
+        replace(chunk, revision=2, text=body, chars=len(body)) for chunk in chunks
+    )
+    try:
+        later.index_document(
+            pot_id="p", manifest=replace(manifest, revision=2), chunks=replacement
+        )
+        skipped = earlier.index_document(pot_id="p", manifest=manifest, chunks=chunks)
+        assert skipped.detail == "newer revision 2 is already indexed"
+        assert not later.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits
+        assert {hit.revision for hit in later.search(pot_id="p", query=body).hits} == {
+            2
+        }
+    finally:
+        earlier.close()
+        later.close()
+
+
+def test_rebuild_repairs_search_after_restoring_an_older_snapshot(
+    tmp_path, monkeypatch
+):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.core.ports.resource_store import ResourceStoreError
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a","chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "originalmarker",
+    }
+
+    def fail_index_cleanup(*_args, **_kwargs):
+        raise OSError("index cleanup failed")
+
+    try:
+        facade.import_dir(pot_id="p", slug="guide", files=files)
+        snapshot = store.export_snapshot(pot_id="p")
+        replacement = {**files, "body/0000.txt": "replacementmarker"}
+        second = facade.import_dir(pot_id="p", slug="guide", files=replacement)
+        stale_hit = index.search(pot_id="p", query="replacementmarker").hits[0]
+        stale_chunk = store.get(pot_id="p", resource_id=stale_hit.resource_id)
+        assert stale_hit.revision == second.manifest.revision == 2
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "drop_document", fail_index_cleanup)
+            assert facade.delete(pot_id="p", slug="guide").removed
+        with store.restore_snapshot(pot_id="p", payload=snapshot):
+            pass
+        assert store.current_manifest(pot_id="p", slug="guide").revision == 1
+        with pytest.raises(ResourceStoreError) as exc:
+            store.get(pot_id="p", resource_id=stale_hit.resource_id)
+        assert exc.value.code == "resource_not_found"
+        assert index.search(pot_id="p", query="replacementmarker").hits
+
+        [rebuilt] = facade.index_rebuild(pot_id="p", doc="guide")
+        assert rebuilt.chunks == 1
+        assert not index.search(pot_id="p", query="replacementmarker").hits
+        repaired = index.search(pot_id="p", query="originalmarker").hits[0]
+        assert repaired.revision == 1
+        assert (
+            store.get(pot_id="p", resource_id=repaired.resource_id).text
+            == "originalmarker"
+        )
+
+        # A write that already read revision 2 before deletion must not put it
+        # back after the explicit repair, even though its revision is higher.
+        for rebuild in (False, True):
+            delayed = facade._write_index_document(
+                pot_id="p",
+                manifest=second.manifest,
+                chunks=(stale_chunk,),
+                rebuild=rebuild,
+            )
+            assert delayed.detail == "stored revision changed before indexing"
+        assert not index.search(pot_id="p", query="replacementmarker").hits
+        assert index.search(pot_id="p", query="originalmarker").hits[0] == repaired
+    finally:
+        index.close()
+
+
+def test_unknown_profile_is_refused_not_defaulted():
+    """A typo must fail loudly; silently working search would hide the setting."""
+    with pytest.raises(ResourceIndexError) as excinfo:
+        build_resource_index("sqlite_fts5")
+    assert excinfo.value.code == "resource_index_profile_unknown"
+    assert "sqlite_fts" in (excinfo.value.detail or "")
+
+
+def test_profile_selection_prefers_env_then_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("CONTEXT_ENGINE_RESOURCE_INDEX", "sqlite_fts")
+    assert default_resource_index_profile() == "sqlite_fts"
+    # A blank value falls through rather than selecting an empty profile —
+    # the same rule ``default_backend_profile`` applies.
+    monkeypatch.setenv("CONTEXT_ENGINE_RESOURCE_INDEX", "   ")
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    assert default_resource_index_profile() in KNOWN_PROFILES

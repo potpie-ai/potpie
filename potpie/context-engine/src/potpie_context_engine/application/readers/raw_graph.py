@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
     ReadRequest,
     ReadResponse,
     claim_candidate_key,
@@ -26,7 +27,7 @@ from potpie_context_engine.application.readers._common import (
     dedupe_claim_rows,
     rank_candidates,
 )
-from potpie_context_core.ports.claim_query import (
+from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
     ClaimRow,
@@ -58,6 +59,8 @@ class RawGraphReader:
                 payload=_payload_from_row(row),
                 strength=row.evidence_strength,
                 valid_at=row.valid_at,
+                invalid_at=claim_ended_at(row),
+                confidence=row.confidence,
                 # No scoping for a raw dump — every edge is equally "in scope".
                 scope_overlap=0.5,
                 corroboration_count=claim_corroboration(row),
@@ -71,7 +74,11 @@ class RawGraphReader:
             coverage_status=coverage_status_from_count(
                 found=len(ranked), requested=req.max_items
             ),
-            meta={"candidate_pool": len(rows)},
+            meta={
+                "ranking_omitted": max(0, len(candidates) - len(ranked)),
+                "candidate_pool_unit": "claims",
+                "candidate_pool": len(rows),
+            },
         )
 
 

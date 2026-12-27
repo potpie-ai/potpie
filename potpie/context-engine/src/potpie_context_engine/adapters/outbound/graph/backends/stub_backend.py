@@ -6,7 +6,7 @@ returns the structured not-implemented contract instead of crashing on an
 unknown name. This backend composes the six fail-closed capability stubs and a
 ``provision`` that raises ``CapabilityNotImplemented`` — the profile owner swaps
 in a real backend behind the same ``GraphBackend`` interface (see the embedded /
-neo4j backends for the shape).
+falkordb backends for the shape).
 """
 
 from __future__ import annotations
@@ -21,10 +21,10 @@ from potpie_context_engine.adapters.outbound.graph.backends._unimplemented impor
     UnimplementedSemantic,
     UnimplementedSnapshot,
 )
-from potpie_context_core.definition import GraphDefinition
-from potpie_context_core.errors import CapabilityNotImplemented
-from potpie_context_core.lifecycle import SetupPlan, StepResult
-from potpie_context_core.ports.graph.backend import BackendCapabilities
+from potpie_context_engine.core.definition import GraphDefinition
+from potpie_context_engine.core.errors import CapabilityNotImplemented
+from potpie_context_engine.core.ports.graph.backend import BackendCapabilities
+from potpie_context_engine.domain.ports.provisioning import BackendProvisionResult
 
 
 @dataclass(slots=True)
@@ -40,7 +40,7 @@ class StubGraphBackend:
     @property
     def enabled(self) -> bool:
         # Not provisioned — nothing to enable yet. (Not part of the Protocol;
-        # mirrors Neo4jGraphBackend.enabled for callers that probe it.)
+        # mirrors FalkorDBGraphBackend.enabled for callers that probe it.)
         return False
 
     @property
@@ -74,7 +74,7 @@ class StubGraphBackend:
         del definition
         return self
 
-    def provision(self, plan: SetupPlan) -> StepResult:
+    def provision(self) -> BackendProvisionResult:
         raise CapabilityNotImplemented(
             f"graph.{self._profile}.provision",
             detail=f"the '{self._profile}' backend profile is registered but not implemented",

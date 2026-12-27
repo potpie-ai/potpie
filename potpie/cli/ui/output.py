@@ -48,9 +48,6 @@ def configure_cli_logging(verbose: bool) -> None:
         "yes",
     )
     noisy = verbose or env_verbose
-    level = logging.DEBUG if noisy else logging.ERROR
-    for name in ("neo4j", "neo4j.io", "neo4j.notifications"):
-        logging.getLogger(name).setLevel(level)
     # httpx logs every request at INFO; keep CLI auth/read output clean.
     http_level = logging.DEBUG if noisy else logging.WARNING
     for name in ("httpx", "httpcore"):
@@ -58,6 +55,16 @@ def configure_cli_logging(verbose: bool) -> None:
     llm_level = logging.INFO if verbose else logging.WARNING
     for name in ("urllib3", "openai", "LiteLLM", "litellm"):
         logging.getLogger(name).setLevel(llm_level)
+    # Failed operations log their traceback for the daemon log. In-process the
+    # CLI already prints the typed error, and the traceback would corrupt
+    # --json output on stderr.
+    dispatch_level = logging.DEBUG if verbose else logging.CRITICAL
+    for name in (
+        "potpie.runtime.clients",
+        "potpie.runtime.endpoint",
+        "potpie.runtime.local_engine",
+    ):
+        logging.getLogger(name).setLevel(dispatch_level)
 
 
 @dataclass
@@ -65,7 +72,6 @@ class DoctorSnapshot:
     """Structured data for `doctor` command."""
 
     context_graph_enabled: bool
-    neo4j_effective_set: bool
     pot_maps_set: bool
     active_pot_id: str | None
     potpie_api_key_env: bool
@@ -99,7 +105,7 @@ def emit_error(
 ) -> None:
     """Emit a structured error.
 
-    JSON mode mirrors the host-routed error contract (``commands/_common.fail``):
+    JSON mode mirrors the shared CLI error contract (``commands/_common.fail``):
     ``{code, message, detail, recommended_next_action}`` — one schema across the
     whole CLI. Human mode keeps the rich title/message/hint rendering used by the
     interactive auth flows.
@@ -133,7 +139,6 @@ def print_doctor_report(data: DoctorSnapshot, *, as_json: bool) -> None:
     if as_json:
         payload = {
             "context_graph_enabled": data.context_graph_enabled,
-            "neo4j_effective_set": data.neo4j_effective_set,
             "pot_maps_set": data.pot_maps_set,
             "active_pot_id": data.active_pot_id,
             "potpie_api_key_env": data.potpie_api_key_env,
@@ -153,10 +158,6 @@ def print_doctor_report(data: DoctorSnapshot, *, as_json: bool) -> None:
 
     ctx_rows: list[tuple[str, str]] = [
         ("CONTEXT_GRAPH_ENABLED", str(data.context_graph_enabled)),
-        (
-            "Neo4j URI (local)",
-            "set" if data.neo4j_effective_set else "(missing)",
-        ),
     ]
     if data.potpie_health_ok is not None:
         ctx_rows.append(
@@ -176,7 +177,7 @@ def print_doctor_report(data: DoctorSnapshot, *, as_json: bool) -> None:
         )
     _out.print(
         key_value_panel(
-            "Context graph (CLI uses Potpie /api/v2/context; Neo4j local optional)",
+            "Context graph (CLI uses Potpie /api/v2/context)",
             ctx_rows,
         )
     )
@@ -224,7 +225,6 @@ def print_unified_status_report(
         payload: dict[str, Any] = {
             "doctor": {
                 "context_graph_enabled": data.context_graph_enabled,
-                "neo4j_effective_set": data.neo4j_effective_set,
                 "pot_maps_set": data.pot_maps_set,
                 "active_pot_id": data.active_pot_id,
                 "potpie_api_key_env": data.potpie_api_key_env,
@@ -408,8 +408,8 @@ def print_ingest_result(out: dict[str, Any], *, as_json: bool) -> None:
             else:
                 _err.print(f"  [{UI_MUTED_STYLE}]{escape(str(row))}[/{UI_MUTED_STYLE}]")
         _err.print(
-            f"[{UI_MUTED_STYLE}]Hint: widen ontology (see docs/context-graph/graph.md) "
-            f"or rephrase the input.[/{UI_MUTED_STYLE}]"
+            f"[{UI_MUTED_STYLE}]Hint: check accepted entity types and predicates "
+            f"with 'potpie graph catalog', or rephrase the input.[/{UI_MUTED_STYLE}]"
         )
         return
     if status == "queued":

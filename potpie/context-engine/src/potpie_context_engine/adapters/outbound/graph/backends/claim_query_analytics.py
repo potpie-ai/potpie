@@ -1,12 +1,13 @@
 """Analytics computed from the canonical ``ClaimQueryPort`` alone.
 
 ``counts``/``freshness``/``quality`` are derivable from the claim rows, so any
-backend with a real ``claim_query`` (in_memory, embedded, neo4j) gets a working
-analytics projection without a backend-specific rebuild. ``repair`` is usually a
-no-op because these projections are computed on read, but writable backends can
-inject a narrow entity-summary repair callback.
+backend with a real ``claim_query`` (such as in_memory and embedded) gets a working
+analytics projection without a backend-specific rebuild. ``repair`` rebuilds
+little because these projections are computed on read: writable backends inject
+narrow entity-summary / entity-label repair callbacks, and the document-key
+audit is detect-only and needs nothing beyond the claim scan.
 
-This keeps ``graph status`` / ``data_plane_status`` honest on the neo4j profile
+This keeps ``graph status`` / ``data_plane_status`` honest on those profiles
 while the richer native projections (vector semantic, cypher inspection,
 portable snapshot) remain backend-specific TODOs.
 """
@@ -25,12 +26,12 @@ from potpie_context_engine.adapters.outbound.graph.entity_label_repair import (
     ENTITY_LABEL_TARGET,
     wants_entity_label_repair,
 )
-from potpie_context_core.ports.claim_query import (
+from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
     ClaimRow,
 )
-from potpie_context_core.ports.graph.analytics import RepairReport
+from potpie_context_engine.core.ports.graph.analytics import RepairFinding, RepairReport
 
 # Pull a generous page; analytics over a single pot's claim set. Backends that
 # need true streaming aggregation can override this adapter.
@@ -85,28 +86,30 @@ class ClaimQueryAnalytics:
         rows = self._rows(pot_id)
         return {
             "status": "ok" if rows else "empty",
-            "open_conflicts": 0,
             "claim_count": len(rows),
         }
 
     def repair(self, pot_id: str, *, targets: Sequence[str] = ()) -> RepairReport:
         repaired: dict[str, int] = {}
+        findings: list[RepairFinding] = []
         if self.entity_summary_repair is not None and wants_entity_summary_repair(
             targets
         ):
             repaired[ENTITY_SUMMARY_TARGET] = self.entity_summary_repair(pot_id)
         if self.entity_label_repair is not None and wants_entity_label_repair(targets):
             repaired[ENTITY_LABEL_TARGET] = self.entity_label_repair(pot_id)
-        if repaired:
-            detail = ", ".join(
-                f"repaired {count} {target.replace('_', ' ')}"
-                for target, count in repaired.items()
-            )
+        parts = [
+            f"repaired {count} {target.replace('_', ' ')}"
+            for target, count in repaired.items()
+        ]
+        parts.extend(finding.detail for finding in findings if finding.detail)
+        if parts:
             return RepairReport(
                 pot_id=pot_id,
                 targets=tuple(targets),
                 repaired=repaired,
-                detail=detail,
+                detail=", ".join(parts),
+                findings=tuple(findings),
             )
         return RepairReport(
             pot_id=pot_id,

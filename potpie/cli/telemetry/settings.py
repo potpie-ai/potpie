@@ -4,11 +4,11 @@ from dataclasses import dataclass, replace
 from typing import ClassVar, Literal
 
 from potpie.cli.telemetry.preferences import telemetry_enabled_by_preference
-from potpie_context_engine.bootstrap.runtime_settings import (
+from potpie.runtime.settings import (
     RuntimeSettings,
     load_runtime_settings,
 )
-from potpie_context_engine.bootstrap.sentry_settings import (
+from potpie.runtime.sentry_settings import (
     SentrySettings,
     default_cli_release,
     sentry_settings_from_runtime,
@@ -95,11 +95,7 @@ def _product_analytics_settings_from_runtime(
     settings: RuntimeSettings,
 ) -> ProductAnalyticsSettings:
     return ProductAnalyticsSettings(
-        enabled=(
-            settings.posthog_api_key is not None
-            and settings.product_analytics_enabled
-            and not settings.telemetry_disabled
-        ),
+        enabled=settings.product_analytics_on,
         api_key=settings.posthog_api_key,
         host=settings.posthog_host,
     )

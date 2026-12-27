@@ -14,8 +14,6 @@ venv/
 !potpie/context-engine/benchmarks/data/**/*.json
 !potpie/context-engine/tests/data/**/*.json
 !potpie/context-engine/tests/fixtures/**/*.json
-# Vendored Daytona local-dev stack (config bound into the compose containers)
-!potpie/sandbox/daytona/**/*.json
 # Potpie CLI setup-wizard logo (generated asset, must ship in the package)
 !potpie/context-engine/adapters/inbound/cli/ui/assets/potpie-logo-static.json
 .momentum
@@ -42,6 +40,7 @@ celerybeat.pid
 
 # dependencies
 /node_modules
+tests/docs/node_modules
 /.pnp
 .pnp.js
 .yarn/install-state.gz
@@ -79,12 +78,15 @@ yarn-error.log*
 next-env.d.ts
 
 certificates
-package-lock.json
 
 .next
 .vscode/
 .claude/
 .cursor/
+# TLC jar and scratch metadata downloaded or written by scripts/check-graph-write.sh
+spec/graph-write/.tools/
+spec/graph-write/states/
+spec/graph-write/*_TTrace_*
 .taskmaster/
 thoughts/
 .codex/

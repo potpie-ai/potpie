@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from potpie_context_core.ports.claim_query import (
+from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
     ClaimRow,
@@ -16,6 +16,11 @@ class ClaimQuerySemanticSearch:
     """Route explicit semantic search through ``ClaimQueryFilter.fact_query``."""
 
     claim_query: ClaimQueryPort
+
+    @property
+    def hides_in_query(self) -> bool:
+        """Searches hide in the query whenever the claim port does."""
+        return bool(getattr(self.claim_query, "hides_in_query", False))
 
     def search(
         self,

@@ -4,17 +4,32 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from typing import Any
 
-from potpie_context_core.ports.claim_query import ClaimRow
+from potpie_context_engine.application.search_identity import (
+    mentioned_identities,
+    payload_identity_matches,
+)
+from potpie_context_engine.core.repository_identity import github_scope_name
+from potpie_context_engine.core.ports.claim_query import ClaimRow
+from potpie_context_engine.core.ports.resource_store import RESOURCE_URI_PREFIX
+from potpie_context_engine.core.search_profile import search_span
+from potpie_context_engine.core.source_references import evidence_review_fields
 from potpie_context_engine.domain.ranking import (
     Candidate,
     RankedItem,
     RankingService,
     TaskContext,
 )
+
+
+# Resource-store section claims live under the knowledge subgraph. Non-docs
+# readers exclude it so a document corpus cannot crowd ANN recall for project
+# memory (resources P9). DocsReader does not use this — that is its home.
+KNOWLEDGE_SUBGRAPH = "knowledge"
+EXCLUDE_KNOWLEDGE_SUBGRAPH: tuple[str, ...] = (KNOWLEDGE_SUBGRAPH,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,14 +44,17 @@ class ReadRequest:
     since: datetime | None = None
     until: datetime | None = None
     max_items: int = 12
+    detail: str = "compact"
     freshness_preference: str = "balanced"
     include_invalidated: bool = False
     source_refs: tuple[str, ...] = ()
-    query_threshold: float = 0.70
+    query_threshold: float | None = None
     # Traverse-axis controls (Query Surface). Only the neighborhood reader uses
     # these; other readers ignore them.
     depth: int | None = None
     direction: str | None = None  # "out" | "in" | "both"
+    # Local checkouts the ``code`` family may read, chosen by the host.
+    code_roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +74,8 @@ def make_task_context(req: ReadRequest) -> TaskContext:
         intent=req.intent,
         freshness_preference=req.freshness_preference,
         now=req.as_of,
+        # Carrying the query selects the ranker's relevance-led weight profile.
+        query=req.query,
     )
 
 
@@ -83,7 +103,22 @@ def rank_candidates(
     *, service: RankingService, candidates: Iterable[Candidate], req: ReadRequest
 ) -> list[RankedItem]:
     ctx = make_task_context(req)
-    ranked = service.rank(candidates, ctx)
+    with search_span("rank"):
+        ranked = service.rank(candidates, ctx)
+    named = mentioned_identities(req.query)
+    if named:
+        # Keep records the query names (ENG-123 in a sentence) ahead of the
+        # cut below; sorting is stable, so everything else keeps its order.
+        ranked.sort(
+            key=lambda item: (
+                not any(
+                    payload_identity_matches(
+                        identity, item.candidate.payload, item.candidate.candidate_key
+                    )
+                    for identity in named
+                )
+            )
+        )
     if req.max_items > 0:
         ranked = ranked[: req.max_items]
     return ranked
@@ -106,6 +141,23 @@ def dedupe_claim_rows(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
     return out
 
 
+def _source_identity(ref: str) -> str:
+    ref = ref.strip()
+    if ref.startswith(RESOURCE_URI_PREFIX):
+        return RESOURCE_URI_PREFIX + ref[len(RESOURCE_URI_PREFIX) :].split("/", 1)[0]
+    return ref
+
+
+def claim_ended_at(row: ClaimRow) -> datetime | None:
+    """When the claim stopped being current: invalidated or expired, earliest."""
+    ends = [end for end in (row.invalid_at, row.valid_until) if end is not None]
+    if not ends:
+        return None
+    return min(
+        ends, key=lambda end: end if end.tzinfo else end.replace(tzinfo=timezone.utc)
+    )
+
+
 def _claim_row_dedupe_key(row: ClaimRow) -> tuple[Any, ...]:
     if row.claim_key:
         return ("claim", row.claim_key)
@@ -122,10 +174,19 @@ def _claim_row_dedupe_key(row: ClaimRow) -> tuple[Any, ...]:
 
 
 def claim_corroboration(row: ClaimRow) -> int:
+    """How many distinct sources back this claim (at least one).
+
+    Chunks of one imported document (``potpie://res/<doc>/...``) count as one
+    source: they are parts of the same document, not independent witnesses.
+    """
+    refs = {
+        _source_identity(ref)
+        for ref in (*row.source_refs, row.source_ref)
+        if isinstance(ref, str) and ref.strip()
+    }
     count = row.properties.get("corroboration_count")
-    if isinstance(count, int) and count > 0:
-        return count
-    return 1
+    stored = count if isinstance(count, int) and not isinstance(count, bool) else 0
+    return max(len(refs), stored, 1)
 
 
 def claim_semantic_similarity(row: ClaimRow) -> float | None:
@@ -178,6 +239,7 @@ def claim_payload(
     }
     if extra:
         payload.update(extra)
+    payload.update(evidence_review_fields(row.properties))
     return payload
 
 
@@ -224,7 +286,22 @@ def row_in_anchor_set(row: ClaimRow, anchor_keys: Iterable[str]) -> bool:
 
 
 _PATH_SCOPE_KEYS = ("file_path", "path")
+# The graph-read default for an explicit ``--query`` when the caller names no
+# threshold. It is a filter knob, not a calibrated relevance: claim similarity
+# comes from the backend's embedder, whose scale is that model's own, so a
+# caller who knows their embedder passes ``--query-threshold``. Calibrated
+# relevance (bands, blending) is gated on
+# ``core.ports.resource_index.CALIBRATED_EMBEDDING_MODELS`` instead.
 QUERY_SIMILARITY_THRESHOLD = 0.70
+
+# Keep a row only while it scores at least this fraction of the pool's best
+# match. 0.5 was chosen against the measured corpus: it keeps every hit an
+# adversarial verifier judged correct, and drops the flat tail that made a
+# 12-hit result set span 0.02 of final score. Being relative to the pool's own
+# best, it holds whatever scale the embedder produces.
+RELEVANCE_FLOOR_FRACTION = 0.5
+# Absolute floor for a pool where nothing matched at all.
+RELEVANCE_FLOOR_MINIMUM = 0.05
 
 
 def graph_read_scope(scope: Mapping[str, Any]) -> dict[str, str]:
@@ -254,6 +331,16 @@ def graph_read_scope(scope: Mapping[str, Any]) -> dict[str, str]:
 def scope_ref_matches(row: ClaimRow, scope: Mapping[str, str], key: str) -> bool:
     """Whether either endpoint of a claim row matches one requested scope key."""
     if key == "repo":
+        # URL-style scopes from older clients still identify a canonical GitHub PR exactly.
+        github = github_scope_name(scope["repo"])
+        if github and any(
+            re.fullmatch(
+                r"activity:github:pr:" + re.escape(github) + r":[0-9]+",
+                endpoint.lower(),
+            )
+            for endpoint in _endpoints(row)
+        ):
+            return True
         return any(
             _repo_key_matches(endpoint, scope["repo"]) for endpoint in _endpoints(row)
         )
@@ -303,20 +390,58 @@ def code_scope_conflicts(
     return False
 
 
+def relative_relevance_floor(
+    rows: Iterable[ClaimRow],
+    *,
+    fraction: float = RELEVANCE_FLOOR_FRACTION,
+    minimum: float = RELEVANCE_FLOOR_MINIMUM,
+) -> float:
+    """A relevance floor derived from the best match in this pool.
+
+    Deliberately relative. Similarity here is
+    ``1 - distance`` over the backend's ANN result, which is not a calibrated
+    probability: measured against the resource corpus (MiniLM-L6-v2, three
+    ingested documents) the *best* hit for a well-formed query lands at
+    0.50-0.60, and anything at or past orthogonal clamps to exactly 0.0. So an
+    absolute floor is unusable across corpora and embedders — in particular
+    :data:`QUERY_SIMILARITY_THRESHOLD` (0.70), the historical shared default,
+    is above every score that corpus can produce and would empty
+    every read. What *is* stable is the shape: a real answer sits well clear of
+    the tail behind it, so cutting at a fraction of the pool's best keeps the
+    answer and drops the filler regardless of where the scale happens to sit.
+
+    ``minimum`` exists for the pathological pool where nothing scored at all —
+    a tail of exact 0.0 rows carries no evidence of relevance and must not be
+    admitted just because the top of its own pool was also 0.0.
+    """
+    best = 0.0
+    for row in rows:
+        similarity = claim_semantic_similarity(row)
+        if similarity is not None and similarity > best:
+            best = similarity
+    return max(best * fraction, minimum)
+
+
 def row_matches_query(
     row: ClaimRow,
     query: str | None,
     *,
-    threshold: float = QUERY_SIMILARITY_THRESHOLD,
+    threshold: float | None = None,
+    semantic_only: bool = False,
 ) -> bool:
     """Return whether a row is relevant enough for an explicit graph-read query."""
     clean_query = _clean_query(query)
     if clean_query is None:
         return True
+    similarity = claim_semantic_similarity(row)
+    if semantic_only:
+        return similarity is not None and similarity >= (
+            threshold if threshold is not None else QUERY_SIMILARITY_THRESHOLD
+        )
     if _query_text_matches(row, clean_query):
         return True
-    similarity = claim_semantic_similarity(row)
-    return similarity is not None and similarity >= threshold
+    floor = QUERY_SIMILARITY_THRESHOLD if threshold is None else threshold
+    return similarity is not None and similarity >= floor
 
 
 def _endpoints(row: ClaimRow) -> tuple[str, str]:
@@ -449,10 +574,13 @@ def _strip_glob(path: str) -> str:
 
 
 __all__ = [
+    "EXCLUDE_KNOWLEDGE_SUBGRAPH",
+    "KNOWLEDGE_SUBGRAPH",
     "ReadRequest",
     "ReadResponse",
     "claim_candidate_key",
     "claim_corroboration",
+    "claim_ended_at",
     "claim_environment",
     "claim_payload",
     "claim_semantic_similarity",
@@ -462,6 +590,7 @@ __all__ = [
     "graph_read_scope",
     "make_task_context",
     "rank_candidates",
+    "relative_relevance_floor",
     "row_in_anchor_set",
     "row_matches_query",
     "scope_ref_matches",
