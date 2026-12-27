@@ -34,6 +34,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 indexmap.workspace = true
+mimalloc = "3.7"
 potpie-core = { path = "../potpie-core" }
 potpie-engine = { path = "../potpie-engine" }
 potpie-parsing = { path = "../potpie-parsing" }
