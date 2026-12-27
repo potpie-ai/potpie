@@ -523,6 +523,16 @@ impl PotVectors {
         let dot = kernel(dims);
         let kept = k.max(RESCORED);
         let sparse = candidates.len() * 8 < u64::from(self.slots);
+        // Dense scans ask about every slot. Expand runs once rather than
+        // searching among runs for every ID. Sparse scans only iterate IDs.
+        let mut plain;
+        let candidates = if sparse {
+            candidates
+        } else {
+            plain = candidates.clone();
+            plain.remove_run_compression();
+            &plain
+        };
         if !stream && !sparse && kept < self.slots as usize {
             // Score in place instead of collecting one pair and score per slot.
             let map = self.mapped()?;
@@ -928,7 +938,9 @@ mod tests {
                 assert!(hits.iter().all(|hit| hit.1 > 0.999));
             }
         };
-        check((0..=150).collect(), &[2, 3, 4]);
+        let mut dense: RoaringBitmap = (0..=150).collect();
+        assert!(dense.optimize());
+        check(dense, &[2, 3, 4]);
         writer.change(&pot, |files| files.remove(2)).unwrap();
         writer.change(&pot, |files| files.remove(4)).unwrap();
         put(&writer, &pot, [(1, 1)]);
