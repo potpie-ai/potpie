@@ -471,6 +471,37 @@ def test_timeline_read_filters_by_exact_source_ref(service) -> None:
     )
 
 
+def test_entity_search_reads_a_window_without_an_offset_as_utc(service) -> None:
+    """#1008: dates like 2024-04-01 reach the filter without an offset."""
+    service.backend.claim_query.add(
+        ClaimRow(
+            pot_id="p",
+            predicate="TOUCHED",
+            subject_key="activity:github:pr-1",
+            object_key="service:auth-svc",
+            claim_key="claim:pr-1",
+            truth="timeline_event",
+            source_refs=("github:potpie-ai/potpie#pr/1",),
+            fact="PR 1 touched auth service.",
+            valid_at=datetime(2024, 5, 1, tzinfo=timezone.utc),
+        )
+    )
+
+    def search(since: datetime, until: datetime) -> set[str]:
+        result = service.search_entities(
+            GraphEntitySearchRequest(
+                pot_id="p", query="touched auth", since=since, until=until, limit=10
+            )
+        )
+        return {entity.key for entity in result.entities}
+
+    assert search(datetime(2024, 4, 1), datetime(2024, 6, 1)) == {
+        "activity:github:pr-1",
+        "service:auth-svc",
+    }
+    assert search(datetime(2024, 5, 2), datetime(2024, 6, 1)) == set()
+
+
 def test_entity_search_filters_by_exact_source_ref(service) -> None:
     service.backend.claim_query.add(
         ClaimRow(
