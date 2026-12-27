@@ -1578,7 +1578,8 @@ def test_verification_tells_only_that_a_hidden_writer_changed_the_content(notes)
 
     def write(who: str, name: str) -> str:
         if notes:
-            host.author, host.viewer = NoteAuthor(who), who
+            # While notes still show to everyone, one may replace another's.
+            host.author = NoteAuthor(who)
         else:
             host.source, host.source_id = {"b": (REPO_B, 2), "a": (REPO_A, 1)}[who]
         plan = host.runtime.propose({"operations": [_link(name)]}, pot_id=POT)
@@ -1973,3 +1974,214 @@ def test_an_answer_names_the_sources_behind_only_what_it_shows():
             pot_id=POT, entity_keys=["service:b", "service:c"]
         )
         assert shown_by(json.dumps({"entities": [{"key": "service:c"}]})) == [2]
+
+
+def test_a_plan_shown_without_its_claims_names_its_source():
+    """Plan history alone holds what a source said, so an answer made from it
+    rests on that source, and only on the plans it names."""
+    host = _Host()
+    host.write(REPO_A, "service:b", source_id=1)
+    host.write(REPO_B, "service:c", source_id=2)
+    host.allowed, host.allowed_ids = [REPO_A, REPO_B], [1, 2]
+    with noting_sources() as shown_by:
+        page = host.runtime.history(pot_id=POT, include_claims=False)
+        ids = {entry.id for entry in page.entries}
+        by_source = {
+            plan.source_id: plan.plan_id
+            for plan in host.runtime.plan_store.list(pot_id=POT)
+        }
+        assert ids == set(by_source.values())
+        assert shown_by(json.dumps({"entries": sorted(ids)})) == [1, 2]
+        assert shown_by(json.dumps({"entries": [by_source[2]]})) == [2]
+    with noting_sources() as shown_by:
+        host.runtime.commit_status(by_source[1], pot_id=POT)
+        assert shown_by(json.dumps({"plan": by_source[1]})) == [1]
+
+
+def test_a_retracted_claim_is_not_shown_by_the_source_that_opened_it():
+    host = _Host()
+    host.write(REPO_B, "service:c", source_id=2)
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    host.opened = [(2, REPO_B, ["DEPENDS_ON"])]
+    backend = host.runtime.backend
+
+    def shown() -> set[str]:
+        claims = backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+        around = backend.inspection.neighborhood(pot_id=POT, entity_key="service:a")
+        whole = backend.inspection.slice(
+            pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, include_invalidated=True)
+        )
+        return {
+            *(row.object_key for row in claims),
+            *(edge.to_key for part in (around, whole) for edge in part.edges),
+        }
+
+    # service:a is the reader's own, so what hangs on it can be looked up.
+    host.stores[0].store.entity_property_index[(POT, "service:a")].update(
+        prov_sources=[1], prov_repositories=[REPO_A]
+    )
+    assert shown() == {"service:c"}
+    host.allowed = host.allowed_ids = host.opened = None
+    host.source, host.source_id = REPO_B, 2
+    retract = host.runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "retract_claim",
+                    "subgraph": "infra_topology",
+                    "subject": {"key": "service:a", "type": "Service"},
+                    "predicate": "DEPENDS_ON",
+                    "object": {"key": "service:c", "type": "Service"},
+                    "reason": "gone",
+                }
+            ]
+        },
+        pot_id=POT,
+        approved_by="owner",
+    )
+    assert host.runtime.commit(retract.plan_id, pot_id=POT, approved_by="owner").ok, (
+        retract
+    )
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    host.opened = [(2, REPO_B, ["DEPENDS_ON"])]
+    assert shown() == set()
+
+
+def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
+    """Two people's notes, and an import, may touch one entity. It is shown
+    to all of them; what each note wrote about it is its author's alone, and
+    a note never replaces what someone else wrote."""
+    host = _Host()
+    host.allowed_ids = [1]
+
+    def write(who: str | None, **fields) -> None:
+        host.author = NoteAuthor(who) if who else None
+        host.source, host.source_id = (None, None) if who else (REPO_A, 1)
+        host.viewer = who
+        subject = f"service:{who or 'import'}"
+        operation = {
+            **_link("x"),
+            "subject": {"key": subject, "type": "Service"},
+            "object": {"key": "service:b", "type": "Service", **fields},
+            "description": f"{subject} needs it",
+        }
+        plan = host.runtime.propose({"operations": [operation]}, pot_id=POT)
+        assert plan.ok, plan
+        assert host.runtime.commit(plan.plan_id, pot_id=POT, verify=True).ok
+
+    def shown(who: str) -> dict:
+        host.viewer = who
+        host.allowed, host.allowed_ids = [REPO_A], [1]
+        backend = host.runtime.backend
+        props = backend.claim_query.entity_properties(
+            pot_id=POT, entity_key="service:b"
+        )
+        around = backend.inspection.neighborhood(pot_id=POT, entity_key="service:b")
+        (node,) = [node for node in around.nodes if node.key == "service:b"]
+        fields = ("name", "summary", "description", "tier")
+        out = {field: props[field] for field in fields if field in props}
+        assert out == {f: node.properties[f] for f in fields if f in node.properties}
+        assert "prov_note_values" not in {*props, *node.properties}
+        return out
+
+    # A bare mention first: a store fills in the key, which nobody wrote.
+    write("bob")
+    write("alice", name="alices name", summary="alices words", properties={"tier": "x"})
+    # The description a store fills in from her summary is hers as well.
+    alices = {
+        "name": "alices name",
+        "summary": "alices words",
+        "description": "alices words",
+        "tier": "x",
+    }
+    assert shown("alice") == alices
+    assert shown("bob") == {}
+    # Bob's own words neither replace hers nor show him what they are.
+    write("bob", name="bobs name", description="bobs words", properties={"team": "t"})
+    assert shown("alice") == alices
+    assert shown("bob") == {}
+    # An import's words are everyone's who may read it, whoever wrote before.
+    write(None, name="the name", summary="its summary")
+    public = {
+        "name": "the name",
+        "summary": "its summary",
+        "description": "its summary",
+    }
+    assert shown("alice") == {**public, "tier": "x"}
+    assert shown("bob") == public
+    write("alice", name="a private name")
+    assert shown("bob") == public
+    # Read to feed new work, a note's values stay with the note.
+    host.reuse = True
+    assert shown("alice") == public
+
+
+def test_what_was_noted_before_values_named_their_authors_shows_to_one_author():
+    host = _Host()
+    host.author = NoteAuthor("alice")
+    host.write(None, "service:b", name="alices name")
+    host.author = NoteAuthor("bob")
+    host.write(None, "service:b")
+    stored = host.stores[0].store.entity_property_index
+    for key in ("service:a", "service:b"):
+        stored[(POT, key)].pop("prov_note_values")
+    stored[(POT, "service:a")]["prov_authors"] = ["alice"]
+    host.viewer, host.allowed_ids = "alice", [1]
+    query = host.runtime.backend.claim_query
+    props = query.entity_properties_many(pot_id=POT, entity_keys=KEYS)
+    assert props["service:a"]["name"] == "service:a"
+    assert "name" not in props["service:b"]
+
+
+def test_plans_from_a_run_that_missed_a_source_are_not_reused():
+    host = _Host()
+    plans = {}
+    for complete in (False, True):
+        host.author = NoteAuthor("alice", complete=complete)
+        host.write(None, f"service:{complete}", subject=f"service:s{complete}")
+        plans[complete] = max(
+            host.runtime.plan_store.list(pot_id=POT), key=lambda plan: plan.created_at
+        ).plan_id
+    host.viewer, host.allowed_ids = "alice", [1]
+
+    def history() -> str:
+        page = host.runtime.history(pot_id=POT, include_claims=True)
+        return json.dumps(page.to_dict(), default=str)
+
+    assert plans[False] in history() and plans[True] in history()
+    host.reuse = True
+    assert plans[False] not in history() and "service:False" not in history()
+    assert plans[True] in history()
+    # The run that made a plan can still ask what became of it.
+    status = host.runtime.commit_status(plans[False], pot_id=POT)
+    assert status.status == "committed"
+
+
+def test_a_stored_conflict_does_not_tell_what_landed():
+    """Found while the writer could read everything, a conflict names the
+    revision and plans that caused it. Who reads it later may not."""
+    host = _Host()
+    host.author = NoteAuthor("alice")
+    mine = host.runtime.propose(
+        {"operations": [_link("a")], "idempotency_key": "k"}, pot_id=POT
+    )
+    host.author = NoteAuthor("bob")
+    bobs = host.runtime.propose({"operations": [_link("b")]}, pot_id=POT)
+    assert host.runtime.commit(bobs.plan_id, pot_id=POT).ok
+    host.author = NoteAuthor("alice")
+    first = host.runtime.commit(mine.plan_id, pot_id=POT)
+    assert first.status == "conflict" and bobs.plan_id in first.detail
+
+    host.viewer, host.allowed_ids = "alice", [1]
+    again = host.runtime.propose(
+        {"operations": [_link("a")], "idempotency_key": "k"}, pot_id=POT
+    )
+    for later in (
+        host.runtime.commit_status(mine.plan_id, pot_id=POT),
+        host.runtime.commit(mine.plan_id, pot_id=POT),
+        host.runtime.history(pot_id=POT, include_claims=False),
+        again,
+    ):
+        told = json.dumps(later.to_dict(), default=str)
+        assert mine.plan_id in told and "conflict" in told
+        assert bobs.plan_id not in told and "now at" not in told

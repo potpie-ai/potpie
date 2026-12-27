@@ -951,6 +951,7 @@ def _edge(row: ClaimRow) -> GraphEdge:
         "source_refs": list(row.source_refs),
         "valid_at": _dt_iso(row.valid_at),
         "valid_until": _dt_iso(row.valid_until),
+        "invalid_at": _dt_iso(row.invalid_at),
         "observed_at": _dt_iso(row.observed_at),
         "mutation_id": row.mutation_id,
     }

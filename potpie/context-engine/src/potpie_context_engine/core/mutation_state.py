@@ -33,6 +33,7 @@ from potpie_context_engine.core.graph_plans import (
     GraphMutationProposal,
 )
 from potpie_context_engine.core.ports.claim_query import (
+    AllowedSources,
     ClaimRow,
 )
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
@@ -157,6 +158,33 @@ def _hidden_from_writer(
     plan = (record.source_id, record.source_repository, record.note_author)
     return plan_hidden(allowed, *plan) and (
         not any(plan) or plan != _writer_of(self, record.pot_id)
+    )
+
+
+def plan_as_shown(
+    record: GraphMutationPlanRecord, allowed: AllowedSources | None
+) -> GraphMutationPlanRecord:
+    """A stored plan as a read that filters may see it.
+
+    A conflict's detail names the pot's revision and the plans that moved it,
+    as the writer could see them when it was found. What they may see since
+    can have changed, so a later read tells only that there was one.
+    """
+    if allowed is None or record.status != GraphMutationPlanStatus.conflict.value:
+        return record
+    return replace(
+        record,
+        detail="the graph changed after this plan was proposed; "
+        "nothing from this plan was applied.",
+        current_subgraph_versions={},
+    )
+
+
+def _shown_to_writer(
+    self: MutationWorkflow, record: GraphMutationPlanRecord
+) -> GraphMutationPlanRecord:
+    return plan_as_shown(
+        record, self.allowed_sources(record.pot_id) if self.allowed_sources else None
     )
 
 

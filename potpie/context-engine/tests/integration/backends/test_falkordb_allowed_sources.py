@@ -393,6 +393,73 @@ def test_falkordb_keeps_each_kind_of_provenance_and_filters_by_it(graph):
     assert {row.object_key for row in searched} == set(found())
 
 
+def test_falkordb_shows_a_notes_values_on_a_shared_entity_only_to_its_author(graph):
+    """The store fills in a description from a summary, and both from a name;
+    none of it may carry one author's words to another."""
+    backend = FalkorDBGraphBackend(
+        Settings(), graph_provider=lambda _pot: graph, embedder=_Embedder()
+    )
+    ensure_pot_indexes(
+        graph, vector_dimensions=_Embedder.dimensions, vector_min_facts=0
+    )
+    host: dict = {"id": None, "who": None}
+    runtime = build_graph_runtime_with_sources(
+        backend,
+        InMemoryGraphPlanStore(),
+        InMemoryGraphInboxStore(),
+        source_id=lambda pot_id: host["id"],
+        allowed_source_ids=lambda pot_id: [5],
+        note_author=lambda pot_id: NoteAuthor(host["who"]) if host["who"] else None,
+        viewer=lambda pot_id: host["who"] or "importer",
+    )
+
+    def write(who: str | None, **fields) -> None:
+        host.update(id=None if who else 5, who=who)
+        operation = {
+            "op": "link_entities",
+            "subgraph": "infra_topology",
+            "subject": {"key": f"service:{who or 'import'}", "type": "Service"},
+            "predicate": "DEPENDS_ON",
+            "object": {"key": "service:b", "type": "Service", **fields},
+            "truth": "source_observation",
+            "evidence": [{"source_ref": "repo:manifest"}],
+            "description": f"{who} depends on it",
+        }
+        proposal = runtime.propose({"operations": [operation]}, pot_id=POT)
+        assert proposal.ok, proposal
+        committed = runtime.commit(proposal.plan_id, pot_id=POT, verify=True)
+        assert committed.ok, committed
+        # What a note may not replace is not reported as lost.
+        readback = committed.verification.content_readback
+        assert not [m for m in readback["mismatches"] if "entity_key" in m]
+
+    def shown(who: str) -> tuple:
+        host.update(id=None, who=who)
+        query, key = runtime.backend.claim_query, "service:b"
+        around = runtime.backend.inspection.neighborhood(pot_id=POT, entity_key=key)
+        (node,) = [node for node in around.nodes if node.key == key]
+        assert query.entity_labels(pot_id=POT, entity_keys=[key])[key]
+        views = [
+            tuple(props.get(name) for name in ("name", "summary", "description"))
+            for props in (
+                query.entity_properties(pot_id=POT, entity_key=key),
+                query.entity_properties_many(pot_id=POT, entity_keys=[key])[key],
+                node.properties,
+            )
+        ]
+        assert len(set(views)) == 1
+        return views[0]
+
+    write("bob")
+    write("alice", name="her name", summary="her words")
+    write("bob", name="his name")
+    assert shown("alice") == ("her name", "her words", "her words")
+    assert shown("bob") == (None, None, None)
+    write(None, name="the name", description="the words")
+    write("alice", name="her name")
+    assert shown("alice") == shown("bob") == ("the name", "the words", "the words")
+
+
 def test_an_opened_predicate_passes_the_in_query_rule_only_on_claim_edges(graph):
     readers = [
         AllowedSources(ids=frozenset({1}), repositories=frozenset({"a/b/c"})),

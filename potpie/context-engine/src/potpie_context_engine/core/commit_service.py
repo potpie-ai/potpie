@@ -136,7 +136,7 @@ class GraphCommitService:
         # not among them (a longer-lived plan, one past the bound, or no
         # plan at all) is looked up alone by its mutation.
         before = self.plan_ttl + _CLOCK_SKEW
-        sources: dict[str, set[tuple[int | None, str | None]]] = {}
+        sources: dict[str, set[tuple]] = {}
         covered: list[datetime] = []  # [earliest, latest] read so far
         window_rows = _MAX_PLAN_WINDOW_ROWS
 
@@ -154,7 +154,12 @@ class GraphCommitService:
             for plan in found:
                 if plan.mutation_id:
                     sources.setdefault(plan.mutation_id, set()).add(
-                        (plan.source_id, plan.source_repository, plan.note_author)
+                        (
+                            plan.source_id,
+                            plan.source_repository,
+                            plan.note_author,
+                            plan.note_complete,
+                        )
                     )
 
         def redact(receipt: CommitReceipt) -> CommitReceipt | None:

@@ -98,6 +98,7 @@ from .repository_visibility import (
     NoteAuthor,
     allowed_for_read,
     documents_hidden,
+    note_shown,
     plan_hidden,
 )
 from .mutation_state import (
@@ -107,6 +108,7 @@ from .mutation_state import (
     _mapping_of_ints,
     _row_claim_key,
     _safe_int,
+    plan_as_shown,
     _subgraph_versions,
     _unsupported_from_exception,
 )
@@ -267,9 +269,20 @@ class GraphWorkbenchService(GraphCommitSurface):
         if allowed is None:
             return False
         record = self.plan_store.get(pot_id=pot_id, plan_id=plan_id)
-        return record is not None and plan_hidden(
-            allowed, record.source_id, record.source_repository, record.note_author
-        )
+        if record is None:
+            return False
+        if not plan_hidden(
+            allowed,
+            record.source_id,
+            record.source_repository,
+            record.note_author,
+            # Asked for by its id, a plan is its author's to check whatever the
+            # read feeds: the run that made it must learn whether it landed.
+            complete=True,
+        ):
+            _note_plan(record, allowed)
+            return False
+        return True
 
     def commit_status(self, plan_id: str, *, pot_id: str) -> GraphMutationCommitResult:
         if self._plan_hidden(plan_id, pot_id):
@@ -356,6 +369,7 @@ class GraphWorkbenchService(GraphCommitSurface):
                     record.source_id,
                     record.source_repository,
                     record.note_author,
+                    record.note_complete,
                 )
             )
             # Hidden plans do not count toward the limit: read further back,
@@ -384,8 +398,11 @@ class GraphWorkbenchService(GraphCommitSurface):
         records = records[: request.limit]
         # The pot's revision moves when any source writes.
         whole_pot = not documents_hidden(allowed)
+        for record in records:
+            _note_plan(record, allowed)
         entries = [
-            _history_entry_from_plan(record, versions=whole_pot) for record in records
+            _history_entry_from_plan(plan_as_shown(record, allowed), versions=whole_pot)
+            for record in records
         ]
 
         rows, unsupported = (
@@ -1031,6 +1048,13 @@ def _record_matches_history_filter(
     if request.entity_key and request.entity_key not in _record_entity_keys(record):
         return False
     return True
+
+
+def _note_plan(record: GraphMutationPlanRecord, allowed: AllowedSources | None) -> None:
+    """Note the source of a plan a filtered read shows: a plan holds what its
+    source said whether or not the claims it made are read with it."""
+    if allowed is not None and record.source_id is not None:
+        note_shown((record.source_id,), (record.plan_id,))
 
 
 def _history_entry_from_plan(
