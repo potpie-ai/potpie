@@ -32,6 +32,7 @@
 pub mod adopt;
 mod codec;
 pub mod db;
+pub mod journal;
 pub mod resources;
 mod retrieval;
 pub mod vector;
@@ -221,7 +222,7 @@ fn read_commit<T: serde::de::DeserializeOwned>(
     sequence: u64,
 ) -> Result<Option<T>, StoreError> {
     let stored = table.get(txn, &sequence).map_err(map_heed_err)?;
-    stored.map(decode).transpose()
+    stored.map(journal::read).transpose()
 }
 
 fn claim_ordinal(db: &PotDb, txn: &RoTxn<'_>, record_id: &str) -> Result<Option<u32>, StoreError> {
@@ -724,11 +725,13 @@ fn commit(
         fingerprint,
         &delta_bytes,
     );
+    let packed = journal::pack(&encode(&header)?)?;
     db.commits
-        .put_with_flags(wtxn, PutFlags::APPEND, &header.sequence, &encode(&header)?)
+        .put_with_flags(wtxn, PutFlags::APPEND, &header.sequence, &packed)
         .map_err(TxnErr::from_heed)?;
+    let packed = journal::pack(&delta_bytes)?;
     db.commit_deltas
-        .put_with_flags(wtxn, PutFlags::APPEND, &header.sequence, &delta_bytes)
+        .put_with_flags(wtxn, PutFlags::APPEND, &header.sequence, &packed)
         .map_err(TxnErr::from_heed)?;
     journal.sequence = header.sequence;
     journal.head = Some(header.commit_id.clone());
@@ -2120,7 +2123,7 @@ impl GraphJournal for LmdbStore {
         db.read_txn(|rtxn| {
             let older = ..filter.before.unwrap_or(u64::MAX);
             let stored = db.commits.rev_range(rtxn, &older).map_err(map_heed_err)?;
-            let headers = stored.map(|item| decode(item.map_err(map_heed_err)?.1));
+            let headers = stored.map(|item| journal::read(item.map_err(map_heed_err)?.1));
             CommitPage::read(headers, filter)
         })
     }
@@ -2204,11 +2207,7 @@ impl PlanStore for LmdbStore {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
             let found = lookup(&db.plan_changes, rtxn, plan_id.as_str())?;
-            let read = |bytes| {
-                serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}")))
-            };
-            found.map(read).transpose()
+            found.map(journal::read).transpose()
         })
     }
 
@@ -2260,7 +2259,7 @@ impl PlanStore for LmdbStore {
                 .put(wtxn, id, &encode(plan).map_err(TxnErr::Store)?)
                 .map_err(TxnErr::from_heed)?;
             db.plan_changes
-                .put(wtxn, id, &encode(change).map_err(TxnErr::Store)?)
+                .put(wtxn, id, &journal::pack(&encode(change)?)?)
                 .map_err(TxnErr::from_heed)?;
             Ok(None)
         })

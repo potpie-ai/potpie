@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::db::{is_key, map_heed_err, TxnErr};
 use crate::resources::{run, SqliteResourceStore};
-use crate::{codec, decode, encode, write_claim, IndexMoves, LmdbStore};
+use crate::{codec, decode, encode, journal, write_claim, IndexMoves, LmdbStore};
 
 /// Everything that a graph store keeps of one pot, except what it can make
 /// again. Each list is in the order of its IDs.
@@ -135,7 +135,7 @@ impl LmdbStore {
                     .put(wtxn, id, &encode(plan)?)
                     .map_err(TxnErr::from_heed)?;
                 db.plan_changes
-                    .put(wtxn, id, &encode(change)?)
+                    .put(wtxn, id, &journal::pack(&encode(change)?)?)
                     .map_err(TxnErr::from_heed)?;
                 let key = plan.idempotency_key.as_deref();
                 if let Some(key) = key.filter(|_| plan.reserves_idempotency) {
@@ -167,19 +167,20 @@ impl LmdbStore {
         fn all<K, T: DeserializeOwned>(
             table: &heed::Database<K, heed::types::Bytes>,
             txn: &heed::RoTxn<'_>,
+            read: fn(&[u8]) -> Result<T, StoreError>,
         ) -> Result<Vec<T>, StoreError>
         where
             K: for<'a> heed::BytesDecode<'a>,
         {
             let stored = table.iter(txn).map_err(map_heed_err)?;
             stored
-                .map(|item| decode(item.map_err(map_heed_err)?.1))
+                .map(|item| read(item.map_err(map_heed_err)?.1))
                 .collect()
         }
         let db = self.pool.get_or_open(pot_id)?;
         let mut pot = db.read_txn(|txn| {
-            let plans: Vec<PlanRecord> = all(&db.plans, txn)?;
-            let changes: Vec<MutationBatch> = all(&db.plan_changes, txn)?;
+            let plans: Vec<PlanRecord> = all(&db.plans, txn, decode)?;
+            let changes: Vec<MutationBatch> = all(&db.plan_changes, txn, journal::read)?;
             let entities = db.entities.iter(txn).map_err(map_heed_err)?;
             let entities = entities.map(|item| {
                 let (key, bytes) = item.map_err(map_heed_err)?;
@@ -194,9 +195,9 @@ impl LmdbStore {
                 revision: db.read_revision(txn)?,
                 entities: entities.collect::<Result<_, _>>()?,
                 claims: claims.collect::<Result<_, _>>()?,
-                receipts: all(&db.receipts, txn)?,
+                receipts: all(&db.receipts, txn, decode)?,
                 plans: plans.into_iter().zip(changes).collect(),
-                inbox: all(&db.inbox, txn)?,
+                inbox: all(&db.inbox, txn, decode)?,
                 legacy: {
                     let stored = db.legacy.iter(txn).map_err(map_heed_err)?;
                     stored

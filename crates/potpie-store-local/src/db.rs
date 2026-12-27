@@ -118,7 +118,8 @@ pub struct PotDb {
     pub idx_minority: Database<Str, Bytes>,
     /// Execution receipts for replay checks.
     pub receipts: Database<Str, Bytes>,
-    /// The header of each commit, under its sequence number.
+    /// The header of each commit, under its sequence number. [`crate::journal`]
+    /// says how this table and the two like it keep their values.
     pub commits: Database<U64<BE>, Bytes>,
     /// What each commit changed, under the sequence number of the commit.
     pub commit_deltas: Database<U64<BE>, Bytes>,
