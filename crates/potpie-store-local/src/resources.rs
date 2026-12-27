@@ -36,6 +36,13 @@ const SNIPPET_CHARS: usize = 240;
 /// How long a statement waits for another process.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Window lookup for a document-scoped semantic search. Kept separate from the
+/// unscoped query so SQLite probes `chunks` by slug instead of scanning every
+/// row of `windows` (which `(?1 IS NULL OR ...)` forced).
+const SCOPED_WINDOWS_SQL: &str = "SELECT window_id FROM chunks JOIN windows USING (chunk_id)
+                                  WHERE embedded = 1
+                                    AND slug IN (SELECT value FROM json_each(?1))";
+
 /// The tables of a pot's documents.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS pot (
@@ -720,11 +727,12 @@ impl SqliteResourceStore {
         docs: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
-        let sql = "SELECT window_id FROM windows JOIN chunks USING (chunk_id)
-                   WHERE embedded = 1
-                     AND (?1 IS NULL OR slug IN (SELECT value FROM json_each(?1)))";
-        let windows = self.read(pot_id, |conn| {
-            rows(conn, sql, [docs], |row| row.get::<_, u32>(0))
+        let windows = self.read(pot_id, |conn| match docs {
+            Some(docs) => rows(conn, SCOPED_WINDOWS_SQL, [docs], |row| row.get::<_, u32>(0)),
+            None => {
+                let sql = "SELECT window_id FROM windows WHERE embedded = 1";
+                rows(conn, sql, [], |row| row.get::<_, u32>(0))
+            }
         })?;
         // Only a pot with vectors needs the query as one.
         if windows.is_empty() {
@@ -857,13 +865,26 @@ impl ResourceIndex for SqliteResourceStore {
         self.read(pot_id, |conn| {
             let mut found: HashMap<i64, Candidate> = HashMap::new();
             if let Some(words) = build_fts5_match_expression(query) {
-                let sql = "SELECT words.rowid, snippet(words, 2, '', '', '...', 24)
-                           FROM words JOIN chunks ON chunk_id = words.rowid
-                           WHERE words MATCH ?1 AND (?2 IS NULL OR slug IN (SELECT value FROM json_each(?2)))
-                           ORDER BY bm25(words, 2.0, 1.5, 1.0), words.rowid LIMIT ?3";
-                let hits = rows(conn, sql, params![words, docs, pool as i64], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
+                let hits: Vec<(i64, String)> = match docs {
+                    Some(docs) => {
+                        let sql = "SELECT words.rowid, snippet(words, 2, '', '', '...', 24)
+                                   FROM words JOIN chunks ON chunk_id = words.rowid
+                                   WHERE words MATCH ?1 AND slug IN (SELECT value FROM json_each(?2))
+                                   ORDER BY bm25(words, 2.0, 1.5, 1.0), words.rowid LIMIT ?3";
+                        rows(conn, sql, params![words, docs, pool as i64], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })?
+                    }
+                    None => {
+                        let sql = "SELECT words.rowid, snippet(words, 2, '', '', '...', 24)
+                                   FROM words
+                                   WHERE words MATCH ?1
+                                   ORDER BY bm25(words, 2.0, 1.5, 1.0), words.rowid LIMIT ?2";
+                        rows(conn, sql, params![words, pool as i64], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })?
+                    }
+                };
                 for (place, (chunk, snippet)) in hits.into_iter().enumerate() {
                     let candidate = found.entry(chunk).or_default();
                     candidate.lexical_rank = Some(place + 1);
@@ -921,4 +942,31 @@ fn hit(conn: &Connection, chunk: i64, found: Candidate) -> Result<ResourceHit, S
         hit.snippet = snippet;
     }
     Ok(hit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_windows_query_probes_chunks_by_slug() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let plan: Vec<String> = rows(
+            &conn,
+            &format!("EXPLAIN QUERY PLAN {SCOPED_WINDOWS_SQL}"),
+            [r#"["doc-a"]"#],
+            |row| row.get(3),
+        )
+        .unwrap();
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("sqlite_autoindex_chunks_1") && joined.contains("windows_by_chunk"),
+            "unexpected query plan:\n{joined}"
+        );
+        assert!(
+            !joined.contains("SCAN windows"),
+            "query must not scan all windows:\n{joined}"
+        );
+    }
 }
