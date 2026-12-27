@@ -12,6 +12,7 @@ use potpie_core::mutations::{
     MutationRisk,
 };
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
+use potpie_core::protocol::Timestamp;
 use potpie_engine::stored_request_fingerprint;
 use potpie_store::{
     EntityKey, Fingerprint, GraphEntity, InboxItem, MutationId, MutationReceipt, MutationResult,
@@ -179,8 +180,13 @@ fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value[field].as_str().filter(|text| !text.trim().is_empty())
 }
 
+/// A time as a caller of an old release wrote it, which can be a date alone.
+fn moment(text: &str) -> Option<UtcMicros> {
+    Timestamp::parse(text.trim()).map(|time| UtcMicros(time.utc_micros()))
+}
+
 fn time(value: &Value, field: &str) -> Option<UtcMicros> {
-    text(value, field).and_then(|text| UtcMicros::parse_iso8601(text).ok())
+    text(value, field).and_then(moment)
 }
 
 fn version(plan: &Value, field: &str) -> Option<u64> {
@@ -370,9 +376,9 @@ fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<Claim
     };
     let when = |name: &str, text: Option<String>| match text.filter(|text| !text.is_empty()) {
         None => Ok(None),
-        Some(text) => UtcMicros::parse_iso8601(&text)
+        Some(text) => moment(&text)
             .map(Some)
-            .map_err(|error| format!("{name} {text:?}: {error}")),
+            .ok_or_else(|| format!("{name} {text:?} is not an ISO 8601 date or time")),
     };
     let need = |name: &str, text: Option<String>| text.ok_or_else(|| format!("it has no {name}"));
 

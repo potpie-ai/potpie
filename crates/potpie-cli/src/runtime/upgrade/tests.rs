@@ -164,6 +164,53 @@ fn an_upgrade_keeps_what_a_release_wrote() {
     }
 }
 
+/// UPG-6: 2.0.0 and 2.0.1 kept the time of a claim in FalkorDB as the caller
+/// wrote it.
+#[test]
+fn an_upgrade_reads_every_time_that_a_release_took() {
+    let written = [
+        ("2026-03-01", "2026-03-01T00:00:00+00:00"),
+        (" 20260301 ", "2026-03-01T00:00:00+00:00"),
+        ("2026-03-01T10", "2026-03-01T10:00:00+00:00"),
+        ("2026-03-01T10:30Z", "2026-03-01T10:30:00+00:00"),
+        ("2026-03-01 10:30+0530", "2026-03-01T05:00:00+00:00"),
+        ("2026-03-01T10:30:00,5", "2026-03-01T10:30:00.500000+00:00"),
+    ];
+    for (text, expected) in written {
+        let dir = home("2.0.0");
+        let path = dir.path().join("graph.json");
+        let mut graph: Value = read_json(&path).unwrap().unwrap();
+        graph["rows"][0]["valid_at"] = text.into();
+        graph["rows"][0]["valid_until"] = "2027-01-01".into();
+        fs::write(&path, graph.to_string()).unwrap();
+        upgrade(dir.path(), None, &no_env).unwrap();
+
+        let options = LocalStoreOptions::default();
+        let store = LmdbStore::open(dir.path().join("stores/graphs"), options).unwrap();
+        let whole = store.whole(&PotId(POT_1.to_owned())).unwrap();
+        let ends = |claim: &&potpie_core::claims::ClaimRow| claim.interval.valid_until.is_some();
+        let claim = whole.claims.iter().find(ends).unwrap();
+        let time = |time: Option<potpie_core::claims::UtcMicros>| time.unwrap().to_iso8601();
+        assert_eq!(time(claim.interval.valid_at), expected, "{text:?}");
+        assert_eq!(
+            time(claim.interval.valid_until),
+            "2027-01-01T00:00:00+00:00"
+        );
+    }
+
+    let dir = home("2.0.0");
+    let path = dir.path().join("graph.json");
+    let mut graph: Value = read_json(&path).unwrap().unwrap();
+    graph["rows"][0]["valid_at"] = "soon".into();
+    fs::write(&path, graph.to_string()).unwrap();
+    let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+    assert!(
+        refused.message.contains("valid_at \"soon\""),
+        "{}",
+        refused.message
+    );
+}
+
 fn history_record_ids(history: &Value) -> Vec<&Value> {
     history["entries"]
         .as_array()
