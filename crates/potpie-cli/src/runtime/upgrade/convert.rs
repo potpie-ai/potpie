@@ -12,6 +12,7 @@ use potpie_core::mutations::{
     MutationRisk,
 };
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
+use potpie_core::protocol::Timestamp;
 use potpie_engine::stored_request_fingerprint;
 use potpie_store::{
     EntityKey, Fingerprint, GraphEntity, InboxItem, MutationId, MutationReceipt, MutationResult,
@@ -180,7 +181,15 @@ fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
 }
 
 fn time(value: &Value, field: &str) -> Option<UtcMicros> {
-    text(value, field).and_then(|text| UtcMicros::parse_iso8601(text).ok())
+    text(value, field).and_then(|text| moment(text).ok())
+}
+
+/// Reads a stored time. Old releases kept a plain date, such as `2026-03-01`,
+/// as it was written; it means midnight UTC.
+fn moment(text: &str) -> Result<UtcMicros, &'static str> {
+    Timestamp::parse(text.trim())
+        .map(|at| UtcMicros(at.utc_micros()))
+        .ok_or("not an ISO 8601 date or time")
 }
 
 fn version(plan: &Value, field: &str) -> Option<u64> {
@@ -370,7 +379,7 @@ fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<Claim
     };
     let when = |name: &str, text: Option<String>| match text.filter(|text| !text.is_empty()) {
         None => Ok(None),
-        Some(text) => UtcMicros::parse_iso8601(&text)
+        Some(text) => moment(&text)
             .map(Some)
             .map_err(|error| format!("{name} {text:?}: {error}")),
     };
