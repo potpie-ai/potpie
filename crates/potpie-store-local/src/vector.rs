@@ -475,6 +475,34 @@ impl PotVectors {
         Ok(())
     }
 
+    /// A separate open description per scan lets competing processes and threads
+    /// signal demand without changing the generation lock. This is only a hint:
+    /// two simultaneous arrivals can both see an idle pot. Never wait for cores.
+    fn scan_workers(&self, bytes: u64) -> (u32, Option<File>) {
+        // The seek fallback cannot read disjoint ranges concurrently. Small
+        // scans do not amortize spawning threads either.
+        if !cfg!(unix) || bytes < 32 * 1024 * 1024 {
+            return (1, None);
+        }
+        let Ok(file) = File::open(self.dir.join("vectors.sq8")) else {
+            return (1, None);
+        };
+        let idle = file.try_lock().is_ok();
+        if idle && file.unlock().is_err() {
+            return (1, None);
+        }
+        if file.try_lock_shared().is_err() {
+            return (1, None);
+        }
+        let workers = if idle {
+            let limit = if bytes < 128 * 1024 * 1024 { 2 } else { 4 };
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(limit) as u32)
+        } else {
+            1
+        };
+        (workers, Some(file))
+    }
+
     pub(super) fn search(
         &self,
         embedder_id: &str,
@@ -498,13 +526,45 @@ impl PotVectors {
         if !stream && !sparse && kept < self.slots as usize {
             // Score in place instead of collecting one pair and score per slot.
             let map = self.mapped()?;
-            let mut best = Top::new();
-            self.visit_slots(0..self.slots, candidates, |slot, id| {
-                let start = slot as usize * dims;
-                if let Some(row) = map.get(start..start + dims) {
-                    offer(&mut best, kept, id, slot, dot(&quantized, row));
-                }
-            })?;
+            let (workers, _activity) = self.scan_workers(size);
+            let scan = |range| -> Result<Top, StoreError> {
+                let mut best = Top::new();
+                self.visit_slots(range, candidates, |slot, id| {
+                    let start = slot as usize * dims;
+                    if let Some(row) = map.get(start..start + dims) {
+                        offer(&mut best, kept, id, slot, dot(&quantized, row));
+                    }
+                })?;
+                Ok(best)
+            };
+            let best = if workers == 1 {
+                scan(0..self.slots)?
+            } else {
+                // Every global winner must win its own range. Merge by SQ8
+                // score and ID before rescoring or applying any scope filter.
+                std::thread::scope(|scope| -> Result<Top, StoreError> {
+                    let part = self.slots / workers;
+                    let mut jobs = Vec::new();
+                    let mut start = 0;
+                    for _ in 1..workers {
+                        let range = start..start + part;
+                        let Ok(job) =
+                            std::thread::Builder::new().spawn_scoped(scope, move || scan(range))
+                        else {
+                            break;
+                        };
+                        jobs.push(job);
+                        start += part;
+                    }
+                    let mut best = scan(start..self.slots)?;
+                    for job in jobs {
+                        for (Reverse(score), id, slot) in job.join().unwrap()? {
+                            offer(&mut best, kept, id, slot, score);
+                        }
+                    }
+                    Ok(best)
+                })?
+            };
             return self.rescore(&unit, best.into_iter().map(|(_, id, slot)| (id, slot)), k);
         }
         let mut found = Vec::with_capacity(self.slot_of.len().min(candidates.len() as usize));
