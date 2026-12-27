@@ -261,16 +261,33 @@ impl SqliteResourceStore {
     pub fn content_hash(&self, pot_id: &PotId) -> Result<String, StoreError> {
         self.read(pot_id, |conn| {
             let sql = "SELECT slug, COALESCE(revision, 0), highest, changed,
-                              COALESCE(manifest, '')
+                              manifest, COALESCE(raw_len, 0)
                        FROM documents LEFT JOIN revisions USING (slug)
                        ORDER BY slug, revision";
-            let listed = crate::resources::rows(conn, sql, [], |row| {
+            let raw_rows = crate::resources::rows(conn, sql, [], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     [row.get::<_, i64>(1)?, row.get(2)?, row.get(3)?],
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             })?;
+            let mut listed = Vec::with_capacity(raw_rows.len());
+            for (slug, nums, blob, raw_len) in raw_rows {
+                let manifest = match blob {
+                    Some(bytes) => {
+                        let raw_len = usize::try_from(raw_len).map_err(|_| {
+                            StoreError::Internal(format!("negative manifest raw_len for {slug}"))
+                        })?;
+                        let decoded = crate::resources::decode_manifest(&bytes, raw_len)?;
+                        String::from_utf8(decoded).map_err(|e| {
+                            StoreError::Internal(format!("manifest utf8 for {slug}: {e}"))
+                        })?
+                    }
+                    None => String::new(),
+                };
+                listed.push((slug, nums, manifest));
+            }
             let mut hash = Sha256::new();
             hash.update(encode(&listed)?);
             hash.update(crate::resources::purged(conn)?.to_be_bytes());

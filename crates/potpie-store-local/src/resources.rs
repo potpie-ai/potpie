@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use potpie_core::document::{
     self, came_before, DocumentError, Imported, Manifest, ResourceId, Source,
 };
-use potpie_core::fts::build_fts5_match_expression;
+use potpie_core::fts::{build_fts5_match_expression, tokenize_fts_query, FTS_PREFIX_MIN_LEN};
 use potpie_core::identity::pot_dir_name;
 use potpie_core::redaction::redact_text;
 use potpie_store::{
@@ -33,6 +34,18 @@ const RRF_K: f64 = 60.0;
 /// How many windows one call to the embedder takes.
 const EMBED_BATCH: usize = 64;
 const SNIPPET_CHARS: usize = 240;
+/// Maximum tokens returned by Rust lexical snippets, matching SQLite's
+/// `snippet(words, 2, '', '', '...', 24)`.
+const SNIPPET_TOKENS: usize = 24;
+/// Codec tags stored in `texts.codec`.
+const CODEC_RAW: i64 = 0;
+const CODEC_ZSTD: i64 = 1;
+const CODEC_REV_DELTA_RAW: i64 = 2;
+const CODEC_REV_DELTA_ZSTD: i64 = 3;
+/// zstd compression level for bodies, manifests, and large reverse deltas.
+const ZSTD_LEVEL: i32 = 3;
+/// Skip zstd below this byte length, where framing usually outweighs savings.
+const ZSTD_MIN_BYTES: usize = 64;
 /// How long a statement waits for another process.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// WAL pages buffered before an automatic checkpoint in `DurabilityMode::Bulk`.
@@ -67,7 +80,8 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS revisions (
         slug TEXT NOT NULL,
         revision INTEGER NOT NULL,
-        manifest TEXT NOT NULL,
+        manifest BLOB NOT NULL,
+        raw_len INTEGER NOT NULL,
         PRIMARY KEY (slug, revision)
     );
     CREATE TABLE IF NOT EXISTS texts (
@@ -77,7 +91,11 @@ const SCHEMA: &str = "
         seq INTEGER NOT NULL,
         -- The first revision with this text. It holds until the next.
         since INTEGER NOT NULL,
-        body TEXT NOT NULL,
+        body BLOB NOT NULL,
+        raw_len INTEGER NOT NULL,
+        codec INTEGER NOT NULL,
+        -- For CODEC_REV_DELTA_*, the newer text_id this row diffs against.
+        base_id INTEGER,
         UNIQUE (slug, section, seq, since)
     );
     -- The chunks of the current revisions.
@@ -93,15 +111,15 @@ const SCHEMA: &str = "
         safe TEXT,
         UNIQUE (slug, section, seq)
     );
-    CREATE VIEW IF NOT EXISTS shown AS
-        SELECT chunk_id, title, label, COALESCE(safe, body) AS body
-        FROM chunks JOIN texts USING (text_id);
+    -- Contentless-delete FTS5 (SQLite 3.43+): keeps default detail='full' so
+    -- bm25() stays exact (detail='column'/'none' returns -0.0 in SQLite 3.49)
+    -- while allowing compressed texts.body without a view join.
     CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
         title,
         label,
         body,
-        content = 'shown',
-        content_rowid = 'chunk_id',
+        content = '',
+        contentless_delete = 1,
         tokenize = \"unicode61 tokenchars '_'\"
     );
     CREATE TABLE IF NOT EXISTS windows (
@@ -113,6 +131,307 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS windows_by_chunk ON windows (chunk_id);
     CREATE INDEX IF NOT EXISTS windows_pending ON windows (window_id)
         WHERE embedded = 0;";
+
+// ---------------------------------------------------------------------------
+// Compression, reverse line-delta, and snippet helpers
+// ---------------------------------------------------------------------------
+
+fn encode_blob(data: &[u8]) -> (Vec<u8>, i64) {
+    if data.len() >= ZSTD_MIN_BYTES {
+        if let Ok(compressed) = zstd::bulk::compress(data, ZSTD_LEVEL) {
+            if compressed.len() < data.len() {
+                return (compressed, CODEC_ZSTD);
+            }
+        }
+    }
+    (data.to_vec(), CODEC_RAW)
+}
+
+pub(crate) fn decode_manifest(blob: &[u8], raw_len: usize) -> Result<Vec<u8>, StoreError> {
+    if blob.len() == raw_len {
+        return Ok(blob.to_vec());
+    }
+    zstd::bulk::decompress(blob, raw_len)
+        .map_err(|e| StoreError::Internal(format!("manifest zstd decompress: {e}")))
+}
+
+fn split_lines_keep_delim(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            lines.push(&bytes[start..=i]);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&bytes[start..]);
+    }
+    lines
+}
+
+/// Encodes `target` as a byte-exact line patch against `base`:
+/// - op `0`: copy `len: u32 LE` lines from `base` starting at `start: u32 LE`
+/// - op `1`: append `len: u32 LE` literal bytes
+fn encode_line_delta(base: &[u8], target: &[u8]) -> Vec<u8> {
+    let base_lines = split_lines_keep_delim(base);
+    let tgt_lines = split_lines_keep_delim(target);
+    let mut index: HashMap<&[u8], usize> = HashMap::with_capacity(base_lines.len());
+    for (i, &line) in base_lines.iter().enumerate() {
+        index.entry(line).or_insert(i);
+    }
+    let mut out = Vec::with_capacity(128);
+    let mut lit = Vec::new();
+    let flush_lit = |out: &mut Vec<u8>, lit: &mut Vec<u8>| {
+        if !lit.is_empty() {
+            out.push(1);
+            out.extend_from_slice(&(lit.len() as u32).to_le_bytes());
+            out.extend_from_slice(lit);
+            lit.clear();
+        }
+    };
+    let mut ti = 0usize;
+    let mut bi_hint = 0usize;
+    while ti < tgt_lines.len() {
+        let matched = if bi_hint < base_lines.len() && base_lines[bi_hint] == tgt_lines[ti] {
+            Some(bi_hint)
+        } else {
+            index.get(tgt_lines[ti]).copied()
+        };
+        if let Some(start) = matched {
+            let mut len = 1usize;
+            while ti + len < tgt_lines.len()
+                && start + len < base_lines.len()
+                && base_lines[start + len] == tgt_lines[ti + len]
+            {
+                len += 1;
+            }
+            let copied: usize = tgt_lines[ti..ti + len].iter().map(|l| l.len()).sum();
+            if copied > 10 {
+                flush_lit(&mut out, &mut lit);
+                out.push(0);
+                out.extend_from_slice(&(start as u32).to_le_bytes());
+                out.extend_from_slice(&(len as u32).to_le_bytes());
+                ti += len;
+                bi_hint = start + len;
+                continue;
+            }
+        }
+        lit.extend_from_slice(tgt_lines[ti]);
+        ti += 1;
+    }
+    flush_lit(&mut out, &mut lit);
+    out
+}
+
+fn decode_line_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let base_lines = split_lines_keep_delim(base);
+    let mut out = Vec::with_capacity(base.len());
+    let mut p = 0usize;
+    while p < delta.len() {
+        match delta[p] {
+            0 if p + 9 <= delta.len() => {
+                let start = u32::from_le_bytes(delta[p + 1..p + 5].try_into().unwrap()) as usize;
+                let len = u32::from_le_bytes(delta[p + 5..p + 9].try_into().unwrap()) as usize;
+                let end = start
+                    .checked_add(len)
+                    .filter(|&e| e <= base_lines.len())
+                    .ok_or_else(|| StoreError::Internal("line delta range out of bounds".into()))?;
+                for &line in &base_lines[start..end] {
+                    out.extend_from_slice(line);
+                }
+                p += 9;
+            }
+            1 if p + 5 <= delta.len() => {
+                let blen = u32::from_le_bytes(delta[p + 1..p + 5].try_into().unwrap()) as usize;
+                let end = p
+                    .checked_add(5)
+                    .and_then(|s| s.checked_add(blen))
+                    .filter(|&e| e <= delta.len())
+                    .ok_or_else(|| {
+                        StoreError::Internal("line delta literal out of bounds".into())
+                    })?;
+                out.extend_from_slice(&delta[p + 5..end]);
+                p = end;
+            }
+            other => return Err(StoreError::Internal(format!("bad line delta op {other}"))),
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes `old_body` against a newer `new_body` and returns the smaller
+/// reverse-delta representation `(blob, codec)` when it beats `old_stored_len`.
+fn encode_reverse_delta(
+    new_body: &[u8],
+    old_body: &[u8],
+    old_stored_len: usize,
+) -> Option<(Vec<u8>, i64)> {
+    let patch = encode_line_delta(new_body, old_body);
+    let (blob, codec) = encode_blob(&patch);
+    if blob.len() < old_stored_len {
+        let delta_codec = if codec == CODEC_ZSTD {
+            CODEC_REV_DELTA_ZSTD
+        } else {
+            CODEC_REV_DELTA_RAW
+        };
+        Some((blob, delta_codec))
+    } else {
+        None
+    }
+}
+
+fn decode_text_chain(conn: &Connection, text_id: i64) -> Result<String, StoreError> {
+    let mut chain = Vec::new();
+    let mut cur = text_id;
+    let sql = "SELECT body, raw_len, codec, base_id FROM texts WHERE text_id = ?1";
+    loop {
+        let mut stmt = conn.prepare_cached(sql).map_err(map_sql_err)?;
+        let (blob, raw_len, codec, base_id): (Vec<u8>, i64, i64, Option<i64>) = stmt
+            .query_row([cur], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(map_sql_err)?;
+        let raw_len = usize::try_from(raw_len)
+            .map_err(|_| StoreError::Internal(format!("negative raw_len for text_id {cur}")))?;
+        chain.push((cur, blob, raw_len, codec));
+        match base_id {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    chain.reverse();
+    let mut current = Vec::new();
+    for (id, blob, raw_len, codec) in chain {
+        current = match codec {
+            CODEC_RAW => blob,
+            CODEC_ZSTD => zstd::bulk::decompress(&blob, raw_len)
+                .map_err(|e| StoreError::Internal(format!("text zstd decompress {id}: {e}")))?,
+            CODEC_REV_DELTA_RAW => decode_line_delta(&current, &blob)?,
+            CODEC_REV_DELTA_ZSTD => {
+                // Stream decode avoids assuming an upper bound on patch length.
+                let patch = zstd::stream::decode_all(Cursor::new(&blob)).map_err(|e| {
+                    StoreError::Internal(format!("text delta zstd decompress {id}: {e}"))
+                })?;
+                decode_line_delta(&current, &patch)?
+            }
+            other => {
+                return Err(StoreError::Internal(format!(
+                    "unknown text codec {other} for text_id {id}"
+                )));
+            }
+        };
+        if current.len() != raw_len {
+            return Err(StoreError::Internal(format!(
+                "text length mismatch for text_id {id}: got {} expected {raw_len}",
+                current.len()
+            )));
+        }
+    }
+    String::from_utf8(current).map_err(|e| StoreError::Internal(format!("text utf8: {e}")))
+}
+
+fn is_fts_token_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn token_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, ch) in text.char_indices() {
+        if is_fts_token_char(ch) {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            spans.push((s, i));
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, text.len()));
+    }
+    spans
+}
+
+fn matches_query_token(token: &str, query_tok: &str) -> bool {
+    let token_lower = token.to_lowercase();
+    if query_tok.len() >= FTS_PREFIX_MIN_LEN {
+        token_lower.starts_with(query_tok)
+    } else {
+        token_lower == query_tok
+    }
+}
+
+/// Builds a lexical snippet of up to `SNIPPET_TOKENS` tokens from `body`,
+/// approximating SQLite's `snippet(words, 2, '', '', '...', 24)`.
+fn make_snippet(body: &str, query: &str) -> String {
+    let spans = token_spans(body);
+    if spans.is_empty() {
+        return truncate_chars(body, SNIPPET_CHARS);
+    }
+    let query_tokens: Vec<String> = tokenize_fts_query(query)
+        .into_iter()
+        .map(|t| t.to_lowercase())
+        .collect();
+    if spans.len() <= SNIPPET_TOKENS {
+        return body[spans[0].0..spans[spans.len() - 1].1].to_owned();
+    }
+
+    // Track which query token (if any) each body token matches.
+    let mut hit_bits: Vec<u32> = Vec::with_capacity(spans.len());
+    for &(s, e) in &spans {
+        let tok = &body[s..e];
+        let mut mask = 0u32;
+        for (qi, qt) in query_tokens.iter().enumerate() {
+            if matches_query_token(tok, qt) {
+                mask |= 1u32 << qi;
+            }
+        }
+        hit_bits.push(mask);
+    }
+
+    // Pick the 24-token window with the most distinct matched query tokens,
+    // breaking ties by total matched tokens, then favoring matches near the
+    // center of the window (instead of sitting at the last token).
+    let last_start = spans.len() - SNIPPET_TOKENS;
+    let mut best_start = 0usize;
+    let mut best_score = (0u32, 0u32, 0isize);
+    let half = (SNIPPET_TOKENS / 2) as isize;
+    for start in 0..=last_start {
+        let mut distinct = 0u32;
+        let mut total = 0u32;
+        let mut edge_dist = 0isize;
+        for (offset, &mask) in hit_bits[start..start + SNIPPET_TOKENS].iter().enumerate() {
+            if mask != 0 {
+                distinct |= mask;
+                total += 1;
+                edge_dist += half - (offset as isize - half).abs();
+            }
+        }
+        let score = (distinct.count_ones(), total, edge_dist);
+        if score > best_score {
+            best_score = score;
+            best_start = start;
+        }
+    }
+
+    let end = best_start + SNIPPET_TOKENS - 1;
+    let mut out = String::new();
+    if best_start > 0 {
+        out.push_str("...");
+    }
+    out.push_str(&body[spans[best_start].0..spans[end].1]);
+    if end + 1 < spans.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+fn truncate_chars(body: &str, max: usize) -> String {
+    let mut out: String = body.chars().take(max).collect();
+    if body.chars().count() > max {
+        out.push_str("...");
+    }
+    out
+}
 
 struct PotSqlite {
     conn: Connection,
@@ -386,15 +705,20 @@ fn manifest(
     slug: &str,
     revision: Option<u32>,
 ) -> Result<Option<Manifest>, StoreError> {
-    let sql = "SELECT manifest FROM revisions JOIN documents USING (slug)
+    let sql = "SELECT manifest, raw_len FROM revisions JOIN documents USING (slug)
                WHERE slug = ?1 AND revision = COALESCE(?2, current)";
-    let stored: Option<String> = conn
-        .query_row(sql, params![slug, revision], |row| row.get(0))
+    let stored: Option<(Vec<u8>, i64)> = conn
+        .query_row(sql, params![slug, revision], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()
         .map_err(map_sql_err)?;
     stored
-        .map(|text| {
-            serde_json::from_str(&text)
+        .map(|(blob, raw_len)| {
+            let raw_len = usize::try_from(raw_len)
+                .map_err(|_| StoreError::Internal(format!("negative manifest raw_len for {slug}")))?;
+            let bytes = decode_manifest(&blob, raw_len)?;
+            serde_json::from_slice(&bytes)
                 .map_err(|error| StoreError::Internal(format!("manifest of {slug}: {error}")))
         })
         .transpose()
@@ -407,13 +731,19 @@ fn text(
     seq: u32,
     revision: Option<u32>,
 ) -> Result<Option<(i64, String)>, StoreError> {
-    let sql = "SELECT text_id, body FROM texts
+    let sql = "SELECT text_id FROM texts
                WHERE slug = ?1 AND section = ?2 AND seq = ?3 AND since <= ?4
                ORDER BY since DESC LIMIT 1";
     let revision = revision.unwrap_or(u32::MAX);
     let params = params![slug, section, seq, revision];
-    let found = rows(conn, sql, params, |row| Ok((row.get(0)?, row.get(1)?)));
-    Ok(found?.pop())
+    let found: Option<i64> = conn
+        .query_row(sql, params, |row| row.get(0))
+        .optional()
+        .map_err(map_sql_err)?;
+    match found {
+        Some(text_id) => Ok(Some((text_id, decode_text_chain(conn, text_id)?))),
+        None => Ok(None),
+    }
 }
 
 fn load(conn: &Connection, manifest: Manifest) -> Result<document::Revision, StoreError> {
@@ -445,15 +775,41 @@ fn history(conn: &Connection, slug: &str) -> Result<Vec<document::Revision>, Sto
 }
 
 /// Stores the next revision, and only the texts that are new in it.
+///
+/// The newest row of each `(slug, section, seq)` is stored full (zstd level 3)
+/// so current reads stay O(1); the immediately prior row is rewritten as a
+/// reverse line delta against the new row when that saves bytes.
 fn store(conn: &Connection, revision: &document::Revision, at: Revision) -> Result<(), StoreError> {
     let document::Revision { manifest, texts } = revision;
     let (slug, number) = (&manifest.doc, manifest.revision);
     for ((section, seq), body) in texts {
         let before = text(conn, slug, section, *seq, None)?;
-        if before.is_none_or(|(_, before)| &before != body) {
-            let sql = "INSERT INTO texts (slug, section, seq, since, body)
-                       VALUES (?1, ?2, ?3, ?4, ?5)";
-            run(conn, sql, params![slug, section, seq, number, body])?;
+        if before.as_ref().is_none_or(|(_, old)| old != body) {
+            let (blob, codec) = encode_blob(body.as_bytes());
+            let sql = "INSERT INTO texts (slug, section, seq, since, body, raw_len, codec, base_id)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)";
+            run(
+                conn,
+                sql,
+                params![slug, section, seq, number, blob, body.len() as i64, codec],
+            )?;
+            let new_id = conn.last_insert_rowid();
+            if let Some((old_id, old_body)) = before {
+                let old_len: i64 = conn
+                    .query_row(
+                        "SELECT length(body) FROM texts WHERE text_id = ?1",
+                        [old_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sql_err)?;
+                if let Some((pblob, delta_codec)) =
+                    encode_reverse_delta(body.as_bytes(), old_body.as_bytes(), old_len as usize)
+                {
+                    let sql = "UPDATE texts SET body = ?1, codec = ?2, base_id = ?3
+                               WHERE text_id = ?4";
+                    run(conn, sql, params![pblob, delta_codec, new_id, old_id])?;
+                }
+            }
         }
     }
     write_manifest(conn, manifest)?;
@@ -471,18 +827,22 @@ fn store(conn: &Connection, revision: &document::Revision, at: Revision) -> Resu
 }
 
 fn write_manifest(conn: &Connection, manifest: &Manifest) -> Result<(), StoreError> {
-    let text =
-        serde_json::to_string(manifest).map_err(|error| StoreError::Internal(error.to_string()))?;
-    let sql = "INSERT OR REPLACE INTO revisions (slug, revision, manifest) VALUES (?1, ?2, ?3)";
-    run(conn, sql, params![manifest.doc, manifest.revision, text])?;
+    let raw =
+        serde_json::to_vec(manifest).map_err(|error| StoreError::Internal(error.to_string()))?;
+    let (blob, _) = encode_blob(&raw);
+    let sql = "INSERT OR REPLACE INTO revisions (slug, revision, manifest, raw_len)
+               VALUES (?1, ?2, ?3, ?4)";
+    run(
+        conn,
+        sql,
+        params![manifest.doc, manifest.revision, blob, raw.len() as i64],
+    )?;
     Ok(())
 }
 
 /// Takes one chunk out of the index.
 fn forget(conn: &Connection, chunk_id: i64, gone: &mut Vec<u32>) -> Result<(), StoreError> {
-    let sql = "INSERT INTO words (words, rowid, title, label, body)
-               SELECT 'delete', chunk_id, title, label, body FROM shown WHERE chunk_id = ?1";
-    run(conn, sql, [chunk_id])?;
+    run(conn, "DELETE FROM words WHERE rowid = ?1", [chunk_id])?;
     let sql = "SELECT window_id FROM windows WHERE chunk_id = ?1";
     gone.extend(rows(conn, sql, [chunk_id], |row| row.get::<_, u32>(0))?);
     // The windows go with it.
@@ -728,7 +1088,6 @@ struct Candidate {
     lexical_rank: Option<usize>,
     semantic_rank: Option<usize>,
     similarity: Option<f64>,
-    snippet: Option<String>,
 }
 
 impl Candidate {
@@ -744,17 +1103,32 @@ impl SqliteResourceStore {
     /// The next pending windows and their texts.
     fn pending(&self, pot_id: &PotId, limit: usize) -> Result<Vec<(u32, String)>, StoreError> {
         self.read(pot_id, |conn| {
-            let sql = "SELECT window_id, ordinal, title, label, body
-                       FROM windows JOIN shown USING (chunk_id)
+            let sql = "SELECT window_id, ordinal, title, label, text_id, safe
+                       FROM windows JOIN chunks USING (chunk_id)
                        WHERE embedded = 0 ORDER BY window_id LIMIT ?1";
-            rows(conn, sql, [limit as i64], |row| {
-                let texts: [String; 3] = [row.get(2)?, row.get(3)?, row.get(4)?];
-                let [title, label, body] = &texts;
-                let ordinal: i64 = row.get(1)?;
-                let windows = embedding_windows(title, label, body);
-                let window = windows.into_iter().nth(ordinal as usize);
-                Ok((row.get(0)?, window.unwrap_or_default()))
-            })
+            let items: Vec<(u32, i64, String, String, i64, Option<String>)> =
+                rows(conn, sql, [limit as i64], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })?;
+            items
+                .into_iter()
+                .map(|(window_id, ordinal, title, label, text_id, safe)| {
+                    let body = match safe {
+                        Some(s) => s,
+                        None => decode_text_chain(conn, text_id)?,
+                    };
+                    let windows = embedding_windows(&title, &label, &body);
+                    let window = windows.into_iter().nth(ordinal as usize);
+                    Ok((window_id, window.unwrap_or_default()))
+                })
+                .collect()
         })
     }
 
@@ -906,30 +1280,27 @@ impl ResourceIndex for SqliteResourceStore {
         self.read(pot_id, |conn| {
             let mut found: HashMap<i64, Candidate> = HashMap::new();
             if let Some(words) = build_fts5_match_expression(query) {
-                let hits: Vec<(i64, String)> = match docs {
+                let hits: Vec<i64> = match docs {
                     Some(docs) => {
-                        let sql = "SELECT words.rowid, snippet(words, 2, '', '', '...', 24)
+                        let sql = "SELECT words.rowid
                                    FROM words JOIN chunks ON chunk_id = words.rowid
                                    WHERE words MATCH ?1 AND slug IN (SELECT value FROM json_each(?2))
                                    ORDER BY bm25(words, 2.0, 1.5, 1.0), words.rowid LIMIT ?3";
                         rows(conn, sql, params![words, docs, pool as i64], |row| {
-                            Ok((row.get(0)?, row.get(1)?))
+                            row.get(0)
                         })?
                     }
                     None => {
-                        let sql = "SELECT words.rowid, snippet(words, 2, '', '', '...', 24)
+                        let sql = "SELECT words.rowid
                                    FROM words
                                    WHERE words MATCH ?1
                                    ORDER BY bm25(words, 2.0, 1.5, 1.0), words.rowid LIMIT ?2";
-                        rows(conn, sql, params![words, pool as i64], |row| {
-                            Ok((row.get(0)?, row.get(1)?))
-                        })?
+                        rows(conn, sql, params![words, pool as i64], |row| row.get(0))?
                     }
                 };
-                for (place, (chunk, snippet)) in hits.into_iter().enumerate() {
+                for (place, chunk) in hits.into_iter().enumerate() {
                     let candidate = found.entry(chunk).or_default();
                     candidate.lexical_rank = Some(place + 1);
-                    candidate.snippet = Some(snippet);
                 }
             }
             for (place, (chunk, similarity)) in chunks_of(conn, &near)?.into_iter().enumerate() {
@@ -940,49 +1311,76 @@ impl ResourceIndex for SqliteResourceStore {
             let mut found: Vec<_> = found.into_iter().collect();
             found.sort_by(|(a, x), (b, y)| y.score().total_cmp(&x.score()).then(a.cmp(b)));
             found.truncate(limit);
-            let hits = found.into_iter().map(|(chunk, one)| hit(conn, chunk, one));
+            let hits = found
+                .into_iter()
+                .map(|(chunk, one)| hit(conn, chunk, one, query));
             hits.collect()
         })
     }
 }
 
-fn hit(conn: &Connection, chunk: i64, found: Candidate) -> Result<ResourceHit, StoreError> {
+fn hit(
+    conn: &Connection,
+    chunk: i64,
+    found: Candidate,
+    query: &str,
+) -> Result<ResourceHit, StoreError> {
     let sql = "SELECT slug, section, seq, current, chunks.title, chunks.label, source_ref,
-                      length(body), substr(body, 1, ?2)
-               FROM chunks JOIN documents USING (slug) JOIN shown USING (chunk_id)
+                      chunks.text_id, chunks.safe
+               FROM chunks JOIN documents USING (slug)
                WHERE chunk_id = ?1";
-    let params = params![chunk, SNIPPET_CHARS as i64];
-    let hit = conn.query_row(sql, params, |row| {
-        let chars: i64 = row.get(7)?;
-        let start: String = row.get(8)?;
-        let cut = if chars as usize > SNIPPET_CHARS {
-            "..."
-        } else {
-            ""
-        };
-        Ok(ResourceHit {
-            id: ResourceId {
-                doc: row.get(0)?,
-                section: row.get(1)?,
-                seq: row.get(2)?,
-                revision: row.get(3)?,
-            },
-            section_title: row.get(4)?,
-            label: row.get(5)?,
-            source_ref: row.get(6)?,
-            snippet: start + cut,
-            chars: chars as usize,
-            score: found.score(),
-            lexical_rank: found.lexical_rank,
-            semantic_rank: found.semantic_rank,
-            similarity: found.similarity,
+    let (doc, section, seq, current, section_title, label, source_ref, text_id, safe): (
+        String,
+        String,
+        u32,
+        Option<u32>,
+        String,
+        String,
+        Option<String>,
+        i64,
+        Option<String>,
+    ) = conn
+        .query_row(sql, [chunk], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            ))
         })
-    });
-    let mut hit = hit.map_err(map_sql_err)?;
-    if let Some(snippet) = found.snippet {
-        hit.snippet = snippet;
-    }
-    Ok(hit)
+        .map_err(map_sql_err)?;
+    let body = match safe {
+        Some(s) => s,
+        None => decode_text_chain(conn, text_id)?,
+    };
+    let chars = body.chars().count();
+    let snippet = if found.lexical_rank.is_some() {
+        make_snippet(&body, query)
+    } else {
+        truncate_chars(&body, SNIPPET_CHARS)
+    };
+    Ok(ResourceHit {
+        id: ResourceId {
+            doc,
+            section,
+            seq,
+            revision: current,
+        },
+        section_title,
+        label,
+        source_ref,
+        snippet,
+        chars,
+        score: found.score(),
+        lexical_rank: found.lexical_rank,
+        semantic_rank: found.semantic_rank,
+        similarity: found.similarity,
+    })
 }
 
 #[cfg(test)]
@@ -1089,5 +1487,124 @@ mod tests {
         drop(reader);
         bulk.sync_pot(&pot).unwrap();
         assert_eq!(fs::metadata(&wal_path).map_or(0, |m| m.len()), 0);
+    }
+
+    #[test]
+    fn line_delta_and_zstd_roundtrip_edge_cases() {
+        let cases: &[(&str, &str)] = &[
+            ("", ""),
+            ("", "hello"),
+            ("hello", ""),
+            ("no trailing newline", "no trailing newline!"),
+            (
+                "line one\nline two\nline three\nline four\n",
+                "line one\nLINE TWO\nline three\nline four\nextra\n",
+            ),
+            ("αβγ\nδεζ\nηθι\n", "αβγ\nNEW\nηθι"),
+        ];
+        for &(base, target) in cases {
+            let delta = encode_line_delta(base.as_bytes(), target.as_bytes());
+            let decoded = decode_line_delta(base.as_bytes(), &delta).unwrap();
+            assert_eq!(decoded, target.as_bytes());
+        }
+        assert!(decode_line_delta(b"a\nb\n", &[0, 5, 0, 0, 0, 1, 0, 0, 0]).is_err());
+        assert!(decode_line_delta(b"a\nb\n", &[1, 10, 0, 0, 0, b'x']).is_err());
+        assert!(decode_line_delta(b"a\nb\n", &[9]).is_err());
+
+        let small = b"short text";
+        let (raw, codec) = encode_blob(small);
+        assert_eq!(codec, CODEC_RAW);
+        assert_eq!(decode_manifest(&raw, small.len()).unwrap(), small);
+
+        let big = "repeated paragraph about sqlite durability and wal checkpoints.\n".repeat(20);
+        let (comp, codec) = encode_blob(big.as_bytes());
+        assert_eq!(codec, CODEC_ZSTD);
+        assert!(comp.len() < big.len());
+        assert_eq!(decode_manifest(&comp, big.len()).unwrap(), big.as_bytes());
+    }
+
+    #[test]
+    fn reverse_delta_chain_reads_every_revision_byte_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        let pot = PotId::from("delta-test");
+        let base_lines: Vec<String> = (0..40)
+            .map(|i| format!("Line {i:02}: storage optimization notes for document store."))
+            .collect();
+        let mut versions = Vec::new();
+        for rev in 0..5u32 {
+            let mut lines = base_lines.clone();
+            lines[(rev * 5) as usize] = format!("Changed line at revision {}", rev + 1);
+            let body = lines.join("\n");
+            let (imported, _) = store
+                .import(&pot, "guide", sample_source(&body), Revision(u64::from(rev + 1)))
+                .unwrap();
+            assert_eq!(imported.revision.manifest.revision, rev + 1);
+            versions.push(body);
+        }
+
+        // Every revision reads back byte-for-byte identically.
+        for (idx, expected) in versions.iter().enumerate() {
+            let id = ResourceId {
+                doc: "guide".into(),
+                section: "body".into(),
+                seq: 0,
+                revision: Some((idx + 1) as u32),
+            };
+            assert_eq!(store.texts(&pot, &[id]).unwrap(), vec![Some(expected.clone())]);
+        }
+
+        // Newest row stays full (base_id IS NULL); older rows use reverse deltas.
+        let (newest_base, delta_rows): (Option<i64>, i64) = store
+            .read(&pot, |conn| {
+                let b: Option<i64> = conn
+                    .query_row(
+                        "SELECT base_id FROM texts WHERE slug = 'guide' ORDER BY since DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sql_err)?;
+                let d: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM texts WHERE slug = 'guide' AND base_id IS NOT NULL",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sql_err)?;
+                Ok((b, d))
+            })
+            .unwrap();
+        assert!(newest_base.is_none());
+        assert_eq!(delta_rows, 4);
+
+        // content_hash decodes compressed manifests cleanly.
+        let hash = store.content_hash(&pot).unwrap();
+        assert_eq!(hash.len(), 64);
+    }
+
+    #[test]
+    fn make_snippet_respects_token_boundaries_prefixes_and_windows() {
+        let filler: String = (0..35).map(|i| format!("filler{i}")).collect::<Vec<_>>().join(" ");
+        // Short token (< 4 chars) must not match inside "catalog" when "log" exists later.
+        let body = format!("catalog {filler} exact log entry here");
+        let snip = make_snippet(&body, "log");
+        assert!(snip.contains("exact log entry"), "got: {snip}");
+        assert!(snip.starts_with("..."), "got: {snip}");
+
+        // 4+ char token matches by prefix ("durab" matches "durability").
+        let body2 = format!("{filler} sqlite durability checkpoint");
+        let snip2 = make_snippet(&body2, "durab");
+        assert!(snip2.contains("durability"), "got: {snip2}");
+
+        // Unicode case folding matches non-ASCII terms.
+        let body3 = format!("{filler} résumé notes end");
+        let snip3 = make_snippet(&body3, "RÉSUMÉ");
+        assert!(snip3.contains("résumé"), "got: {snip3}");
+
+        // Match absent from body falls back to the first 24 tokens.
+        let body4 = (0..30).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let snip4 = make_snippet(&body4, "absent");
+        assert!(snip4.starts_with("word0 "), "got: {snip4}");
+        assert!(snip4.ends_with("word23..."), "got: {snip4}");
     }
 }
