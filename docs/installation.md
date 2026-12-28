@@ -120,6 +120,8 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
    Back up custom Ladybug and FalkorDB Lite paths separately, even inside the Potpie home. Include the adjacent Ladybug `.wal` file or FalkorDB Lite `appendonlydir` directory if present. Keep these files available for a restore.
 
+   On Unix, back up the targets of symbolic links separately. If `resources` is a symbolic link, setup saves the link without copying the data it points to. A restore still needs that data.
+
 3. [Build from source](#build-from-source) or use the installer once published. Keep agents and scripts stopped until you verify the conversion.
 
 4. Return to your project. For the default macOS or Linux installer, put its directory first in this shell. The installer leaves the Python command in place:
@@ -147,7 +149,7 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
 6. If the results match, remove the Python release with `uv tool uninstall potpie` or `python3 -m pip uninstall potpie` in its environment. If the installer left the old command on `PATH`, rerun the installer. Check `potpie --version` in a new terminal.
 
-Setup moves only the standard store locations into the home's `backups` directory. It leaves other graph paths in place, including a custom file such as `$CONTEXT_ENGINE_HOME/graph.db`.
+Setup moves standard store directories into the home's `backups` directory with all their contents. For example, `$CONTEXT_ENGINE_HOME/context_graph/custom.db` moves with `context_graph`. A custom file outside the standard store locations, such as `$CONTEXT_ENGINE_HOME/graph.db`, stays in place.
 
 Setup keeps pots, records, history, and documents. Each pot also keeps the original form of every plan, receipt, and inbox item, and any part of a record that the new format has no place for. Records and documents that belonged to no pot are kept too, and setup names the pot that holds them. A graph plan that was proposed and not committed becomes a conflict, so propose it again. Its original status stays with the plan. If an older Potpie writes during the upgrade, setup converts the home again so that the write is kept.
 

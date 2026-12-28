@@ -72,15 +72,17 @@ potpie graph bulk apply --pot "$POT" --file changes.ndjson --chunk-size 100 \
 	--idempotency-key checkout-import-v1 --manifest progress.json --verify
 ```
 
-Each chunk commits separately. Keep `progress.json`. The CLI replaces the manifest on each run and skips earlier chunks without checking them.
+Each chunk commits separately. Keep every report. The CLI replaces the manifest on each run and skips earlier chunks without checking them. A retry can also reuse an existing commit without reapplying its changes.
 
 1. Confirm the original home or server. Rebuild `POT` with the original host prefix and the `pot_id` from `progress.json`. Stop if you cannot confirm the destination.
-2. If anyone reset the pot, **do not resume with `--start-chunk`**. A reset can remove earlier writes without changing the pot ID. Compare the full input with the current graph and review a new batch for the missing changes.
-3. Use `chunks` to locate the first unfinished chunk, counting from 1. For an unknown outcome, run `potpie graph history --plan <plan-id> --pot "$POT"`. A failed verification alone does not mean the commit failed.
-4. Before skipping any chunk, check its intended effects against the current graph. For example, use `potpie graph neighborhood --entity service:checkout --pot "$POT"` to check the dependency above. A saved commit receipt cannot tell you whether a later change removed it. Stop if you cannot confirm every change you plan to skip.
-5. Repeat the apply command with the same input, chunk size, and key. Add `--start-chunk N` with the first unfinished index. Change the report path to `--manifest retry.json`.
+2. Pause other writers, including automated jobs, until you finish the retry and check the result. If you cannot keep the pot free of other writes, stop. The CLI does not lock the pot across chunks.
+3. Review `chunks` in all reports. For an unknown outcome, run `potpie graph history --plan <plan-id> --pot "$POT"`. A failed verification alone does not mean the commit failed.
+4. Check the current effects of **every committed chunk**, including later chunks that succeeded after a failure with `--continue-on-error`. For example, check the dependency above with `potpie graph neighborhood --entity service:checkout --pot "$POT"`.
+5. If the pot was reset or any prior change is missing or uncertain, **do not resume with `--start-chunk`**. Compare the full input with the current graph and review a new batch for any missing changes.
+6. Otherwise, repeat the apply command with the same input, chunk size, and key. Add `--start-chunk N` for the first unfinished chunk, counting from 1. Use a new report path such as `--manifest retry.json`.
+7. Check the full batch against the graph before allowing other writes again. A successful retry alone does not verify the skipped chunks.
 
-With `--continue-on-error`, later chunks can commit after a failure. Do not replay those chunks without their original idempotency keys.
+If another writer changes the pot during recovery, stop and repeat the checks before continuing.
 
 ## Undo a commit
 
