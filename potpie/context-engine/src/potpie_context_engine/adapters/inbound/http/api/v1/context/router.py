@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Optional
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -38,6 +39,7 @@ from potpie_context_engine.application.use_cases.submit_raw_episode import (
 )
 from potpie_context_engine.bootstrap.ingestion_server import IngestionServerContainer
 from potpie_context_engine.core.actor import Actor, ActorSurface, normalize_surface
+from potpie_context_engine.core.runtime import bridged_to_running_loop
 from potpie_context_engine.domain.ingestion_event_models import (
     EventListFilters,
     IngestionEventStatus,
@@ -357,6 +359,9 @@ def create_context_router(
     resolution; pot-scoped access checks are inside the policy adapter.
     """
     router = APIRouter()
+    # Timeline reads may hydrate a large graph. Limit concurrent scans here so
+    # they leave the event loop and other routes' worker capacity available.
+    timeline_read_limiter = CapacityLimiter(2)
 
     def _resolve_actor(auth_user: Any, request: Request) -> Actor:
         """Derive Actor from the authenticated principal only.
@@ -1011,25 +1016,23 @@ def create_context_router(
                 raise HTTPException(
                     status_code=422, detail="window is out of range"
                 ) from exc
-        envelope = container.graph.resolve(
-            TimelineResolveRequest(
-                pot_id=pot_id,
-                include=("timeline",),
-                scope={
-                    "services": [s.strip() for s in (service or []) if s and s.strip()]
-                },
-                since=resolved_since,
-                until=until,
-                include_invalidated=include_invalidated,
-                max_items=limit,
-                metadata={"http_timeline": True},
-                verb_classes=frozenset(
-                    value.strip().lower()
-                    for value in (verb_class or [])
-                    if value.strip()
-                ),
-            )
+        request = TimelineResolveRequest(
+            pot_id=pot_id,
+            include=("timeline",),
+            scope={"services": [s.strip() for s in (service or []) if s and s.strip()]},
+            since=resolved_since,
+            until=until,
+            include_invalidated=include_invalidated,
+            max_items=limit,
+            metadata={"http_timeline": True},
+            verb_classes=frozenset(
+                value.strip().lower() for value in (verb_class or []) if value.strip()
+            ),
         )
+        with bridged_to_running_loop():
+            envelope = await to_thread.run_sync(
+                container.graph.resolve, request, limiter=timeline_read_limiter
+            )
         envelope_payload = envelope.to_dict()
 
         items: list[dict[str, Any]] = []

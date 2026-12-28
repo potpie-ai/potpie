@@ -158,15 +158,20 @@ class TimelineReader:
         window_after: datetime | None,
         window_before: datetime | None,
     ) -> list[ClaimRow]:
+        if (
+            req.timeline_verb_classes is not None
+            and window_after is not None
+            and window_before is not None
+            and window_after > window_before
+        ):
+            return []
         anchor_keys = tuple(_timeline_anchor_keys(scope_filters))
         identity = exact_identity(req.query)
-        # Event kind and source time can depend on hydrated activity edges.
-        # A seed cap would let unrelated edges hide matches before those checks.
+        # HTTP timelines apply the limit after hydrating and filtering events.
+        # Claim order and claim timestamps can differ from source event order.
         query_limit = (
             None
-            if identity
-            or req.timeline_verb_classes
-            or (req.timeline_verb_classes is not None and req.until is not None)
+            if identity or req.timeline_verb_classes is not None
             else max(req.max_items * 20, 200)
         )
         # An identifier is a lookup key, not prose for the ANN.

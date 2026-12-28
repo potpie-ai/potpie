@@ -9,6 +9,7 @@ activity shape the UI consumes.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -138,6 +139,19 @@ def test_timeline_window_and_scope() -> None:
     assert body["window"]["since"] is not None
 
 
+def test_timeline_resolves_graph_off_the_event_loop(monkeypatch) -> None:
+    resolve = DefaultGraphService.resolve
+
+    def resolve_in_worker(self, request):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return resolve(self, request)
+
+    monkeypatch.setattr(DefaultGraphService, "resolve", resolve_in_worker)
+    response = _client().get(f"{API}/pots/pot-1/timeline")
+    assert response.status_code == 200, response.text
+
+
 def test_timeline_verb_class_filter() -> None:
     client = _client()
     resp = client.get(
@@ -208,6 +222,46 @@ def test_timeline_limits_and_returns_events_newest_first(limit: int) -> None:
     assert resp.status_code == 200, resp.text
     expected = ["Newest event", "Older high-strength event", "PR #1 idempotency merged"]
     assert [item["title"] for item in resp.json()["items"]] == expected[:limit]
+
+
+@pytest.mark.parametrize("service", ["web", None])
+def test_default_timeline_finds_recent_events_past_old_history(
+    service: str | None,
+) -> None:
+    history = [
+        _touched(
+            f"activity:old-{index}",
+            "service:web",
+            verb_class="code_change",
+            fact=f"Old event {index}",
+            age_days=90,
+        )
+        for index in range(600)
+    ]
+    recent_event = datetime.now(timezone.utc) - timedelta(hours=12)
+    # A legacy row may store its source event time separately from valid_at.
+    latest = replace(
+        _touched(
+            "activity:latest",
+            "service:web",
+            verb_class="deployment",
+            fact="Latest deployment",
+            age_days=100,
+        ),
+        properties={
+            "verb_class": "deployment",
+            "occurred_at": recent_event.isoformat(),
+        },
+    )
+    response = _client(*history, latest).get(
+        f"{API}/pots/pot-1/timeline", params={"service": service} if service else {}
+    )
+    assert response.status_code == 200, response.text
+    assert [item["title"] for item in response.json()["items"]] == [
+        "Latest deployment",
+        "Deploy rev-1 to prod",
+        "PR #1 idempotency merged",
+    ]
 
 
 @pytest.mark.parametrize("naive", [False, True])
