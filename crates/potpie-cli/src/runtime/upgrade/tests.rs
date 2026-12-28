@@ -1012,6 +1012,38 @@ fn a_restore_puts_the_pots_and_settings_of_the_old_home_back() {
     assert!(kept.contains(&changed), "{:?}", restored.set_aside);
 }
 
+/// UPG-3: the server of the home that this one is a copy of has the last writes,
+/// and saves them there.
+#[cfg(unix)]
+#[test]
+fn a_copy_of_a_home_whose_graph_server_runs_is_refused() {
+    use std::os::unix::process::CommandExt;
+
+    let (first, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut server = std::process::Command::new("sleep")
+        .arg0("redis-server")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid_file = first.path().join("redis.pid");
+    fs::write(&pid_file, server.id().to_string()).unwrap();
+    let settings = serde_json::json!({
+        "pidfile": pid_file, "unixsocket": first.path().join("none"), "dbdir": first.path(),
+    });
+    let refused = |home: &Path| {
+        let file = home.join("falkordb.db");
+        fs::write(sources::beside(&file, ".settings"), settings.to_string()).unwrap();
+        alive::stop_graph_server(&file).unwrap_err().code
+    };
+    let codes = [refused(copy.path()), refused(first.path())];
+    let is_alive = server.try_wait().unwrap().is_none();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(is_alive);
+    // Nobody answers for the first one, so somebody else can use it.
+    assert_eq!(codes, ["old_graph_unsaved", "home_in_use"]);
+}
+
 /// UPG-12: `config set` of this release moves the settings into `global`.
 #[test]
 fn an_upgrade_finds_the_graph_in_both_layouts_of_the_settings() {
