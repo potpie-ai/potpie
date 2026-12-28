@@ -92,6 +92,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const loadRequestRef = useRef(0);
+  const searchRequestRef = useRef(0);
 
   const [view, setViewState] = useState<"graph" | "timeline" | "commits">(
     typeof location !== "undefined" && location.hash === "#commits"
@@ -209,6 +210,8 @@ export default function App() {
     const target = parsePotKey(key);
     if (!target || !pots.some((p) => sameTarget(p, target))) return;
     setActive(target);
+    setData(EMPTY);
+    setStatus(null);
     const url = new URL(location.href);
     url.searchParams.set("host", target.origin);
     url.searchParams.set("pot", target.id);
@@ -216,27 +219,49 @@ export default function App() {
     await loadPot(target);
   };
 
-  const expand = useCallback(
-    async (node: GraphNode) => {
+  const loadNeighborhood = useCallback(
+    async (key: string, selectResult = false) => {
       if (!activeId) return;
+      const loadId = loadRequestRef.current;
       try {
-        const nb = await api.neighborhood(node.key, 1, activeId, activeHost);
+        const nb = await api.neighborhood(key, 1, activeId, activeHost);
+        if (loadId !== loadRequestRef.current) return;
         setData((cur) => mergeGraph(cur, { nodes: nb.nodes, edges: nb.edges }));
-      } catch (e: any) {
-        setError(e?.message || String(e));
+        if (selectResult) {
+          const found = nb.nodes.find((node) => node.id === key);
+          if (found) setSelected(found);
+        }
+      } catch (error) {
+        if (loadId === loadRequestRef.current) {
+          setError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
     [activeId, activeHost],
   );
 
+  const expand = useCallback(
+    (node: GraphNode) => {
+      void loadNeighborhood(node.key);
+    },
+    [loadNeighborhood],
+  );
+
   const runSearch = async (e: FormEvent) => {
     e.preventDefault();
-    if (!query.trim() || !activeId) return;
+    const term = query.trim();
+    if (!term || !activeId) return;
+    const loadId = loadRequestRef.current;
+    const searchId = ++searchRequestRef.current;
+    const isCurrent = () =>
+      loadId === loadRequestRef.current && searchId === searchRequestRef.current;
     try {
-      const r = await api.search(query.trim(), activeId, activeHost);
-      setResults(r.entities || []);
-    } catch (err: any) {
-      setError(err?.message || String(err));
+      const r = await api.search(term, activeId, activeHost);
+      if (isCurrent()) setResults(r.entities || []);
+    } catch (error) {
+      if (isCurrent()) {
+        setError(error instanceof Error ? error.message : String(error));
+      }
     }
   };
 
@@ -245,11 +270,7 @@ export default function App() {
     if (inGraph) {
       setSelected(inGraph);
     } else {
-      api.neighborhood(key, 1, activeId || undefined, activeHost).then((nb) => {
-        setData((cur) => mergeGraph(cur, { nodes: nb.nodes, edges: nb.edges }));
-        const found = nb.nodes.find((n) => n.id === key);
-        if (found) setSelected(found);
-      }).catch((e: any) => setError(e?.message || String(e)));
+      void loadNeighborhood(key, true);
     }
   };
 
