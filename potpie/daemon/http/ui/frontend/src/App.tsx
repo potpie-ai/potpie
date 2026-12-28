@@ -91,7 +91,10 @@ export default function App() {
   const [results, setResults] = useState<SearchEntity[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const loadRequestRef = useRef(0);
+  const searchRequestRef = useRef(0);
+  const selectionRequestRef = useRef(0);
 
   const [view, setViewState] = useState<"graph" | "timeline" | "commits">(
     typeof location !== "undefined" && location.hash === "#commits"
@@ -208,7 +211,12 @@ export default function App() {
   const switchPot = async (key: string) => {
     const target = parsePotKey(key);
     if (!target || !pots.some((p) => sameTarget(p, target))) return;
+    // A graph refresh within the same pot should leave pending searches valid.
+    searchRequestRef.current += 1;
+    setSearchError(null);
     setActive(target);
+    setData(EMPTY);
+    setStatus(null);
     const url = new URL(location.href);
     url.searchParams.set("host", target.origin);
     url.searchParams.set("pot", target.id);
@@ -216,40 +224,67 @@ export default function App() {
     await loadPot(target);
   };
 
-  const expand = useCallback(
-    async (node: GraphNode) => {
+  const selectNode = useCallback((node: GraphNode | null) => {
+    selectionRequestRef.current += 1;
+    setSelected(node);
+  }, []);
+
+  const loadNeighborhood = useCallback(
+    async (key: string, selectResult = false) => {
       if (!activeId) return;
+      const loadId = loadRequestRef.current;
+      const selectionId = selectResult ? ++selectionRequestRef.current : null;
+      const isCurrentSelection = () =>
+        selectionId === null || selectionId === selectionRequestRef.current;
       try {
-        const nb = await api.neighborhood(node.key, 1, activeId, activeHost);
+        const nb = await api.neighborhood(key, 1, activeId, activeHost);
+        if (loadId !== loadRequestRef.current) return;
         setData((cur) => mergeGraph(cur, { nodes: nb.nodes, edges: nb.edges }));
-      } catch (e: any) {
-        setError(e?.message || String(e));
+        if (selectResult && isCurrentSelection()) {
+          const found = nb.nodes.find((node) => node.id === key);
+          if (found) setSelected(found);
+        }
+      } catch (error) {
+        if (loadId === loadRequestRef.current && isCurrentSelection()) {
+          setError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
     [activeId, activeHost],
   );
 
+  const expand = useCallback(
+    (node: GraphNode) => {
+      void loadNeighborhood(node.key);
+    },
+    [loadNeighborhood],
+  );
+
   const runSearch = async (e: FormEvent) => {
     e.preventDefault();
-    if (!query.trim() || !activeId) return;
+    const term = query.trim();
+    if (!term || !activeId) return;
+    const searchId = ++searchRequestRef.current;
+    const isCurrent = () => searchId === searchRequestRef.current;
     try {
-      const r = await api.search(query.trim(), activeId, activeHost);
-      setResults(r.entities || []);
-    } catch (err: any) {
-      setError(err?.message || String(err));
+      const r = await api.search(term, activeId, activeHost);
+      if (isCurrent()) {
+        setSearchError(null);
+        setResults(r.entities || []);
+      }
+    } catch (error) {
+      if (isCurrent()) {
+        setSearchError(error instanceof Error ? error.message : String(error));
+      }
     }
   };
 
   const pickResult = (key: string) => {
     const inGraph = data.nodes.find((n) => n.id === key);
     if (inGraph) {
-      setSelected(inGraph);
+      selectNode(inGraph);
     } else {
-      api.neighborhood(key, 1, activeId || undefined, activeHost).then((nb) => {
-        setData((cur) => mergeGraph(cur, { nodes: nb.nodes, edges: nb.edges }));
-        const found = nb.nodes.find((n) => n.id === key);
-        if (found) setSelected(found);
-      }).catch((e: any) => setError(e?.message || String(e)));
+      void loadNeighborhood(key, true);
     }
   };
 
@@ -515,7 +550,12 @@ export default function App() {
         /></>}
 
         <main className="main">
-          {error && <div className="error">{error}</div>}
+          {(error || searchError) && (
+            <div className="error">
+              {error && <div>{error}</div>}
+              {searchError && <div>{searchError}</div>}
+            </div>
+          )}
 
           {view !== "commits" && <><div className="canvas-stats">
             <div className="stat-pill">
@@ -582,14 +622,14 @@ export default function App() {
             <GraphView
               data={visible}
               selectedId={selected?.id || null}
-              onSelect={setSelected}
+              onSelect={selectNode}
               onExpand={expand}
             />
           ) : (
             <Timeline
               data={visible}
               selectedId={selected?.id || null}
-              onSelect={setSelected}
+              onSelect={selectNode}
             />
           )}
         </main>
