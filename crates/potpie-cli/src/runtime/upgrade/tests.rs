@@ -712,6 +712,21 @@ fn a_restore_refuses_files_that_the_old_home_did_not_have() {
     }
 }
 
+/// UPG-10: the pot had documents already, so only the new one is damage.
+#[test]
+fn a_restore_refuses_a_document_added_beside_the_old_ones() {
+    let dir = home("2.1.0");
+    let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+    let pot = backup.join("resources").join(pot_dir_name(POT_3));
+    assert!(pot.join("runbook/meta.json").is_file());
+    sources::copy(&pot.join("runbook"), &pot.join("extra")).unwrap();
+    let before = files(dir.path());
+    let refused = restore(dir.path()).unwrap_err();
+    assert_eq!(refused.code, "backup_damaged");
+    assert!(refused.message.contains("/extra/"), "{}", refused.message);
+    assert_eq!(files(dir.path()), before);
+}
+
 /// UPG-10: a look at the backup, or an old release that ran since, is no damage.
 #[test]
 fn a_restore_allows_files_without_old_data() {
