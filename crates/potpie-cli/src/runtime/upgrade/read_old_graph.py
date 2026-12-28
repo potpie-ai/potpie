@@ -121,7 +121,9 @@ def read_falkordb_graph(graph, graph_name, wanted, out):
                 "result": json.loads(unpacked(props.get("payload") or "{}")),
                 # Everything else that the receipt had, which the new one cannot hold.
                 "properties": {
-                    key: value for key, value in plain(props).items() if key != "payload"
+                    key: value
+                    for key, value in plain(props).items()
+                    if key != "payload"
                 },
             }
         )
