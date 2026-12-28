@@ -1,4 +1,4 @@
-"""Replay a merge while the OSS daemon is offline, then query its verified graph."""
+"""Replay a merge while the native daemon is offline, then query its graph."""
 
 # ruff: noqa: S101 - pytest checks
 import hashlib
@@ -9,7 +9,6 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
-import sys
 import threading
 import time
 from uuid import uuid4
@@ -17,6 +16,9 @@ from uuid import uuid4
 import httpx
 import pytest
 import uvicorn
+
+from tests.support.ledger_follow import journal_progress, stream_directory
+from tests.support.native_programs import native_program
 
 
 @pytest.mark.skipif(
@@ -26,16 +28,15 @@ import uvicorn
     "shared_feed", [False, True], ids=["legacy-pot-feed", "shared-feed"]
 )
 def test_daemon_catches_up_without_a_follow_command(
-    short_socket_dir, tmp_path, monkeypatch, ledger_keyring, shared_feed
+    tmp_path, monkeypatch, ledger_keyring, shared_feed
 ):
     import psycopg
-    import potpie
-    import potpie_context_engine
-    from potpie.runtime.ledger_follow import journal_progress, stream_directory
     from event_ledger.app import build_app
     from event_ledger.store import Binding, Store
 
-    home = short_socket_dir
+    potpie = native_program("potpie")
+    home = tmp_path / "potpie-home"
+    (tmp_path / "work").mkdir()
     repo = {"id": 99, "full_name": "example/payments", "private": False}
     pr = {
         "id": 7,
@@ -55,14 +56,8 @@ def test_daemon_catches_up_without_a_follow_command(
         "HOME": str(tmp_path),
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
-        "CONTEXT_ENGINE_HOST_MODE": "in_process",
         "POTPIE_TELEMETRY_DISABLED": "1",
-        "CONTEXT_ENGINE_BACKEND": os.getenv("POTPIE_TEST_LEDGER_BACKEND", "embedded"),
         "CONTEXT_ENGINE_EMBEDDER": "none",
-        "PYTHONPATH": os.pathsep.join(
-            str(Path(pkg.__file__).resolve().parents[1])
-            for pkg in (potpie, potpie_context_engine)
-        ),
     }
     for name in (
         "LEDGER_POT_ID",
@@ -76,15 +71,9 @@ def test_daemon_catches_up_without_a_follow_command(
         env.pop(name, None)
 
     def cli(*args):
-        result = subprocess.run(  # noqa: S603 - fixed interpreter and local CLI arguments
-            [
-                sys.executable,
-                "-c",
-                "from potpie.cli.main import main; main()",
-                "--json",
-                *args,
-            ],
-            cwd=tmp_path,
+        result = subprocess.run(  # noqa: S603 - the program of this checkout
+            [potpie, "--json", *args],
+            cwd=tmp_path / "work",
             env=env,
             capture_output=True,
             text=True,
@@ -248,7 +237,6 @@ def test_daemon_catches_up_without_a_follow_command(
             POTPIE_LEDGER_TOKEN=reader,
             LEDGER_POT_ID=pot,
             LEDGER_SOURCE=source,
-            CONTEXT_ENGINE_HOST_MODE="daemon",
         )
         if shared_feed:
             env["POTPIE_LEDGER_FEED_ID"] = feed
@@ -325,7 +313,6 @@ def test_daemon_catches_up_without_a_follow_command(
         print(
             json.dumps(
                 {
-                    "graph_backend": env["CONTEXT_ENGINE_BACKEND"],
                     "citation": citation,
                     "deliveries": 2,
                     "resumed_cursor": "1",

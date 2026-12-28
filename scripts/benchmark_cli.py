@@ -1,260 +1,166 @@
-"""Measure what one ``potpie`` invocation costs against a running local daemon.
+"""Measure a release of ``potpie`` on a pot of a given size.
 
-Each command runs as its own process, the way an agent harness runs it, in a
-throwaway home with a detached daemon and an empty pot. The report gives the
-median wall time and the peak resident memory of the CLI process per command,
-and the resident memory of the idle daemon.
+Fills a throwaway home with synthetic claims, then runs each command as its own
+process, the way an agent does. It works with the native programs and with the
+Python releases, so it can compare the two::
 
-    uv run python scripts/benchmark_cli.py --runs 15
-    uv run python scripts/benchmark_cli.py --json > after.json
-    uv run python scripts/benchmark_cli.py --baseline before.json
+    python scripts/benchmark_cli.py target/release/potpie --claims 10000
+    python scripts/benchmark_cli.py old/bin/potpie --claims 10000
 
-What the numbers describe: repeat runs of an unchanged install (the first
-``resolve``, ``search`` or ``record`` after an install or an edit loads the
-operation catalog and is not what the median shows), a pot with next to
-nothing in it, embeddings off, telemetry off, ``NO_COLOR`` set, and stdout and
-stderr discarded, so no terminal styling. Peak memory is the median of each
-process's peak; the daemon's memory is one sample taken at the end.
-
-The working directory is a git repository with an ``origin`` remote, because
-that is where the CLI is run and the remote is how a command finds its pot.
-``--source`` measures another checkout of the same code (a worktree of an
-earlier commit) with this environment's dependencies.
+Prints one JSON object. Times are in milliseconds, and include the start of the
+process. Embeddings are the built-in hashing ones.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import resource
-from statistics import median
+import random
 import subprocess
-import sys
-from tempfile import TemporaryDirectory
+import tempfile
 from time import perf_counter
 
-#: The commands an agent or a person runs most, by label. ``{run}`` becomes the
-#: run number, so each ``record`` writes a new record instead of a duplicate.
-COMMANDS: dict[str, tuple[str, ...]] = {
-    "version": ("--version",),
-    "help": ("--help",),
-    "code help": ("code", "--help"),
-    "daemon status": ("--json", "daemon", "status"),
-    "search": ("--json", "search", "retry policy"),
-    "resolve": ("--json", "resolve", "fix the retry policy"),
-    "record": (
-        "--json",
-        "record",
-        "--type",
-        "preference",
-        "--summary",
-        "prefer tabs in makefiles, rule {run}",
-        "--detail",
-        "policy_kind=style",
-    ),
-    # Without --json the output is the text an agent reads from a pipe.
-    "search (text)": ("search", "retry policy"),
-    "resolve (text)": ("resolve", "fix the retry policy"),
-    "record (text)": (
-        "record",
-        "--type",
-        "preference",
-        "--summary",
-        "prefer spaces in yaml, rule {run}",
-        "--detail",
-        "policy_kind=style",
-    ),
-    "search --pot": ("--json", "search", "retry policy", "--pot", "default"),
-    "graph catalog": ("--json", "graph", "catalog"),
-    "status": ("--json", "status"),
-    "pot list": ("--json", "pot", "list"),
-}
+WORDS = (
+    "gateway retry budget cache queue token search index export import webhook "
+    "tenant invoice refund ledger shard replica cursor schema payload quota "
+    "timeout batch stream"
+).split()
 
 
-#: ``ru_maxrss`` is in bytes on macOS and KiB on Linux.
-RSS_UNITS_PER_MIB = 1024**2 if sys.platform == "darwin" else 1024
+def service(number: int) -> str:
+    return f"{WORDS[number % len(WORDS)]}-{number}"
 
 
-def run_once(command: list[str], env: dict[str, str], cwd: Path) -> tuple[float, int]:
-    """``(wall seconds, peak RSS in KiB)`` of one finished child process."""
-    started = perf_counter()
-    child = subprocess.Popen(  # noqa: S603 - the benchmark's own command line
-        command,
-        env=env,
-        cwd=cwd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    _pid, status, usage = os.wait4(child.pid, 0)
-    elapsed = perf_counter() - started
-    child.returncode = os.waitstatus_to_exitcode(status)
-    if child.returncode != 0:
-        # A command that fails early would report a time nobody should trust.
-        raise SystemExit(f"{' '.join(command)} exited {child.returncode}")
-    return elapsed, usage.ru_maxrss
+def operations(count: int, services: int):
+    """``count`` different calls between ``services`` services."""
+    chance = random.Random(7)
+    seen: set[tuple[int, int]] = set()
+    while len(seen) < count:
+        pair = chance.randrange(services), chance.randrange(services)
+        if pair[0] == pair[1] or pair in seen:
+            continue
+        seen.add(pair)
+        caller, called = map(service, pair)
+        reason = " ".join(chance.choice(WORDS) for _ in range(3))
+        yield {
+            "op": "link_entities",
+            "subject": f"service:{caller}",
+            "predicate": "DEPENDS_ON",
+            "object": f"service:{called}",
+            "truth": "agent_claim",
+            "description": f"{caller} calls {called} for {reason}",
+        }
 
 
-def init_repository(repo: Path, env: dict[str, str]) -> None:
-    """Make ``repo`` a git repository with an ``origin`` remote, if git exists."""
-    for arguments in (
-        ("init", "--quiet"),
-        ("remote", "add", "origin", "https://example.com/bench/repo.git"),
-    ):
-        try:
-            subprocess.run(  # noqa: S603, S607 - fixed argv
-                ["git", *arguments], cwd=repo, env=env, check=False, capture_output=True
-            )
-        except OSError:
-            return
+def percentiles(times: list[float]) -> dict[str, int]:
+    times = sorted(times)
+    at = {"p50": 0.5, "p95": 0.95, "p99": 0.99}
+    return {
+        name: round(times[min(len(times) - 1, int(part * len(times)))])
+        for name, part in at.items()
+    }
 
 
-def resident_kib(pid: int) -> int | None:
+def measure(potpie: Path, claims: int, runs: int, root: Path) -> dict:
+    home, repo = root / "h", root / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    kept = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("POTPIE_", "CONTEXT_ENGINE_"))
+    }
+    env = {
+        **kept,
+        "HOME": str(root),
+        "CONTEXT_ENGINE_HOME": str(home),
+        "CONTEXT_ENGINE_EMBEDDER": "local",
+        "POTPIE_TELEMETRY_DISABLED": "1",
+        "PATH": os.pathsep.join((str(potpie.parent), os.environ["PATH"])),
+    }
+
+    def run(*args: str) -> float:
+        start = perf_counter()
+        done = subprocess.run(
+            [potpie, "--json", *args],
+            check=False,
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        took = perf_counter() - start
+        if done.returncode:
+            raise SystemExit(f"{args}: {(done.stdout + done.stderr)[-800:]}")
+        return took * 1000
+
+    services = max(50, claims // 20)
+
+    def words(run_number: int) -> str:
+        more = (WORDS[run_number * step % len(WORDS)] for step in (7, 3))
+        return " ".join((service(run_number % services), *more))
+
+    commands = {
+        "status": lambda i: ("status",),
+        "search": lambda i: ("search", words(i)),
+        "resolve": lambda i: ("resolve", f"fix the {words(i)}"),
+        "neighborhood": lambda i: (
+            *("graph", "neighborhood", "--entity"),
+            f"service:{service(i % services)}",
+        ),
+        "record": lambda i: (
+            *("record", "--type", "preference", "--detail", "policy_kind=style"),
+            *("--summary", f"prefer {words(i)} rule {i}"),
+        ),
+    }
+
+    run("setup", "--repo", ".", "--yes", "--embeddings", "local")
     try:
-        status = Path(f"/proc/{pid}/status").read_text()
-    except OSError:
-        return None
-    for line in status.splitlines():
-        if line.startswith("VmRSS:"):
-            return int(line.split()[1])
-    return None
+        file = root / "claims.ndjson"
+        with file.open("w") as lines:
+            for operation in operations(claims, services):
+                lines.write(json.dumps(operation) + "\n")
+        bulk = ("graph", "bulk", "apply", "--chunk-size", "500", "--file", str(file))
+        found: dict = {"claims": claims, "load_s": round(run(*bulk) / 1000, 1)}
+        for name, command in commands.items():
+            run(*command(runs))
+            found[name] = percentiles([run(*command(i)) for i in range(runs)])
+        with ThreadPoolExecutor(8) as pool:
+            times = pool.map(lambda i: run(*commands["search"](i)), range(runs * 2))
+            found["search, 8 at once"] = percentiles(list(times))
+        pid = (home / "daemon.pid").read_text().strip()
+        memory = subprocess.run(
+            ["ps", "-o", "rss=", "-p", pid], capture_output=True, text=True, check=True
+        )
+        found["daemon_memory_mb"] = int(memory.stdout) // 1024
+        disk = subprocess.run(
+            ["du", "-sk", home], capture_output=True, text=True, check=True
+        )
+        found["disk_mb"] = int(disk.stdout.split()[0]) // 1024
+    finally:
+        subprocess.run(
+            [potpie, "daemon", "stop"],
+            check=False,
+            cwd=repo,
+            env=env,
+            capture_output=True,
+        )
+    return found
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--runs", type=int, default=11)
-    parser.add_argument("--json", action="store_true", help="Print JSON only.")
-    parser.add_argument(
-        "--baseline",
-        type=Path,
-        help="A --json report to compare with: adds speedup and memory columns.",
-    )
-    parser.add_argument(
-        "--source",
-        type=Path,
-        help="Measure the potpie source tree at this path instead of the installed one.",
-    )
-    arguments = parser.parse_args()
-    if arguments.runs < 1:
-        parser.error("--runs must be at least 1")
-    baseline = (
-        json.loads(arguments.baseline.read_text())["commands"]
-        if arguments.baseline
-        else {}
-    )
-
-    potpie = [sys.executable, "-m", "potpie.cli.main"]
-    with TemporaryDirectory(prefix="potpie-bench-") as scratch:
-        root = Path(scratch)
-        repo = root / "repo"
-        repo.mkdir()
-        env = {
-            **os.environ,
-            "CONTEXT_ENGINE_HOME": str(root / "home"),
-            "HOME": str(root / "user"),
-            # Both override HOME, so a caller's values would send skill
-            # installs and telemetry preferences outside the scratch directory.
-            "POTPIE_HARNESS_HOME": str(root / "harness"),
-            "XDG_CONFIG_HOME": str(root / "xdg"),
-            # The scratch config has no opt-out, so say it here: measured
-            # commands are not usage, whatever the caller's preference is.
-            "POTPIE_TELEMETRY_DISABLED": "1",
-            "NO_COLOR": "1",
-        }
-        env.pop("CONTEXT_ENGINE_HOST_MODE", None)
-        if arguments.source:
-            source = arguments.source.resolve()
-            env["PYTHONPATH"] = os.pathsep.join(
-                [str(source), str(source / "potpie" / "context-engine" / "src")]
-            )
-        (root / "user").mkdir()
-        init_repository(repo, env)
-        report: dict[str, object] = {}
-        commands: dict[str, dict[str, float]] = {}
-        # From setup on, a daemon may be running; stop it on any failure
-        # before the temporary home is removed.
-        try:
-            setup_started = perf_counter()
-            subprocess.run(  # noqa: S603
-                [*potpie, "--json", "setup", "--yes", "--embeddings", "none"],
-                env=env,
-                cwd=repo,
-                check=False,
-                capture_output=True,
-            )
-            report["setup_seconds"] = round(perf_counter() - setup_started, 3)
-            status = subprocess.run(  # noqa: S603
-                [*potpie, "--json", "daemon", "status"],
-                env=env,
-                cwd=repo,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            daemon_pid = int(json.loads(status.stdout)["pid"])
-            for label, template in COMMANDS.items():
-                # Run 0 warms the page cache and is not counted.
-                samples = [
-                    run_once(
-                        [*potpie, *(part.format(run=run) for part in template)],
-                        env,
-                        repo,
-                    )
-                    for run in range(arguments.runs + 1)
-                ][1:]
-                commands[label] = {
-                    "median_ms": round(median(wall for wall, _rss in samples) * 1000),
-                    "min_ms": round(min(wall for wall, _rss in samples) * 1000),
-                    "peak_rss_mib": round(
-                        median(rss for _wall, rss in samples) / RSS_UNITS_PER_MIB, 1
-                    ),
-                }
-            report["commands"] = commands
-            daemon_kib = resident_kib(daemon_pid)
-            report["daemon_rss_mib"] = (
-                round(daemon_kib / 1024, 1) if daemon_kib is not None else None
-            )
-        finally:
-            subprocess.run(  # noqa: S603
-                [*potpie, "daemon", "stop"],
-                env=env,
-                cwd=repo,
-                check=False,
-                capture_output=True,
-            )
-
-    if arguments.json:
-        print(json.dumps(report, indent=2))
-        return
-    print(f"{'command':<16}{'median':>10}{'min':>10}{'peak RSS':>12}", end="")
-    print(f"{'faster':>10}{'less RSS':>10}" if baseline else "")
-    for label, row in commands.items():
-        print(
-            f"{label:<16}{row['median_ms']:>8} ms{row['min_ms']:>7} ms"
-            f"{row['peak_rss_mib']:>8} MiB",
-            end="",
-        )
-        before = baseline.get(label)
-        if before:
-            print(
-                f"{before['median_ms'] / row['median_ms']:>9.1f}x"
-                f"{before['peak_rss_mib'] / row['peak_rss_mib']:>9.1f}x",
-                end="",
-            )
-        print()
-    print(f"setup (first run, starts the daemon): {report['setup_seconds']} s")
-    daemon_rss = report["daemon_rss_mib"]
-    print(
-        f"daemon RSS: {daemon_rss} MiB"
-        if daemon_rss is not None
-        else "daemon RSS: unavailable"
-    )
+    parser.add_argument("potpie", type=Path)
+    parser.add_argument("--claims", type=int, default=10_000)
+    parser.add_argument("--runs", type=int, default=60)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="pb-", dir="/tmp") as root:
+        found = measure(args.potpie.absolute(), args.claims, args.runs, Path(root))
+    print(json.dumps(found))
 
 
 if __name__ == "__main__":
-    # ``resource`` keeps the child accounting on POSIX; the benchmark has no
-    # Windows equivalent of ``wait4``.
-    if not hasattr(resource, "getrusage") or not hasattr(os, "wait4"):
-        raise SystemExit("this benchmark needs a POSIX host")
     main()
