@@ -99,7 +99,7 @@ pub struct SnapshotClaim {
     pub predicate: String,
     /// Key of the entity being described.
     pub subject_key: String,
-    /// Key of the target entity, if any.
+    /// Required, nonempty key of the target entity.
     pub object_key: String,
     /// System that supplied the assertion.
     pub source_system: Option<String>,

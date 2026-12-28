@@ -92,7 +92,8 @@ impl LmdbStore {
         Ok(Self { pool, vectors })
     }
 
-    /// Makes the writes of a store in bulk mode safe against a power failure.
+    /// Flushes this pot's vector files and LMDB writes after a bulk import.
+    /// This does not synchronize the separate SQLite document store.
     pub fn sync_pot(&self, pot_id: &PotId) -> Result<(), StoreError> {
         // First the vectors, because the marks say what is missing (`IDX-4`).
         self.vectors.sync(pot_id)?;

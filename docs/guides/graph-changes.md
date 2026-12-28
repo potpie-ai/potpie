@@ -9,7 +9,7 @@ Use [record](/products/potpie/guides/using-context/) for a decision or fix. Use 
 
 ## Inspect the graph
 
-Check the destination with `potpie pot info`. To pin the destination, add the same `--pot <name>` to each command. The examples use the `default` pot.
+Check the destination with `potpie pot info`. The examples use the `default` pot. To keep the same destination across commands, use the original host and pot ID. A display name can change or pass to another pot.
 
 List the available views and check which filters a view needs before reading it:
 
@@ -50,20 +50,28 @@ For a plan that requires approval, pass `--approved-by` with the reviewer's name
 
 ## Resume a batch
 
+Run `potpie --json pot list --local` and copy the destination's `id` into `POT_ID`. For a managed pot, use `--managed` and replace `local:` with `managed:` below. Keep the same local home or managed server throughout the batch.
+
 For a file of JSON mutations, one per line, check the batch without committing it:
 
 ```bash
-potpie graph bulk apply --pot default --file changes.ndjson --dry-run
+potpie graph bulk apply --pot "local:${POT_ID:?Set POT_ID first}" --file changes.ndjson --dry-run
 ```
 
 The check leaves short-lived plans in history. To apply the batch, choose a unique key for this input and a separate file for the progress report:
 
 ```bash
-potpie graph bulk apply --pot default --file changes.ndjson --chunk-size 100 \
+potpie graph bulk apply --pot "local:${POT_ID:?Set POT_ID first}" --file changes.ndjson --chunk-size 100 \
 	--idempotency-key checkout-import-v1 --manifest progress.json --verify
 ```
 
-Each chunk commits separately. If a later chunk fails, earlier commits remain. Check the report and repeat the command with the same input, chunk size, pot, and key. Add `--start-chunk N` to resume at the first unfinished chunk, counting from 1. `--continue-on-error` lets later chunks run after a failure.
+Each chunk commits separately. Keep `progress.json`. The CLI replaces the manifest on each run and skips earlier chunks without checking them.
+
+1. Confirm the original host and set `POT_ID` to `pot_id` from `progress.json`. Stop if you cannot confirm the destination.
+2. Check `chunks` for the first unfinished chunk, counting from 1. If `outcome_unknown` is true, check `graph history --plan` on the original pot before retrying. A failed verification alone does not mean the commit failed.
+3. Repeat the apply command with the same input, chunk size, and key. Add `--start-chunk N` with the first unfinished index. Change the report path to `--manifest retry.json`.
+
+With `--continue-on-error`, later chunks can commit after a failure. Do not replay those chunks without their original idempotency keys.
 
 ## Undo a commit
 

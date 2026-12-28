@@ -118,6 +118,8 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
    To stop a daemon of Potpie 2.0.0, end its process.
 
+   Back up any Ladybug or FalkorDB Lite files outside the Potpie home separately. Setup leaves them in place. Keep them available if you need to restore the Python home.
+
 3. [Build from source](#build-from-source) or use the installer once published. Keep agents and scripts stopped until you verify the conversion.
 
 4. Return to your project. For the default macOS or Linux installer, put its directory first in this shell. The installer leaves the Python command in place:
@@ -145,7 +147,7 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
 6. If the results match, remove the Python release with `uv tool uninstall potpie` or `python3 -m pip uninstall potpie` in its environment. If the installer left the old command on `PATH`, rerun the installer. Check `potpie --version` in a new terminal.
 
-Setup keeps pots, records, history, and documents, and moves the old files to `~/.potpie/backups`. Each pot also keeps the original form of every plan, receipt, and inbox item, and any part of a record that the new format has no place for. Records and documents that belonged to no pot are kept too, and setup names the pot that holds them. A graph plan that was proposed and not committed becomes a conflict, so propose it again. Its original status stays with the plan. If an older Potpie writes during the upgrade, setup converts the home again so that the write is kept.
+Setup keeps pots, records, history, and documents. It moves old files from the home to its `backups` directory. Each pot also keeps the original form of every plan, receipt, and inbox item, and any part of a record that the new format has no place for. Records and documents that belonged to no pot are kept too, and setup names the pot that holds them. A graph plan that was proposed and not committed becomes a conflict, so propose it again. Its original status stays with the plan. If an older Potpie writes during the upgrade, setup converts the home again so that the write is kept.
 
 Setup shortens names over 511 bytes, such as the key of a decision with a long summary, and says how many it changed. The full name stays on the record as `legacy_key`. Commands and writes that use the full name reach the shortened record.
 

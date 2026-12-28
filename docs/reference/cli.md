@@ -289,7 +289,9 @@ Once a graph command runs, it returns `ok`, `command`, `pot_id`, `result`, `warn
 
 `graph commit --verify` checks the write after it commits. Exit `1` with `ok: true` and no `error` can mean the write succeeded but verification failed. Check `result.status` before retrying. Do not repeat a committed write.
 
-If `result.verification_state` is `completed`, read `result.verification.outcome`. Check `result.verification.missing_claim_keys` for absent claims and `result.verification.content_readback.differing` for content differences. If the state is `deferred`, check `result.verification.detail` for the verifier's explanation or `result.detail` if the request failed.
+If `result.verification_state` is `completed`, read both `result.verification.status` and `result.verification.outcome`. An entity-only write can return `no_claims` and `matching`. The verifier checks that the entities exist. It does not compare their properties.
+
+Check `result.verification.missing_claim_keys` for absent claims and `result.verification.content_readback.differing` for differences. If the state is `deferred`, check `result.verification.detail` for the verifier's explanation or `result.detail` if the request failed.
 
 Other commands report errors at the top level. For example, `potpie --json search queue --pot nosuchpot` returns:
 

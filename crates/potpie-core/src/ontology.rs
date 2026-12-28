@@ -630,7 +630,7 @@ pub enum EdgeType {
     Uses,
     /// Names an adapter used by the subject.
     UsesAdapter,
-    /// Identifies what a setting controls.
+    /// Links a service or adapter to its configuration variable.
     Configures,
     /// Associates components deployed together.
     DeployedWith,
@@ -658,15 +658,15 @@ pub enum EdgeType {
     Mentions,
     /// Restricts a policy to a scope.
     PolicyAppliesTo,
-    /// Links evidence to a reproducible problem.
+    /// Links a bug pattern to the scope or code asset where it reproduces.
     Reproduces,
     /// Connects a remedy to the problem it resolved.
     Resolved,
     /// Records an unsuccessful remedy.
     AttemptedFixFailed,
-    /// Links a check to what it verified.
+    /// Links an activity, person, or team to the fix they verified.
     Verified,
-    /// Links an activity or actor to a decision.
+    /// Links a decision to the scope where it applies.
     Decided,
     /// Identifies a subject affected by a change.
     Affects,

@@ -20,7 +20,7 @@ This page lists the values that `potpie record`, `potpie resolve`, and `potpie s
 | `preference` | `policy_kind` | `coding_preferences` |
 | `policy` | `policy_kind` | `coding_preferences` |
 
-The following free-form types store the summary and the details as a note:
+The following free-form types use the summary as the note text. `--detail` can affect the generated record ID, but the note does not store those fields:
 
 - `diagnostic_signal`
 - `doc_reference`, which is read back through the `docs` family

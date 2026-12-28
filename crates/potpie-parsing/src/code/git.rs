@@ -61,7 +61,7 @@ pub struct FileEntry {
     pub ext: String,
     /// Nesting within the tree.
     pub depth: u16,
-    /// Git object kind.
+    /// Normalized entry type: `file`, `directory`, or `submodule`.
     pub kind: String,
     /// Object ID from the tree.
     pub sha: String,

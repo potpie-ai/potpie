@@ -460,7 +460,7 @@ pub fn rank_candidates<T>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FusionPolicy {
-    /// Compare item scores directly.
+    /// Preserve input order before applying family caps. Sort by descending score first.
     Score,
     /// Combine within-family positions with family weights.
     WeightedRrf,
@@ -477,6 +477,8 @@ pub struct FamilyItem<T> {
 
 /// RNK-6: Fuse items across families (`Score` or `WeightedRrf`) and apply per-family
 /// `max_share` caps for the top `max_items` page, holding overflow back behind other families.
+/// For [`FusionPolicy::Score`], supply the items in descending score order.
+/// For [`FusionPolicy::WeightedRrf`], input order determines rank within each family.
 pub fn merge_family_items<T>(
     items: Vec<FamilyItem<T>>,
     max_items: usize,

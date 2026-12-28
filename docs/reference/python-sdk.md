@@ -96,7 +96,9 @@ Each method returns an `Outcome`. A `Success` has `ok=True` and a `value` dictio
 
 If `retry_posture` is `"unknown"`, the host may have applied the write before the connection failed. Check the graph before retrying. For `record`, reuse the original `idempotency_key` and identical arguments.
 
-The host compares the generated mutation. If it changes under the same key, the response has `ok=True`, `accepted=False`, and `status="rejected"`. Some edits leave the mutation unchanged. For example, changing only `details` on a `service_note` can return `status="duplicate"`. Use a new key for a different write.
+The host compares the generated mutation. If it changes under the same key, the response has `ok=True`, `accepted=False`, and `status="rejected"`. Use a new key for a different write.
+
+Changing only `details` on a `service_note` can return `status="duplicate"`. The note does not store `details`, even with a new key. Put the text you want to retrieve in `summary`.
 
 ## Moving from the Python engine
 

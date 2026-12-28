@@ -10,8 +10,12 @@ The [temporary store example](src/lib.rs) reads a revision and lists documents. 
 
 ## Durability and limits
 
-`DurabilityMode::Strict` is the default. `Bulk` defers synchronization for imports. Call `LmdbStore::sync_pot` for each affected pot before reporting a durable bulk write. It flushes vector files before LMDB.
+`DurabilityMode::Strict` is the default. After a `Bulk` graph import, call `LmdbStore::sync_pot` for each affected pot. It flushes vector files and then LMDB. It does not flush SQLite.
 
-`max_open_pots` bounds the handle cache. `initial_map_bytes` sets the starting LMDB map size. The store retries map growth within a limit. A vector scan budget controls scan memory separately. It does not set a disk quota.
+Keep `SqliteResourceStore` in `Strict` mode if document writes must survive a power failure. In `Bulk` mode, SQLite uses `synchronous=NORMAL` and can lose recent commits after a power failure.
+
+`max_open_pots` is a target for each handle cache. Both stores evict idle handles first. When all handles are busy, the cache can exceed the target. Do not use it as a file descriptor limit.
+
+`initial_map_bytes` sets the starting LMDB map size. The store retries map growth within a limit. A vector scan budget controls scan memory separately. It does not set a disk quota.
 
 The `adopt` module transfers existing identities, revisions, and receipts during migration. For a Python home, use the [upgrade procedure](../../docs/installation.md#move-from-a-python-release) rather than copying database files.

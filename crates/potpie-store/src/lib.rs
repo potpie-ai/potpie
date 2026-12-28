@@ -234,7 +234,8 @@ pub enum DurabilityMode {
     /// Full crash-safe fsync on every commit (default for interactive writes).
     #[default]
     Strict,
-    /// Defer fsync during bulk import/reindex; callers sync once at batch end.
+    /// Defer synchronization for imports. SQLite documents can lose recent
+    /// commits on power failure even after the graph store synchronizes.
     Bulk,
 }
 
@@ -244,7 +245,7 @@ pub enum DurabilityMode {
 pub struct LocalStoreOptions {
     /// When the local backend must flush writes to disk.
     pub durability: DurabilityMode,
-    /// Maximum simultaneously open per-pot handles in the LRU cache.
+    /// Target number of cached handles per store. Busy handles can push the cache above it.
     pub max_open_pots: usize,
     /// Initial memory-map size in bytes for LMDB-backed pots (grown dynamically on MapFull).
     pub initial_map_bytes: usize,
@@ -1274,14 +1275,15 @@ pub struct InboxFilter {
     pub suspected_subgraph: Option<String>,
     /// Matches a source reference or a piece of evidence.
     pub source_ref: Option<String>,
-    /// Lower creation time bound.
+    /// Inclusive start of the window for creation, claim, or closure.
     pub since: Option<UtcMicros>,
-    /// Upper creation time bound.
+    /// Inclusive end of the window for creation, claim, or closure.
     pub until: Option<UtcMicros>,
 }
 
 impl InboxFilter {
-    /// Checks an item against all supplied filters.
+    /// Checks all supplied filters. At least one recorded timestamp must fall
+    /// within the window, even when the item was created before it began.
     pub fn matches(&self, item: &InboxItem) -> bool {
         let in_window = |at: UtcMicros| {
             self.since.is_none_or(|since| at >= since) && self.until.is_none_or(|until| at <= until)

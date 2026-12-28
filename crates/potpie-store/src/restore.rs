@@ -259,7 +259,8 @@ pub struct CommitFilter<'a> {
     pub actor: Option<&'a str>,
     /// Restrict to changes with this origin.
     pub origin: Option<&'a str>,
-    /// Restrict to changes affecting this entity or claim key.
+    /// Select commits that name this entity or claim key. An incomplete diff
+    /// may omit touched keys, so it passes this filter even without a match.
     pub logical_key: Option<&'a str>,
     /// Maximum headers to return.
     pub limit: usize,
@@ -283,7 +284,8 @@ impl CommitFilter<'_> {
 /// Commits, newest first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CommitPage {
-    /// Matching headers in descending sequence order.
+    /// Headers in descending sequence order. When filtering by logical key,
+    /// headers with `diff_complete == false` can include unrelated commits.
     pub commits: Vec<CommitHeader>,
     /// Where the next page starts, if there may be one (JRN-8).
     pub next_before: Option<u64>,
