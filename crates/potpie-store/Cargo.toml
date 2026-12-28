@@ -1,0 +1,23 @@
+[package]
+name = "potpie-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# The memory store and the conformance suite, for the tests of every store and
+# of the engine. A program never turns it on.
+test-support = []
+
+[dependencies]
+potpie-core = { path = "../potpie-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
