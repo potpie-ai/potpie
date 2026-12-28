@@ -524,6 +524,70 @@ fn a_graph_that_nobody_can_read_stops_the_upgrade() {
     assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
 }
 
+/// A document without its manifest stops the upgrade, and is not left out.
+#[test]
+fn a_damaged_document_stops_the_upgrade() {
+    let dir = home("2.1.0");
+    let runbook = dir
+        .path()
+        .join("resources")
+        .join(pot_dir_name(POT_3))
+        .join("runbook");
+    fs::remove_file(runbook.join("meta.json")).unwrap();
+    let before = files(dir.path());
+    let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+    assert_eq!(refused.code, "old_document_unreadable");
+    assert!(refused.message.contains("runbook"), "{}", refused.message);
+    assert_eq!(files(dir.path()), before);
+    assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
+}
+
+/// An import that stopped leaves `.<slug>.staging.<id>` or `.<slug>.trash.<id>`.
+/// The old release read the newest trash as the document when the live folder
+/// was gone, and never read a staging copy.
+#[test]
+fn an_upgrade_reads_documents_as_an_import_that_stopped_left_them() {
+    let documents = |home: &Path| {
+        let got = ask(
+            home,
+            POT_3,
+            "resource_list",
+            serde_json::json!({ "doc": "runbook" }),
+        );
+        let names = got.to_string();
+        (names.contains("runbook"), names)
+    };
+    for (left, live) in [
+        (".runbook.staging.abc", true),
+        (".runbook.trash.abc", false),
+    ] {
+        let dir = home("2.1.0");
+        let pot = dir.path().join("resources").join(pot_dir_name(POT_3));
+        sources::copy(&pot.join("runbook"), &pot.join(left)).unwrap();
+        if !live {
+            // An older trash copy that the newest one wins over.
+            sources::copy(&pot.join("runbook"), &pot.join(".runbook.trash.old")).unwrap();
+            fs::remove_file(pot.join(".runbook.trash.old/meta.json")).unwrap();
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            fs::File::open(pot.join(".runbook.trash.old"))
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+            fs::remove_dir_all(pot.join("runbook")).unwrap();
+        }
+        let before = files(dir.path());
+        let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+        assert_eq!(report.documents, 1, "{left}");
+        let (found, names) = documents(dir.path());
+        assert!(found, "{left}: {names}");
+        assert!(!names.contains(".runbook"), "{left}: {names}");
+        restore(dir.path()).unwrap();
+        let mut after = files(dir.path());
+        after.retain(|name, _| !name.ends_with(".lock"));
+        assert_eq!(after, before, "{left}");
+    }
+}
+
 /// UPG-10: the settings of an upgraded home can lose `format.json`.
 #[test]
 fn a_home_without_its_marker_keeps_its_new_stores() {
