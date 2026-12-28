@@ -1,0 +1,73 @@
+---
+title: Review and apply graph changes
+description: Read a view, check a proposed relationship, commit it, and preview an undo.
+sidebar:
+  order: 36
+---
+
+Use [record](/products/potpie/guides/using-context/) for a decision or fix. Use a graph plan when you need to review individual relationships before writing them.
+
+## Inspect the graph
+
+Check the destination with `potpie pot info`. To pin the destination, add the same `--pot <name>` to each command. The examples use the `default` pot.
+
+List the available views and check which filters a view needs before reading it:
+
+```bash
+potpie graph catalog --profile read --pot default
+potpie graph describe decisions --view active_decisions --examples --pot default
+potpie graph read --subgraph decisions --view active_decisions --query webhooks --pot default
+```
+
+## Propose a relationship
+
+1. Check for existing keys with `potpie graph search-entities checkout --pot default`. Reuse the service keys you find.
+2. Save the following JSON as `change.json` only if checkout calls payments. Substitute the actual keys and description for your project.
+
+```json
+{
+	"operations": [
+		{
+			"op": "link_entities",
+			"subject": "service:checkout",
+			"predicate": "DEPENDS_ON",
+			"object": "service:payments",
+			"description": "Checkout calls payments"
+		}
+	]
+}
+```
+
+3. Run `potpie --json graph propose --file change.json --pot default`. Review `result.status`, `result.risk`, and the proposed operations. This stores the plan without applying it.
+4. If the plan is valid and you approve it, replace `<plan-id>` with `result.plan_id`:
+
+```bash
+potpie graph commit <plan-id> --verify --pot default
+potpie graph neighborhood --entity service:checkout --pot default
+```
+
+For a plan that requires approval, pass `--approved-by` with the reviewer's name after approval. If the plan expires or conflicts, read the current graph and propose the revised change. If the connection fails, check `potpie graph history --plan <plan-id> --pot default` before retrying.
+
+## Resume a batch
+
+For a file of JSON mutations, one per line, check the batch without committing it:
+
+```bash
+potpie graph bulk apply --pot default --file changes.ndjson --dry-run
+```
+
+The check leaves short-lived plans in history. To apply the batch, choose a unique key for this input and a separate file for the progress report:
+
+```bash
+potpie graph bulk apply --pot default --file changes.ndjson --chunk-size 100 \
+	--idempotency-key checkout-import-v1 --manifest progress.json --verify
+```
+
+Each chunk commits separately. If a later chunk fails, earlier commits remain. Check the report and repeat the command with the same input, chunk size, pot, and key. Add `--start-chunk N` to resume at the first unfinished chunk, counting from 1. `--continue-on-error` lets later chunks run after a failure.
+
+## Undo a commit
+
+1. Run `potpie --json graph commits --pot default`. Copy the current head from `result.coverage.head` and the target `commit_id` from `result.headers`.
+2. Inspect the target with `potpie graph commit-show <commit-id> --pot default`.
+3. To undo just that commit, run `potpie --json graph revert <commit-id> --expected-head <head> --preview --pot default`. To undo everything **after** the target instead, run `potpie --json graph rollback --to <commit-id> --expected-head <head> --preview --pot default`.
+4. Review `result.changes` and `result.preview.conflicts`. If the preview matches your intent, pass `result.preview.preview_id` to `potpie graph apply-preview <preview-id> --pot default` and confirm the change. If the head changes, review a new preview.

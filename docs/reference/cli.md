@@ -14,7 +14,8 @@ Put global options before the command, as in `potpie --json status`.
 | Option | Effect |
 | --- | --- |
 | `--json` | Print machine-readable JSON, including for errors. |
-| `--verbose`, `-v` | Print more details. |
+| `--verbose`, `-v` | Accepted for compatibility. The native CLI does not change the output. |
+| `--pot <ref>` | Select a pot for a command that uses one. |
 | `--host local\|managed` | Run this command against one host without changing the active host. |
 | `--home <dir>` | Use another Potpie home directory for this command. |
 | `--version` | Print the version, then exit. |
@@ -31,10 +32,10 @@ For exit codes, see [Exit codes](#exit-codes).
 | `potpie resolve "<task>"` | Get bounded context for a task. Options: `--intent`, `--include`, `--mode fast\|balanced\|deep\|verify` (default `fast`), `--limit` (default `12`). |
 | `potpie search "<query>"` | Look up a known phrase or entity. Options: `--include`, `--intent`, `--scope key:value`, `--limit` (default `12`), `--profile`, `--profile-plan N`. See [Profile a search](#profile-a-search). |
 | `potpie record --type <type> --summary "<text>"` | Write a record. Options: `--detail key=value` (repeatable), `--scope key:value`. |
-| `potpie status` | Show host, pot, backend, and skill readiness. Options: `--intent` (default `feature`), `--harness` (default `claude`). |
+| `potpie status` | Show host, pot, backend, and skill readiness. `--harness` defaults to `claude`. `--intent` has no effect. For credentials, use `potpie auth status --verify`. |
 | `potpie timeline recent` | List recent project events. Options: `--window`, `--since`, `--until`, `--service`, `--query`, `--query-threshold`, `--limit`, `--format`, `--detail`, `--relations`. |
 
-For record types, evidence families, and intents, see
+For `search` and `resolve`, `--code` adds matches from the registered checkout. `--no-code` skips the checkout. For record types, evidence families, and intents, see
 [Records, families, and intents](/products/potpie/reference/records-and-families/).
 
 To search passages in one document, use `potpie search "phrase" --include resources --scope doc:alpha`.
@@ -50,9 +51,15 @@ Document scope requires `--include resources` alone because the summary reader d
 | --- | --- |
 | `potpie setup` | Prepare the settings, embedding model, pot, daemon, repository source, and skills, and convert the data of a Python release. Asks nothing, and is safe to run again. Options: `--repo` (default `.`), `--pot`, `--agent` (default `claude`), `--embeddings auto\|onnx\|local\|none`, `--embedding-model`, `--in-process`, `--dry-run`, `--reader`, `--restore-backup`. |
 | `potpie doctor` | Diagnose the daemon, graph storage, active pot, repository default pot, and document parser. |
-| `potpie ui` | Open the graph explorer. Options: `--pot`, `--no-open`. |
-| `potpie config list\|get\|set\|unset\|explain` | Read and write `config.json` and per-pot settings (`--pot`), and explain where a value comes from. See [Config keys in the configuration reference](/products/potpie/reference/configuration/#config-keys). |
+| `potpie ui` | Open the local graph explorer. Options: `--pot`, `--open` (default), `--no-open`. |
+| `potpie config list` | List saved settings and known keys. |
+| `potpie config get <key>` | Show a stored value. |
+| `potpie config set <key> <value>` | Save a [configuration value](/products/potpie/reference/configuration/#config-keys). |
+| `potpie config unset <key>` | Remove a stored value. |
+| `potpie config explain <key>` | Show the resolved value and its source. Add `--pot <ref>` to include a local pot's settings. |
 | `potpie telemetry status\|enable\|disable` | Show or change the telemetry setting. See [Telemetry and privacy](/products/potpie/reference/telemetry/). |
+
+Setup starts the daemon by default (`--daemon`). `--in-process` skips startup until a command needs the daemon. `--backend` accepts `lmdb`. `--scan` and `--yes` have no effect. See [Upgrading a Python home](/products/potpie/installation/#move-from-a-python-release) for `--reader` and `--restore-backup`.
 
 ## Accounts and integrations
 
@@ -68,6 +75,8 @@ Document scope requires `--include resources` alone because the summary reader d
 | `potpie linear login\|logout\|ls\|select` | Linear, with browser OAuth. Options: `--add` (login), `--org`, `--key` (select). |
 | `potpie jira login\|logout\|ls\|select` | Jira, with an Atlassian API token. Options: `--email`, `--api-token`, `--site-subdomain` (login), `--key` (select). |
 | `potpie confluence login\|logout\|ls\|select` | Confluence, with an Atlassian API token. Options: `--email`, `--api-token`, `--site-subdomain` (login), `--key` (select). |
+
+`ls` lists instances, workspaces, projects, or spaces. `select` fetches issues, merge requests, or pages without registering a source. `repos` lists repositories. Use `--limit` on GitLab `repos` and `select`, GitBucket `repos`, and Linear, Jira, or Confluence `ls` and `select`.
 
 The `gitlab`, `gitbucket`, `linear`, `jira`, and `confluence` `login` commands also accept `--force` to sign in again. See
 [Source control](/products/potpie/integrations/source-control/) and
@@ -103,9 +112,9 @@ The kinds `github`, `gitlab`, and `gitbucket` register as `repo`. See
 | Command | Purpose |
 | --- | --- |
 | `potpie host list` | Show the local and managed hosts and which one is active. |
-| `potpie host set <url> --token -` | Configure a managed host. `--token -` reads the API key from standard input. Options: `--no-check`, `--allow-insecure`. |
+| `potpie host set <url> --token -` | Configure a managed host. `--token -` reads the API key from standard input. Options: `--check` (default), `--no-check`, `--allow-insecure`. |
 | `potpie host use local\|managed` | Make a host active. |
-| `potpie host clear` | Remove the managed host. The CLI uses the local daemon. |
+| `potpie host clear` | Forget the saved managed endpoint and token. Use `potpie host use local` to switch hosts. |
 
 See [Use a managed host and share a pot](/products/potpie/guides/managed-hosts/).
 
@@ -134,6 +143,7 @@ See [Coding agents](/products/potpie/integrations/coding-agents/).
 | `potpie resource list --doc <slug>` | List a document's sections and chunk IDs. Options: `--section`, `--limit`, `--full`. |
 | `potpie resource get <id>...` | Read chunk text by ID. Options: `--with-neighbors`, `--full`. |
 | `potpie resource rm <slug> --confirm` | Remove a document. |
+| `potpie resource status` | Show document storage readiness, location, and document count. |
 | `potpie resource index status` | Show the index profile, counts, and pending embeddings. |
 | `potpie resource index build` | Embed pending chunks now. Options: `--doc`, `--wait`. |
 | `potpie resource index rebuild --confirm` | Drop the index and rebuild it from stored files. Option: `--doc`. |
@@ -162,54 +172,94 @@ See [Add documents](/products/potpie/guides/documents/).
 
 See [Graph backends in the configuration reference](/products/potpie/reference/configuration/#graph-backends).
 
+### Run the daemon in the foreground
+
+`potpie-daemon` serves one home until you interrupt it. Stop any daemon for that home with `potpie daemon stop` first. Use the same home for the CLI and daemon.
+
+| Option | Effect |
+| --- | --- |
+| `--home <dir>` | Override `CONTEXT_ENGINE_HOME` and the default `~/.potpie`. |
+| `--tcp 127.0.0.1:0` | Use a loopback TCP port instead of a Unix socket. Port `0` lets the OS choose. |
+| `--ui-port <port>` | Set the local explorer port. The default is `0`. |
+| `--ui-dist <dir>` | Serve built explorer files from this directory instead of `ui` beside the executable. |
+| `--durability strict\|bulk` | Select LMDB durability. Keep `strict` (default) for normal writes. |
+
 ## Graph workbench
 
 Skills use these commands to read and write the graph directly.
 
 | Command | Purpose |
 | --- | --- |
-| `potpie graph catalog` | Show the graph contract: versions, views, mutation operations, and ontology. |
+| `potpie graph catalog` | List views, mutation operations, and entity types. Use `--profile read` for reads, `--task` to rank views, or `--subgraph` to filter. |
 | `potpie graph describe <subgraph>` | Describe a subgraph or view. Options: `--view`, `--examples`. |
 | `potpie graph status` | Show graph counts and readiness for a pot. |
 | `potpie graph read --subgraph <s> --view <v>` | Read a named view. Filters include `--query`, `--scope`, `--repo`, `--since`, `--until`, and `--window`. |
-| `potpie graph neighborhood --entity <key>` | Show the facts around one entity. |
-| `potpie graph search-entities <query>` | Find existing entities and claims before a write. |
+| `potpie graph neighborhood --entity <key>` | Follow claims up to `--depth` steps (default `2`). Filter by `--predicate` or `--direction in\|out\|both`. |
+| `potpie graph search-entities <query>` | Find keys by name. Use `--type`, `--scope`, or `--source-ref` to filter and `--supporting-claims N` to include evidence. |
 | `potpie graph mutation-template` | Print a mutation skeleton for `propose`. Option: `--kind`. |
-| `potpie graph propose` | Validate a mutation plan from `--file` or standard input. |
-| `potpie graph commit <plan-id>` | Commit a proposed plan. Option: `--verify`. |
-| `potpie graph bulk apply --file <file>` | Apply many mutations in propose and commit chunks. |
-| `potpie graph history` | Show change history for an entity, claim, subgraph, plan, or mutation. |
-| `potpie graph commits` | List commits. |
-| `potpie graph commit-show <commit-id>` | Show one commit. |
+| `potpie graph propose` | Validate JSON from `--file` or standard input and store a plan. `--ttl` defaults to `1h`. |
+| `potpie graph commit <plan-id>` | Apply a stored plan. `--approved-by` names the reviewer. `--verify` reads the changes back. `--recover-stale` is the default. Use `--no-recover-stale` to disable recovery. |
+| `potpie graph bulk apply` | Read JSON or newline-delimited JSON from `--file` or standard input. Commit up to `--chunk-size` operations per chunk (default `100`). `--dry-run` checks without committing. |
+| `potpie graph history` | Filter by `--entity`, `--claim`, `--subgraph`, `--plan`, or `--mutation`. Pass `next_until_plan_id` as `--until-plan` for the next page. |
+| `potpie graph commits` | List commits newest first. Filter by `--actor`, `--origin`, or `--entity`. Pass `next_cursor` as `--cursor` to continue. |
+| `potpie graph commit-show <commit-id>` | Show one commit. Page through its changes with `--offset` and `--limit`. |
 | `potpie graph revert <commit-id> --expected-head <id> --preview` | Preview a revert of one commit. |
 | `potpie graph rollback --to <commit-id> --expected-head <id> --preview` | Preview a rollback of every commit after the target. |
 | `potpie graph apply-preview <preview-id>` | Apply a revert or rollback preview. Option: `--yes`. See [Confirm destructive commands](#confirm-destructive-commands). |
 | `potpie graph journal-status` | Show change journal coverage and limits. |
 | `potpie graph disable-rollback` | Turn off rollback for good and keep the change journal. Asks first, unless you pass `--yes`. Admin only. |
 | `potpie graph rebuild-commits` | Rebuild the commit listing index. Admin only. |
-| `potpie graph inbox add\|list\|show\|claim\|mark-applied\|mark-rejected\|close` | Manage pending graph work. |
 | `potpie graph quality <report>` | Read-only reports: `summary`, `duplicate-candidates`, `stale-facts`, `conflicting-claims`, `orphan-entities`, `low-confidence`, `entity-label-drift`, `projection-drift`. |
 | `potpie graph export <file>` | Write a pot snapshot to a JSON file. Options: `--overwrite`, `--graph-only`. |
 | `potpie graph import <file>` | Merge a snapshot, or the export folder of Potpie 2.1, into a pot. Options: `--graph-only`, `--mutation-id`, `--yes`. See [Confirm destructive commands](#confirm-destructive-commands). |
 | `potpie graph repair` | Rebuild derived graph data. Options: `--semantic-index`, `--entity-summaries`, `--entity-labels`, `--all`, `--yes`. |
 | `potpie graph nudge --event <event> --session <id>` | Decide whether to inject context, prompt a write, or do nothing for a session event. |
 
-## Event Ledger
+### Filters and write options
+
+- `graph read` accepts `--environment` and repeatable `--source-ref` filters. `--current` has no effect. `--time-window` and `--window` are aliases. For timelines, use `--sort auto|score|occurred_at` and `--dedupe auto|none|source_ref|activity`.
+- `graph search-entities` accepts `--query` in place of the positional query. Filter by `--predicate`, `--subgraph`, `--truth`, `--source-system`, `--source-family`, `--source-ref`, `--environment`, `--external-id`, `--since`, or `--until`.
+- `graph neighborhood --detail full` includes the fields of each entity and claim. `--unbounded` prints all matches found.
+- `graph bulk apply` accepts `--ttl`, `--approved-by`, and `--verify`. Use `--manifest` for progress, `--idempotency-key` and `--start-chunk` for retries, and `--continue-on-error` to keep processing after a failure.
+- `graph export` and `graph import` accept `--no-resources` as an alias for `--graph-only`.
+- For quality reports other than `summary`, `--subgraph` and `--limit` narrow the report. `low-confidence` takes `--threshold` (default `0.5`).
+- `graph nudge` accepts `session_start`, `pre_edit`, `pre_deploy`, `test_failed`, `test_passed`, or `stop` as the event. Supply context with `--path`, `--scope`, or `--query`.
+
+See [Review and apply graph changes](/products/potpie/guides/graph-changes/) for examples, retries, and rollback.
+
+### Graph inbox
+
+`graph inbox add` returns the item ID in `result.item.item_id` with `--json`. `--by` also accepts the spelling `--claimed-by` for claims or `--closed-by` for closures. Closing an item records an outcome. It does not commit a plan.
 
 | Command | Purpose |
 | --- | --- |
-| `potpie ledger use managed\|self-hosted [<url>]` | Bind an Event Ledger to the local graph. A self-hosted ledger needs `<url>`. Option: `--org`. |
-| `potpie ledger status` | Show the binding. |
-| `potpie ledger disconnect` | Clear the binding. |
-| `potpie ledger query` | Read ledger event history without advancing the cursor. Options: `--source`, `--type`, `--since`, `--until`, `--limit`. |
-| `potpie ledger pull --source <id>` | Pull events from a ledger source. |
-| `potpie ledger sources list` | List ledger source connectors. |
+| `potpie graph inbox add --summary <text>` | Queue work. Add `--details`, `--evidence`, `--source-ref`, `--subgraph`, or `--created-by`. |
+| `potpie graph inbox list` | Find items by `--status`, `--claimed-by`, `--source-ref`, `--subgraph`, `--since`, or `--until`. |
+| `potpie graph inbox show <id>` | Inspect the item and its evidence. |
+| `potpie graph inbox claim <id> --by <name>` | Reserve work for one person or agent. |
+| `potpie graph inbox mark-applied <id> --by <name> --plan <plan-id>` | Link the completed work. `--mutation <mutation-id>` also works in place of `--plan`. |
+| `potpie graph inbox mark-rejected <id> --by <name> --reason <text>` | Give the reason for rejecting the item. |
+| `potpie graph inbox close <id> --by <name>` | Supply `--plan` or `--mutation` for applied work, or `--reason` for rejection. |
+
+## Event Ledger
+
+`follow` and `progress` require `POTPIE_LEDGER_URL`, `POTPIE_LEDGER_TOKEN`, an explicit pot, and a source ID such as `github:1234`. Use HTTPS for remote ledgers. `--feed` overrides `POTPIE_LEDGER_FEED_ID`, which defaults to the pot ID.
+
+| Command | Purpose |
+| --- | --- |
+| `potpie ledger use managed\|self-hosted [<url>]` | Save a binding and optional `--org`. A self-hosted binding needs a URL. This does not start a follower or set its environment. |
+| `potpie ledger status` | Show the binding and whether both environment variables are set. This does not check connectivity. |
+| `potpie ledger follow --pot <ref> --source <id>` | Record merges until interrupted. `--once` stops when caught up. `--max-idle-seconds` sets the maximum pause between empty reads (30 to 300 seconds). Use `--accept-expired` only if you accept gaps in expired history. |
+| `potpie ledger progress --pot <ref> --source <id>` | Compare the feed position with local progress. |
+| `potpie ledger disconnect` | Set the saved binding to `none`. Stop any running follower separately. |
+| `potpie ledger query`, `potpie ledger pull --source <id> [--filter <text>]` | Both return `not_implemented` and exit `2`. To record available merges once, use `ledger follow --once` with a pot and source. |
+| `potpie ledger sources list` | Returns an empty list. Ask the ledger operator for the source ID. |
 
 ## Confirm destructive commands
 
-These commands change or remove data. `pot reset`, `pot archive`, and
-`resource rm` take `--confirm`. `graph apply-preview`, `graph import`, and
-`graph repair` take `--yes`. Without that flag, a command asks for confirmation
+These commands change or remove data. `pot reset`, `pot archive`,
+`resource rm`, and `resource index rebuild` take `--confirm`. `graph apply-preview`, `graph import`,
+`graph disable-rollback`, and `graph repair` take `--yes`. Without that flag, a command asks for confirmation
 only in human output mode when standard input is a terminal. With `--json`, or
 when standard input is not a terminal, the command fails with
 `destructive_confirmation_required` and exits `1`. In scripts and CI, pass the
@@ -233,7 +283,9 @@ message and exits `1`.
 
 ## JSON errors
 
-With `--json`, an error is a JSON object with the keys `code`, `message`, `detail`, and `recommended_next_action`:
+With `--json`, graph commands return `ok`, `command`, `pot_id`, `result`, `warnings`, `unsupported`, and `recommended_next_action` alongside version information. On failure, read `error.code` and `error.message`. The next action stays at the top level and can be `null`.
+
+Other commands report errors at the top level. For example, `potpie --json search queue --pot nosuchpot` returns:
 
 ```json
 {"code": "pot_not_found", "message": "No pot matching 'nosuchpot'.", "detail": null, "recommended_next_action": "run 'potpie pot list'"}

@@ -18,19 +18,7 @@
 
 ## Get started
 
-Install the CLI on macOS or Linux:
-
-```bash
-curl -fsSL https://github.com/potpie-ai/potpie/releases/latest/download/install.sh | sh
-```
-
-On Windows, run this command in PowerShell:
-
-```powershell
-irm https://github.com/potpie-ai/potpie/releases/latest/download/install.ps1 | iex
-```
-
-Potpie is two native programs, and needs no Python. To move from Potpie 2.1 or earlier, which is a Python package, follow [Move from a Python release](https://github.com/potpie-ai/potpie/blob/main/docs/installation.md#move-from-a-python-release).
+The Rust CLI and daemon run without Python. The native release installers are pending. [Build both programs from source](docs/installation.md#build-from-source) or [move from a Python release](docs/installation.md#move-from-a-python-release). To call the daemon from Python, use the separate [Python SDK](docs/reference/python-sdk.md).
 
 In the repository that you want your coding agent to work on, run setup, and name the agent: `claude`, `codex`, `cursor`, or `opencode`:
 
@@ -68,7 +56,7 @@ The quickstart in the [Potpie documentation](https://docs.potpie.ai) walks throu
 | `potpie pot list` / `potpie pot use <name-or-id>` | List pots, or select the active pot. |
 | `potpie resolve "<task>"` | Return the context that an agent reads before a task. |
 | `potpie search "<query>"` | Look up a specific phrase or entity. |
-| `potpie record --type <type> --summary "<summary>"` | Record a decision, fix, preference, or other fact. |
+| `potpie record --type fix --summary "<summary>"` | Save a fix. [Other record types](docs/reference/records-and-families.md#record-types) can require details. |
 | `potpie graph <command>` | Read named views, propose and commit graph changes, and export or import snapshots. |
 | `potpie ui` | Open the graph explorer that the daemon serves. |
 | `potpie skills install --agent <agent>` | Install or refresh Potpie skills for a coding agent. |
