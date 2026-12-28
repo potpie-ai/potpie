@@ -327,7 +327,12 @@ fn parse_ls_tree_line(line: &str) -> Result<FileEntry, GitError> {
     parse_ls_tree_record(line.as_bytes())
 }
 
-/// Clones or refreshes a bare repository. Use a disposable destination because a different origin can cause its removal.
+/// Clones a bare repository or fetches the requested ref from a matching origin.
+/// Use a disposable destination. A different origin can cause its removal.
+///
+/// On reuse, Git can update `FETCH_HEAD` without moving the local branch.
+/// Calling [`list_files`] with the branch name can then return an older tree.
+/// Use a fresh destination when you need the current branch tip.
 pub fn bare_clone(
     repo_url: &str,
     dest_path: &str,

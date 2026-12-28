@@ -473,8 +473,9 @@ pub struct Report {
     pub documents: usize,
     /// Plans that were open and need a new proposal (`UPG-7`).
     pub to_propose_again: usize,
-    /// Backup of files from the old home. Ladybug and FalkorDB Lite files
-    /// outside the home stay in place and need separate backups.
+    /// Backup of the standard store locations in the old home. Back up custom
+    /// graph paths separately, even inside the home. Include the Ladybug `.wal`
+    /// file or FalkorDB Lite `appendonlydir` directory when present.
     pub backup: PathBuf,
     /// Old files with a write during the upgrade, which it converted again (`UPG-5`).
     pub late_writes: Vec<String>,
