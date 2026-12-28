@@ -2,8 +2,8 @@
 
 Every name below loads from its module on first use. Importing this package
 runs none of them, so a caller that needs one submodule, such as
-``potpie.runtime.settings``, does not pay for the operation catalog, the
-protocol codec, or the HTTP client.
+``potpie.runtime.protocol``, does not pay for the operation catalog, the
+protocol codec, or the resource manager.
 """
 
 from __future__ import annotations
@@ -33,17 +33,6 @@ if TYPE_CHECKING:
         ConflictKey,
         OperationCoordinator,
     )
-    from potpie.runtime.controller import (
-        ControllerStatus,
-        DaemonBootFactory,
-        DaemonBootSpec,
-        DaemonController,
-        DaemonLaunchSpec,
-        DaemonProcessHandle,
-        DaemonProcessObserver,
-        StopResult,
-        DaemonObserver,
-    )
     from potpie.runtime.operations import (
         DAEMON_CONTROL_SAFETY,
         ENGINE_OPERATION_CATALOG,
@@ -53,9 +42,6 @@ if TYPE_CHECKING:
         SafetyClass,
         operation_capabilities,
         operation_catalog_fingerprint,
-    )
-    from potpie.runtime.ownership import (
-        RuntimeOwnershipLock,
     )
     from potpie.runtime.protocol import (
         PROTOCOL_MAX_VERSION,
@@ -100,21 +86,6 @@ if TYPE_CHECKING:
         ResourceLifecycleError,
         SelectionError,
     )
-    from potpie.runtime.remote import (
-        HostConnection,
-        connect,
-    )
-    from potpie.runtime.transport import (
-        HttpDaemonTransport,
-        RuntimeEndpoint,
-        generate_bearer_token,
-    )
-    from potpie.runtime.server import (
-        AuthenticatedDaemonCaller,
-        CanonicalDaemonRuntime,
-        EngineOperationHandler,
-        run_foreground,
-    )
 
 #: Public name -> the module that defines it.
 _EXPORTS: dict[str, str] = {
@@ -133,15 +104,6 @@ _EXPORTS: dict[str, str] = {
     "encode_response": "potpie.runtime.codec",
     "ConflictKey": "potpie.runtime.coordinator",
     "OperationCoordinator": "potpie.runtime.coordinator",
-    "ControllerStatus": "potpie.runtime.controller",
-    "DaemonBootFactory": "potpie.runtime.controller",
-    "DaemonBootSpec": "potpie.runtime.controller",
-    "DaemonController": "potpie.runtime.controller",
-    "DaemonLaunchSpec": "potpie.runtime.controller",
-    "DaemonProcessHandle": "potpie.runtime.controller",
-    "DaemonProcessObserver": "potpie.runtime.controller",
-    "StopResult": "potpie.runtime.controller",
-    "DaemonObserver": "potpie.runtime.controller",
     "DAEMON_CONTROL_SAFETY": "potpie.runtime.operations",
     "ENGINE_OPERATION_CATALOG": "potpie.runtime.operations",
     "DaemonControlOperation": "potpie.runtime.operations",
@@ -150,7 +112,6 @@ _EXPORTS: dict[str, str] = {
     "SafetyClass": "potpie.runtime.operations",
     "operation_capabilities": "potpie.runtime.operations",
     "operation_catalog_fingerprint": "potpie.runtime.operations",
-    "RuntimeOwnershipLock": "potpie.runtime.ownership",
     "PROTOCOL_MAX_VERSION": "potpie.runtime.protocol",
     "PROTOCOL_MIN_VERSION": "potpie.runtime.protocol",
     "PROTOCOL_VERSION": "potpie.runtime.protocol",
@@ -190,15 +151,6 @@ _EXPORTS: dict[str, str] = {
     "ResourceComposition": "potpie.runtime.resource_manager",
     "ResourceLifecycleError": "potpie.runtime.resource_manager",
     "SelectionError": "potpie.runtime.resource_manager",
-    "HostConnection": "potpie.runtime.remote",
-    "connect": "potpie.runtime.remote",
-    "HttpDaemonTransport": "potpie.runtime.transport",
-    "RuntimeEndpoint": "potpie.runtime.transport",
-    "generate_bearer_token": "potpie.runtime.transport",
-    "AuthenticatedDaemonCaller": "potpie.runtime.server",
-    "CanonicalDaemonRuntime": "potpie.runtime.server",
-    "EngineOperationHandler": "potpie.runtime.server",
-    "run_foreground": "potpie.runtime.server",
 }
 
 
@@ -222,7 +174,6 @@ __all__ = [
     "PROTOCOL_MIN_VERSION",
     "PROTOCOL_VERSION",
     "AcquisitionRequest",
-    "AuthenticatedDaemonCaller",
     "AuthenticatedActor",
     "AuthenticationError",
     "AuthorizationError",
@@ -231,15 +182,11 @@ __all__ = [
     "CompositionFingerprint",
     "ConflictKey",
     "ClientOutcome",
-    "CanonicalDaemonRuntime",
     "DaemonControlOperation",
     "DaemonControlClient",
-    "DaemonBootFactory",
-    "DaemonBootSpec",
     "DaemonBuild",
     "DaemonEngineClient",
     "DaemonInternalError",
-    "DaemonObserver",
     "DaemonStatusPayload",
     "DaemonStatusRequest",
     "DaemonStatusResult",
@@ -247,24 +194,16 @@ __all__ = [
     "DestructiveConfirmation",
     "ContextResourceManager",
     "ContextSelector",
-    "ControllerStatus",
-    "DaemonController",
-    "DaemonLaunchSpec",
-    "DaemonProcessHandle",
-    "DaemonProcessObserver",
     "DestructiveIntent",
     "EngineClient",
     "EngineOperation",
-    "EngineOperationHandler",
     "EngineOperationRequest",
     "FailureResponse",
     "HandshakePayload",
     "HandshakeRequest",
     "HandshakeResult",
-    "HostConnection",
     "HostOperationRequest",
     "HostResource",
-    "HttpDaemonTransport",
     "LeaseOwnership",
     "LocalEngineClient",
     "OperationSpec",
@@ -275,8 +214,6 @@ __all__ = [
     "ProtocolTransportError",
     "ResourceComposition",
     "ResourceLifecycleError",
-    "RuntimeEndpoint",
-    "RuntimeOwnershipLock",
     "RuntimeBoundaryError",
     "SafetyClass",
     "SelectionError",
@@ -284,17 +221,13 @@ __all__ = [
     "ShutdownRequest",
     "ShutdownResult",
     "SuccessResponse",
-    "StopResult",
     "TransportFailure",
     "TypedEngineOperationHandler",
     "TypedOperationHandler",
-    "connect",
     "decode_request",
     "decode_response",
     "encode_request",
     "encode_response",
-    "generate_bearer_token",
     "operation_capabilities",
     "operation_catalog_fingerprint",
-    "run_foreground",
 ]

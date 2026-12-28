@@ -1,0 +1,59 @@
+{
+  "doc": "runbook",
+  "pending_review_reason": null,
+  "pending_review_refs": [],
+  "pending_review_sections": [],
+  "revision": 1,
+  "sections": [
+    {
+      "chunks": [
+        {
+          "label": "Runbook",
+          "offset": 1,
+          "page": null,
+          "seq": 0
+        }
+      ],
+      "content_hash": "sha256:4e70452751b2dc1786f6c3bc381061c926b868b409a2ac2dc11862630b8b5610",
+      "ordinal": 0,
+      "slug": "runbook",
+      "summary": "",
+      "summary_pending": true,
+      "title": "Runbook"
+    },
+    {
+      "chunks": [
+        {
+          "label": "Restart",
+          "offset": 3,
+          "page": null,
+          "seq": 0
+        }
+      ],
+      "content_hash": "sha256:d59bb850d52196234d7a5692984e5335dc7ed1944a87b02778b05ea1c9a5ed1d",
+      "ordinal": 1,
+      "slug": "restart",
+      "summary": "",
+      "summary_pending": true,
+      "title": "Restart"
+    },
+    {
+      "chunks": [
+        {
+          "label": "Scale",
+          "offset": 7,
+          "page": null,
+          "seq": 0
+        }
+      ],
+      "content_hash": "sha256:c796e377775acfddc635b98d2164179144de522f298f6e7f03c744647c2638fc",
+      "ordinal": 2,
+      "slug": "scale",
+      "summary": "",
+      "summary_pending": true,
+      "title": "Scale"
+    }
+  ],
+  "source_kind": "markdown",
+  "source_ref": null
+}
