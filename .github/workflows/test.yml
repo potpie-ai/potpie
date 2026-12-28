@@ -32,7 +32,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          # Only PRs need history for the merge base. The name-only diff uses
+          # Git trees, so the selector is the only file we need to check out.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          sparse-checkout: /scripts/ci_changes.py
+          sparse-checkout-cone-mode: false
       - name: Select the jobs the changed files can affect
         id: select
         env:
@@ -54,8 +58,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
