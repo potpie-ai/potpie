@@ -13,20 +13,24 @@ from potpie.cli.ui.output import (
 
 
 def test_configure_cli_logging_no_crash() -> None:
-    configure_cli_logging(verbose=False)
-    assert logging.getLogger("neo4j").level == logging.ERROR
-    assert logging.getLogger("httpx").level == logging.WARNING
-    assert logging.getLogger("httpcore").level == logging.WARNING
-    configure_cli_logging(verbose=True)
-    assert logging.getLogger("neo4j").level == logging.DEBUG
-    assert logging.getLogger("httpx").level == logging.DEBUG
-    assert logging.getLogger("httpcore").level == logging.DEBUG
+    levels = {
+        name: logging.getLogger(name).level for name in logging.root.manager.loggerDict
+    }
+    try:
+        configure_cli_logging(verbose=False)
+        assert logging.getLogger("httpx").level == logging.WARNING
+        assert logging.getLogger("httpcore").level == logging.WARNING
+        configure_cli_logging(verbose=True)
+        assert logging.getLogger("httpx").level == logging.DEBUG
+        assert logging.getLogger("httpcore").level == logging.DEBUG
+    finally:
+        for name in logging.root.manager.loggerDict:
+            logging.getLogger(name).setLevel(levels.get(name, logging.NOTSET))
 
 
 def test_print_doctor_json_mode(capsys) -> None:
     snap = DoctorSnapshot(
         context_graph_enabled=True,
-        neo4j_effective_set=True,
         pot_maps_set=False,
         active_pot_id=None,
         potpie_api_key_env=False,
@@ -40,7 +44,6 @@ def test_print_doctor_json_mode(capsys) -> None:
     print_doctor_report(snap, as_json=True)
     out = capsys.readouterr().out
     assert '"context_graph_enabled": true' in out
-    assert '"neo4j_effective_set": true' in out
     assert '"potpie_auth_ok": null' in out
 
 

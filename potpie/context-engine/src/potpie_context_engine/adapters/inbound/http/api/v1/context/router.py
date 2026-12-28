@@ -170,10 +170,10 @@ class HardResetRequest(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
-    pot_id: str = Field(description="Pot scope id (Neo4j partition / group_id).")
+    pot_id: str = Field(description="Pot scope id (graph partition / group_id).")
     skip_ledger: bool = Field(
         default=False,
-        description="If true, only clear the canonical Neo4j graph; do not delete Postgres ledger rows.",
+        description="If true, only clear the canonical graph; do not delete Postgres ledger rows.",
     )
 
 
@@ -519,7 +519,7 @@ def create_context_router(
             "**Operator/admin action — destructive and not part of the agent surface.** "
             "Deletes Postgres reconciliation/ingestion rows for the pot first (so async "
             "workers cannot re-apply after the graph is cleared), then the canonical "
-            "Entity nodes and :RELATES_TO edges in the pot's Neo4j partition. "
+            "Entity nodes and :RELATES_TO edges in the pot's graph partition. "
             "There is no dry-run mode: callers must scope to exactly one ``pot_id``. "
             "Each successful call emits a ``context_engine.operator_audit`` log record."
         ),

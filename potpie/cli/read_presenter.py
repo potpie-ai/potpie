@@ -76,17 +76,19 @@ def render_timeline_events(
         "unsupported": getattr(result, "unsupported", ()),
     }
     quality = getattr(result, "quality", {}) or {}
-    lines = _timeline_header_lines(payload, len(events), quality)
+    limit = _effective_limit(ctx.event_limit, default=20)
+    lines = _timeline_header_lines(payload, len(events[:limit]), quality)
     if not events:
         lines.append("(no events)")
         return "\n".join(lines)
 
     item_index = items_by_key(shaped_items)
-    limit = _effective_limit(ctx.event_limit, default=20)
     for event in events[:limit]:
         lines.extend(
             _timeline_event_bullet_lines(event, item_index=item_index, ctx=ctx)
         )
+    lines.extend(_omitted_item_lines(events, limit=limit, noun="events"))
+    lines.extend(_more_events_lines(result))
     return "\n".join(lines)
 
 
@@ -101,14 +103,14 @@ def render_timeline_table(
         "unsupported": getattr(result, "unsupported", ()),
     }
     quality = getattr(result, "quality", {}) or {}
-    lines = _timeline_header_lines(payload, len(events), quality)
+    limit = _effective_limit(ctx.event_limit, default=20)
+    display_events = events[:limit]
+    lines = _timeline_header_lines(payload, len(display_events), quality)
     if not events:
         lines.append("(no events)")
         return "\n".join(lines)
 
     item_index = items_by_key(shaped_items)
-    limit = _effective_limit(ctx.event_limit, default=20)
-    display_events = events[:limit]
 
     if ctx.detail == "full":
         headers = [
@@ -159,6 +161,8 @@ def render_timeline_table(
             )
         row.append(_escape_table_cell(relations_cell))
         lines.append(" | ".join(str(cell) for cell in row))
+    lines.extend(_omitted_item_lines(events, limit=limit, noun="events"))
+    lines.extend(_more_events_lines(result))
 
     if ctx.relations == "full":
         seen_activities: set[str] = set()
@@ -453,12 +457,31 @@ def _detail_lines(details: Mapping[str, Any], *, indent: str) -> list[str]:
     return lines
 
 
-def _omitted_item_lines(items: list[Mapping[str, Any]], *, limit: int) -> list[str]:
+def engine_fetch_was_full(result) -> bool:
+    """Whether the engine returned as many items as the read asked it for.
+
+    Timeline reads ask for more than ``--limit`` and dedupe, so a full fetch
+    means events beyond it may exist that no count here includes.
+    """
+    asked = (getattr(result, "effective_request", None) or {}).get("limit")
+    items = getattr(result, "items", None) or ()
+    return isinstance(asked, int) and asked > 0 and len(items) >= asked
+
+
+def _more_events_lines(result) -> list[str]:
+    if not engine_fetch_was_full(result):
+        return []
+    return ["more_events_may_exist: the read returned as many items as it fetched"]
+
+
+def _omitted_item_lines(
+    items: list[Mapping[str, Any]], *, limit: int, noun: str = "items"
+) -> list[str]:
     omitted = max(0, len(items) - limit)
     if not omitted:
         return []
     return [
-        f"omitted_items={omitted}",
+        f"omitted_{noun}={omitted}",
         "fetch_more: rerun this graph read with a larger --limit or narrow --scope/--query",
     ]
 

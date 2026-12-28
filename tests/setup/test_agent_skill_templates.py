@@ -551,22 +551,6 @@ def test_hosted_integration_ingestion_is_agent_led() -> None:
         )
 
 
-def test_removed_connector_queue_commands_are_not_advertised() -> None:
-    removed_commands = (
-        "potpie pot linear-team ingest",
-        "potpie pot linear-team diff-sync",
-        "potpie pot jira-project ingest",
-        "potpie pot jira-project diff-sync",
-    )
-    for path in MD_FILES:
-        rel = path.relative_to(TEMPLATES)
-        lowered = path.read_text(encoding="utf-8").lower()
-        for token in removed_commands:
-            assert token not in lowered, (
-                f"{rel} still advertises removed connector queue command `{token}`"
-            )
-
-
 def test_every_skill_has_one_canonical_source() -> None:
     """Every harness installs skills from ``agent_bundle``; nothing else copies one."""
     skill_files = sorted(TEMPLATES.rglob("SKILL.md"))

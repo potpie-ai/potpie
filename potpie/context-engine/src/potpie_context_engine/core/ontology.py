@@ -39,7 +39,6 @@ from potpie_context_engine.core.identity import (
     IdentitySpec,
     register_identity,
 )
-from potpie_context_engine.core.singleton_predicates import replace_singletons
 
 # ``ONTOLOGY_VERSION`` is owned by :mod:`potpie_context_engine.core.graph_contract` (the single
 # contract home) and mirrored here so existing importers of
@@ -73,10 +72,6 @@ SOURCE_OF_TRUTH_AUTHORITATIVE_EXTERNAL = "authoritative_external_truth"
 SOURCE_OF_TRUTH_AUTHORITATIVE_CODE = "authoritative_code_truth"
 SOURCE_OF_TRUTH_CANONICAL_MEMORY = "canonicalized_memory"
 SOURCE_OF_TRUTH_SOFT_INFERENCE = "soft_inference"
-
-EVIDENCE_STRENGTHS = ("deterministic", "attested", "inferred", "hypothesized")
-DEFAULT_EVIDENCE_STRENGTH = "inferred"
-
 
 # --- Graph labels & endpoints ----------------------------------------------
 
@@ -602,8 +597,7 @@ ENTITY_TYPES: dict[str, EntityTypeSpec] = {
     ),
     # --- Ingested reference material ----------------------------------------
     # A document is split in half: its structure lives here, its payload bytes
-    # live in the resource store as chunk files (see "Resource store" in
-    # ``docs/context-graph/architecture.md``). Sections are the searchable grain —
+    # live in the resource store as chunk files. Sections are the searchable grain —
     # each carries an agent-authored summary that becomes an ordinary claim, so
     # the existing embedding path is the index and no chunk ever enters a node.
     "Document": _e(
@@ -1008,27 +1002,12 @@ SCOPE_LABELS: frozenset[str] = frozenset(
 ACTIVITY_LABELS: frozenset[str] = frozenset(
     label for label, spec in ENTITY_TYPES.items() if spec.is_activity
 ) | {"Activity"}
-# The ontology is the single source of truth for which predicates are
-# singleton; the registry rebuilds itself from this set so any new
-# ``singleton=True`` flag on an edge spec auto-propagates to the canonical
-# writer's supersession path.
+# The predicates with one live object per subject. Writers read the set from
+# their graph definition (``GraphDefinition.singleton_predicates``), which
+# derives it from these same ``singleton=True`` flags.
 SINGLETON_EDGE_TYPES: frozenset[str] = frozenset(
     edge_type for edge_type, spec in EDGE_TYPES.items() if spec.singleton
 )
-
-
-def _sync_singleton_registry() -> None:
-    """Reset the singleton-predicate registry to match the ontology.
-
-    Called at module import so adding a ``singleton=True`` flag in
-    ``EDGE_TYPES`` automatically applies to the canonical writer's
-    supersession path. Tests that need a custom set should use
-    :func:`potpie_context_engine.core.singleton_predicates.replace_singletons` then restore.
-    """
-    replace_singletons(SINGLETON_EDGE_TYPES)
-
-
-_sync_singleton_registry()
 
 
 def _build_entity_family_map(attr: str) -> dict[str, str]:
@@ -1705,6 +1684,10 @@ STRUCTURAL_INCLUDES: frozenset[str] = frozenset(
         # derived. ``docs`` stays the record-backed family for what an agent
         # wrote *about* a document.
         "resources",
+        # Source code from the pot's local checkouts, served by a code index
+        # rather than the claim store. Off in default reads: the host adds it
+        # when the request, the pot or the global ``search.code`` setting asks.
+        "code",
     }
 )
 

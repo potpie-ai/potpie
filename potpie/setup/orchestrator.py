@@ -5,7 +5,7 @@ each outcome into a ``SetupReport``. Each step is wrapped so an unbuilt body
 (``CapabilityNotImplemented``) becomes a ``not_implemented`` ``StepResult`` and
 any other error becomes ``failed`` — setup runs what is ready and reports the
 rest, never crashing. **Hard** steps gate ``SetupReport.ok``; **soft** steps do
-not. See docs/context-graph/architecture.md "Component Lifecycle & Setup".
+not.
 
 One ``_SEAM_PLAN`` table is the single source of truth for the ordered steps,
 their owners, and their actions; ``preview`` (dry-run) and ``run`` both derive
@@ -16,6 +16,7 @@ and skipped for an in-process host.
 
 from __future__ import annotations
 
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,13 +24,25 @@ from typing import Callable
 
 from potpie_context_engine.core.errors import CapabilityNotImplemented
 from potpie_context_engine.domain.embedding_modes import (
+    AUTO_SENTENCE_TRANSFORMER_ALIASES,
     EMBEDDING_MODEL_PREP_SKIPPED_ALIASES,
+    GPU_EMBEDDINGS_INSTALL_HINT,
     SEMANTIC_EMBEDDER_ALIASES,
     SEMANTIC_EMBEDDINGS_INSTALL_HINT,
     normalize_embedding_mode,
 )
-from potpie_context_engine.domain.git_probe import current_git_remote
-from potpie_context_engine.core.repository_identity import repo_identity_key
+from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
+    DEFAULT_EMBEDDING_MODEL,
+    configured_embedding_model,
+    unsupported_embedding_model,
+    upgraded_without_embeddings_extra,
+)
+from potpie_context_engine.domain.git_probe import current_git_remote, run_git_probe
+from potpie_context_engine.core.repository_identity import (
+    repo_identity_key,
+    repo_ref_is_ambiguous,
+    repo_url_locator,
+)
 from potpie_context_engine.core.lifecycle import (
     DONE,
     FAILED,
@@ -63,6 +76,7 @@ from potpie.daemon.lifecycle import Daemon
 # architecture.md "Seam → owner map"; the orchestrator depends only on each
 # owner's method signature.
 _SEAM_PLAN: tuple[tuple[str, str, str], ...] = (
+    ("migrator.migrate", "migrations", "upgrade the data in the home"),
     (
         "config",
         "config / workspace",
@@ -85,7 +99,6 @@ _SEAM_PLAN: tuple[tuple[str, str, str], ...] = (
         "relational state store",
         "provision relational state store",
     ),
-    ("migrator.migrate", "migrations", "run schema migrations"),
     ("pot.default", "pot management", "create + activate pot '{pot}'"),
     ("daemon", "daemon / host", "ensure host running"),
     ("auth", "auth", "init local auth"),
@@ -181,18 +194,22 @@ class DefaultSetupOrchestrator:
             plan=plan, steps=tuple(_planned_steps(plan)), ok_to_run=True
         )
 
-    def run(self, plan: SetupPlan) -> SetupReport:
+    def run(self, plan: SetupPlan, *, defer_embeddings: bool = False) -> SetupReport:
         def hard(step: str) -> bool:
             return _is_hard(step, plan.host_mode)
 
+        # Before anything opens the stores, so the backup is consistent; a
+        # refused or rolled-back upgrade stops setup before it writes anything.
+        migrated = self._step(
+            "migrator.migrate", hard("migrator.migrate"), self.migrator.migrate
+        )
+        if not migrated.ok:
+            return SetupReport(plan=plan, steps=(migrated,))
         steps: list[StepResult] = [
+            migrated,
             self._step("config", hard("config"), lambda: self._config(plan)),
             self._step("installer", hard("installer"), self._installer),
-            self._step(
-                "embeddings.model",
-                hard("embeddings.model"),
-                lambda: self._embedding_model(plan),
-            ),
+            *([] if defer_embeddings else [self.prepare_embeddings(plan)]),
             self._step(
                 "backend.provision",
                 hard("backend.provision"),
@@ -207,9 +224,6 @@ class DefaultSetupOrchestrator:
                 "state_store.provision",
                 hard("state_store.provision"),
                 self.state_store.provision,
-            ),
-            self._step(
-                "migrator.migrate", hard("migrator.migrate"), self.migrator.migrate
             ),
             *(
                 [
@@ -232,6 +246,15 @@ class DefaultSetupOrchestrator:
             ),
         ]
         return SetupReport(plan=plan, steps=tuple(steps))
+
+    def prepare_embeddings(self, plan: SetupPlan) -> StepResult:
+        """Run the soft embedding-model step on its own, for example on a worker
+        thread while the interactive wizard asks its questions."""
+        return self._step(
+            "embeddings.model",
+            _is_hard("embeddings.model", plan.host_mode),
+            lambda: self._embedding_model(plan),
+        )
 
     # --- step runner --------------------------------------------------------
     def _step(self, name: str, hard: bool, fn: Callable[[], object]) -> StepResult:
@@ -310,14 +333,47 @@ class DefaultSetupOrchestrator:
         embedder = getattr(self.backend, "embedder", None)
         prepare = getattr(embedder, "prepare", None)
         if embedder is None or not callable(prepare):
-            if mode in SEMANTIC_EMBEDDER_ALIASES and (
-                getattr(embedder, "name", None) == "local-hashing-v1"
+            if (
+                embedder is None
+                and mode in SEMANTIC_EMBEDDER_ALIASES
+                and upgraded_without_embeddings_extra()
             ):
                 return StepResult(
                     "embeddings.model",
+                    SKIPPED if mode in AUTO_SENTENCE_TRANSFORMER_ALIASES else FAILED,
+                    "semantic search is off until the embeddings extra is "
+                    "installed again, so the stored vectors stay; "
+                    f"{SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
+                    metadata={"mode": plan.embeddings, "extra_missing": True},
+                )
+            if (
+                embedder is None
+                and mode in SEMANTIC_EMBEDDER_ALIASES
+                and unsupported_embedding_model(plan.embedding_model)
+            ):
+                # The runtime turned semantic search off rather than switch
+                # encoders under stored vectors; say why, and what works.
+                return StepResult(
+                    "embeddings.model",
                     FAILED,
-                    "sentence-transformers is unavailable; using local-hashing-v1 "
-                    f"— {SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
+                    f"{plan.embedding_model} is not a model fastembed supports, so "
+                    "semantic search is off; " + _model_fix(plan.embedding_model),
+                    metadata={
+                        "mode": plan.embeddings,
+                        "model": plan.embedding_model,
+                        "unsupported_model": True,
+                    },
+                )
+            if mode in SEMANTIC_EMBEDDER_ALIASES and (
+                getattr(embedder, "name", None) == "local-hashing-v1"
+            ):
+                # `auto` is the default, and a base install leaves the extra
+                # out on purpose: that is information, not a failed step.
+                return StepResult(
+                    "embeddings.model",
+                    SKIPPED if mode in AUTO_SENTENCE_TRANSFORMER_ALIASES else FAILED,
+                    "using the built-in local-hashing-v1 embedder; "
+                    f"{SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
                     metadata={
                         "mode": plan.embeddings,
                         "model": plan.embedding_model,
@@ -343,9 +399,16 @@ class DefaultSetupOrchestrator:
             metadata = {}
         model = metadata.get("model") or plan.embedding_model
         cache = metadata.get("cache_folder")
+        device = metadata.get("device")
         detail = f"{model} ready"
+        if device:
+            detail = f"{detail} on {str(device).upper()}"
         if cache:
             detail = f"{detail} in {cache}"
+        if metadata.get("cuda_unavailable"):
+            detail = f"{detail}; CUDA did not start: {metadata['cuda_unavailable']}"
+        elif device == "cpu" and _nvidia_gpu_present():
+            detail = f"{detail}; {GPU_EMBEDDINGS_INSTALL_HINT}"
         return StepResult(
             "embeddings.model",
             DONE,
@@ -370,6 +433,17 @@ class DefaultSetupOrchestrator:
         existing = _matching_repo_source(
             self.pots.list_sources(pot_id=active.pot_id), repo_key=repo_key
         )
+        if existing is not None and "://" in location:
+            refs = (getattr(existing, "location", ""), getattr(existing, "name", ""))
+            if any(repo_ref_is_ambiguous(str(ref or "")) for ref in refs):
+                # An older ``host:443/o/r`` row may mean the HTTPS or the SSH
+                # remote: reusing it keeps routing both here, rewriting guesses.
+                raise ValueError(
+                    f"repo source {existing.source_id} has no scheme, so it "
+                    f"cannot say whether it means '{location}'; "
+                    f"remove it with 'potpie source remove {existing.source_id}', "
+                    "then rerun setup"
+                )
         if existing is not None:
             self._converge_repo_default(location=location, pot_id=active.pot_id)
             return StepResult(
@@ -426,6 +500,30 @@ class DefaultSetupOrchestrator:
         return f"installed {list(result.changed)} for {plan.agent}"
 
 
+def _model_fix(model: str) -> str:
+    """How to replace ``model``, from wherever it was set."""
+    saved = configured_embedding_model(include_env=False)
+    if saved != model:
+        # config.json holds another model, so this one is an override.
+        return (
+            f"{model} comes from CONTEXT_ENGINE_EMBEDDING_MODEL or "
+            "--embedding-model, which override the saved model; unset or change "
+            f"it, for example to {DEFAULT_EMBEDDING_MODEL}"
+        )
+    return (
+        "save a supported model with "
+        f"`potpie config set embedding_model {DEFAULT_EMBEDDING_MODEL}`, "
+        "then run `potpie setup` again"
+    )
+
+
+def _nvidia_gpu_present() -> bool:
+    """An NVIDIA driver is installed: its CLI is on PATH, or Linux exposes it."""
+    return (
+        shutil.which("nvidia-smi") is not None or Path("/proc/driver/nvidia").exists()
+    )
+
+
 def _describe(result: object) -> str | None:
     return None if result is None else str(result)
 
@@ -457,8 +555,9 @@ def _resolve_setup_repo_location(location: str) -> str:
     raw = (location or "").strip()
     if raw.lower() in (".", "current"):
         cwd = Path.cwd().resolve()
-        remote = _current_git_remote(cwd)
-        return remote or str(cwd)
+        # An origin with a port keeps its scheme, as ``source add repo .`` does.
+        origin = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+        return repo_url_locator(origin) or _current_git_remote(cwd) or str(cwd)
     if raw.startswith((".", "~")):
         return str(Path(raw).expanduser().resolve(strict=False))
     return raw

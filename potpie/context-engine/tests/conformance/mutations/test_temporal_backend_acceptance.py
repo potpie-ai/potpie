@@ -28,7 +28,7 @@ from potpie_context_engine.application.readers.timeline_reader import TimelineRe
 from potpie_context_engine.domain.ranking import RankingService
 
 
-PROFILES = ("in_memory", "embedded", "falkordb_lite", "neo4j")
+PROFILES = ("in_memory", "embedded", "falkordb_lite")
 
 
 @pytest.fixture(params=PROFILES)

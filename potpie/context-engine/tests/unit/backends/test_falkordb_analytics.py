@@ -23,26 +23,30 @@ class _FakeResult:
 
 
 class _AggregateGraph:
-    """Answers the three aggregate queries with canned rows."""
+    """Answers the summary query and its stamp with canned rows."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        stamps=("2026-07-21T11:34:40.384594+00:00", "2025-11-24T00:00:00Z"),
+    ):
         self.captured: list[tuple[str, dict]] = []
+        self.version = 7
+        self.stamps = list(stamps)
 
-    def query(self, cypher, params=None):
+    def ro_query(self, cypher, params=None):
         self.captured.append((cypher, params or {}))
-        if "count(DISTINCT r.name)" in cypher:
-            return _FakeResult([[2365, 26, 3]])
-        if "size(subjects)" in cypher:
-            return _FakeResult([[790]])
-        if "min(r.valid_at)" in cypher:
-            return _FakeResult(
-                [["2025-11-24T00:00:00Z", "2026-07-21T11:34:40.384594+00:00", 2365]]
-            )
+        if "PotpieRevision" in cypher:
+            return _FakeResult([[[self.version], 2365]])
+        if "count(DISTINCT key)" in cypher:
+            return _FakeResult([[2365, 26, 3, self.stamps, 2365, 790]])
         raise AssertionError(f"unexpected query: {cypher}")
+
+    def summaries(self) -> int:
+        return sum("count(DISTINCT key)" in cypher for cypher, _ in self.captured)
 
 
 class _BrokenGraph:
-    def query(self, cypher, params=None):
+    def ro_query(self, cypher, params=None):
         raise RuntimeError("graph unavailable")
 
 
@@ -73,7 +77,9 @@ def _fallback(rows=()):
 
 def test_counts_uses_aggregate_queries() -> None:
     graph = _AggregateGraph()
-    analytics = FalkorDBAnalytics(graph_provider=lambda: graph, fallback=_fallback())
+    analytics = FalkorDBAnalytics(
+        graph_provider=lambda _pot: graph, fallback=_fallback()
+    )
 
     counts = analytics.counts("p1")
 
@@ -88,7 +94,9 @@ def test_counts_uses_aggregate_queries() -> None:
 
 def test_freshness_normalizes_stamp_formats() -> None:
     graph = _AggregateGraph()
-    analytics = FalkorDBAnalytics(graph_provider=lambda: graph, fallback=_fallback())
+    analytics = FalkorDBAnalytics(
+        graph_provider=lambda _pot: graph, fallback=_fallback()
+    )
 
     freshness = analytics.freshness("p1")
 
@@ -97,13 +105,71 @@ def test_freshness_normalizes_stamp_formats() -> None:
     assert freshness["stamped_claims"] == 2365
 
 
+def test_freshness_orders_mixed_offsets_by_time_not_text() -> None:
+    # 03:00 at +05:30 is 21:30 UTC the day before, so it is the oldest stamp
+    # even though it sorts last as text.
+    graph = _AggregateGraph(
+        stamps=(
+            "2025-12-31T22:00:00Z",
+            "2026-01-01T03:00:00+05:30",
+            "2025-12-31T23:00:00",
+        )
+    )
+    analytics = FalkorDBAnalytics(
+        graph_provider=lambda _pot: graph, fallback=_fallback()
+    )
+
+    freshness = analytics.freshness("p1")
+
+    assert freshness["oldest"] == "2026-01-01T03:00:00+05:30"
+    assert freshness["newest"] == "2025-12-31T23:00:00+00:00"
+
+
+def test_summary_is_reused_until_the_pot_revision_changes() -> None:
+    graph = _AggregateGraph()
+    analytics = FalkorDBAnalytics(
+        graph_provider=lambda _pot: graph, fallback=_fallback()
+    )
+
+    analytics.counts("p1")
+    analytics.freshness("p1")
+    analytics.quality("p1")
+    assert graph.summaries() == 1
+
+    graph.version += 1  # a write to the pot
+    analytics.counts("p1")
+    assert graph.summaries() == 2
+
+    analytics.counts("p2")  # another pot never reuses this one's numbers
+    assert graph.summaries() == 3
+
+
+def test_an_empty_pot_counts_zero() -> None:
+    class _EmptyGraph:
+        def ro_query(self, cypher, params=None):
+            return _FakeResult([])
+
+    analytics = FalkorDBAnalytics(
+        graph_provider=lambda _pot: _EmptyGraph(), fallback=_fallback()
+    )
+
+    assert analytics.counts("p1") == {
+        "claims": 0,
+        "entities": 0,
+        "predicates": 0,
+        "invalidated": 0,
+    }
+    assert analytics.freshness("p1")["oldest"] is None
+
+
 def test_quality_derives_from_counts() -> None:
     graph = _AggregateGraph()
-    analytics = FalkorDBAnalytics(graph_provider=lambda: graph, fallback=_fallback())
+    analytics = FalkorDBAnalytics(
+        graph_provider=lambda _pot: graph, fallback=_fallback()
+    )
 
     assert analytics.quality("p1") == {
         "status": "ok",
-        "open_conflicts": 0,
         "claim_count": 2365,
     }
 
@@ -114,7 +180,7 @@ def test_falls_back_to_scan_analytics_when_aggregates_fail() -> None:
         _row(invalid_at=datetime(2026, 2, 1, tzinfo=timezone.utc)),
     ]
     analytics = FalkorDBAnalytics(
-        graph_provider=lambda: _BrokenGraph(), fallback=_fallback(rows)
+        graph_provider=lambda _pot: _BrokenGraph(), fallback=_fallback(rows)
     )
 
     counts = analytics.counts("p1")

@@ -34,7 +34,7 @@ def test_correction_changes_only_previewed_production_claim(tmp_path: Path, oper
     db = client.FalkorDB(str(tmp_path / "graph.db"))
     try:
         graph = db.select_graph("correction_tests")
-        backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+        backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
         service = GraphWorkbenchService(
             backend=backend,
             plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "plans"),

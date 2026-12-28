@@ -57,12 +57,16 @@ DEFAULT_PROFILE = "qdrant_hybrid"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
-def default_resource_index_profile() -> str:
-    """Env, then local config, then the literal default — each ``strip()``ed."""
+def default_resource_index_profile(home: Path | None = None) -> str:
+    """Env, then local config, then the literal default — each ``strip()``ed.
+
+    ``home`` is the Potpie home whose config to read; left unset, it is the
+    one ``CONTEXT_ENGINE_HOME`` names now.
+    """
     raw = (os.getenv("CONTEXT_ENGINE_RESOURCE_INDEX") or "").strip().lower()
     if raw:
         return raw
-    configured = _local_config().get("resource_index")
+    configured = _local_config(home).get("resource_index")
     if isinstance(configured, str) and configured.strip():
         return configured.strip().lower()
     return DEFAULT_PROFILE
@@ -127,11 +131,14 @@ def _default_embedder() -> Any:
     return build_embedder()
 
 
-def _local_config() -> dict[str, Any]:
+def _local_config(home: Path | None = None) -> dict[str, Any]:
     import json
 
-    home = (os.getenv("CONTEXT_ENGINE_HOME") or "").strip()
-    root = Path(home).expanduser() if home else Path.home() / ".potpie"
+    if home is not None:
+        root = home
+    else:
+        raw = (os.getenv("CONTEXT_ENGINE_HOME") or "").strip()
+        root = Path(raw).expanduser() if raw else Path.home() / ".potpie"
     try:
         with open(root / "config.json", encoding="utf-8") as handle:
             data = json.load(handle)

@@ -283,6 +283,34 @@ def test_pot_reset_says_documents_were_cleared(runtime, tmp_path) -> None:
     assert "stored documents" in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("app", "args"),
+    [
+        pytest.param(pots.pot_app, ["reset", "--confirm"], id="reset-without-ref"),
+        pytest.param(pots.pot_app, ["reset", "", "--confirm"], id="reset-blank-ref"),
+        pytest.param(pots.pot_app, ["reset", "  ", "--confirm"], id="reset-space-ref"),
+        pytest.param(
+            resource.resource_app,
+            ["rm", DOC, "--pot", "", "--confirm"],
+            id="resource-rm-blank-pot",
+        ),
+    ],
+)
+def test_destructive_commands_refuse_a_missing_or_blank_pot(
+    runtime, tmp_path, app, args
+) -> None:
+    """``--pot "$POT"`` with ``$POT`` unset must not fall back to the active pot."""
+    pot = runtime.root.pots.create_pot(name=POT_NAME, use=True)
+    _import(tmp_path)
+    pot_root = tmp_path / "home" / "resources" / pot_dir_name(pot.pot_id)
+
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.stdout
+    assert json.loads(result.stdout)["code"] == "validation_error"
+    assert any(pot_root.rglob("*.txt"))
+
+
 def test_bare_search_reaches_ingested_documents(runtime, tmp_path) -> None:
     """A phrase lifted out of an ingested document is found by a bare search.
 
@@ -340,7 +368,9 @@ def test_runtime_starts_no_thread_until_asked_and_closes_cleanly(
             embedder=embedder,
             transport=SimpleNamespace(ensure_collection=offline),
         )
-    monkeypatch.setattr("potpie.runtime.composition._resource_index", lambda: index)
+    monkeypatch.setattr(
+        "potpie.runtime.composition._resource_index", lambda _home: index
+    )
     runtime = build_local_runtime(backend=InMemoryGraphBackend())
     drain = runtime.engine.resources.drain
     try:

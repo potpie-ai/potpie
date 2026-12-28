@@ -13,6 +13,13 @@ from typing import Any, Iterable, Mapping, Protocol
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 
+# Bounds every backend holds an inspection to, so a runaway pot can never
+# exhaust the explorer or the daemon. A slice cut short says so in
+# ``GraphSlice.truncated``.
+MAX_INSPECTION_NODES = 2000
+MAX_INSPECTION_EDGES = 4000
+MAX_INSPECTION_DEPTH = 4
+
 
 @dataclass(frozen=True, slots=True)
 class GraphNode:
@@ -76,4 +83,12 @@ class GraphInspectionPort(Protocol):
         ...
 
 
-__all__ = ["GraphEdge", "GraphInspectionPort", "GraphNode", "GraphSlice"]
+__all__ = [
+    "MAX_INSPECTION_DEPTH",
+    "MAX_INSPECTION_EDGES",
+    "MAX_INSPECTION_NODES",
+    "GraphEdge",
+    "GraphInspectionPort",
+    "GraphNode",
+    "GraphSlice",
+]

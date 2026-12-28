@@ -73,8 +73,11 @@ for package, row in expected.items():
         print(f'{package}=={actual}: {origin}')
 if profile in ('engine', 'engine-full') and importlib.util.find_spec('potpie') is not None:
     raise RuntimeError('The independent engine installation unexpectedly requires the root package')
+for name in ('torch', 'sentence_transformers', 'transformers'):
+    if importlib.util.find_spec(name) is not None:
+        raise RuntimeError(f'{name} reached an installation; embeddings run on ONNX')
 if profile in ('base', 'engine', 'parsing'):
-    for name in ('torch', 'sentence_transformers', 'transformers'):
+    for name in ('fastembed', 'onnxruntime'):
         if importlib.util.find_spec(name) is not None:
             raise RuntimeError(f'{name} reached a base installation')
 if 'potpie-parsing' in expected:
@@ -492,11 +495,18 @@ def main() -> None:
         artifacts, args.profile, python, args.target
     )
     binary_only = ["--only-binary=:all:"] if args.profile in {"base", "engine"} else []
+    # --no-config keeps the checkout's [tool.uv] overrides out of the install.
+    pip = ["uv", "pip"]
     subprocess.run(
-        [sys.executable, "-m", "pip", "install", *binary_only, *requirements],
+        pip
+        + ["install", "--no-config", "--python", sys.executable]
+        + binary_only
+        + requirements,
         check=True,
     )
-    subprocess.run([sys.executable, "-m", "pip", "check"], check=True)
+    subprocess.run(
+        pip + ["check", "--no-config", "--python", sys.executable], check=True
+    )
     with tempfile.TemporaryDirectory(prefix="potpie-install-origin-") as temporary:
         previous = Path.cwd()
         try:

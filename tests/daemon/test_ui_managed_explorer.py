@@ -234,35 +234,6 @@ def test_a_host_that_dies_mid_read_is_unavailable_not_a_crash(two_hosts) -> None
     assert response.status_code == 503
 
 
-def test_selecting_a_managed_pot_moves_the_cli_pointer(two_hosts) -> None:
-    body = two_hosts.client.post(
-        "/ui/api/pots/use", json={"ref": "api", "host": "managed"}
-    ).json()
-
-    assert body == {"id": "pot_m2", "name": "api", "origin": "managed", "active": True}
-    assert two_hosts.managed.pots.used == ["api"] and two_hosts.local.used == []
-    assert host_registry.persisted_origin() == "managed"
-
-
-def test_a_qualified_ref_carries_its_own_host(two_hosts) -> None:
-    body = two_hosts.client.post("/ui/api/pots/use", json={"ref": "managed:api"}).json()
-
-    assert body["origin"] == "managed"
-    assert two_hosts.managed.pots.used == ["api"]
-
-
-def test_a_failed_switch_does_not_move_the_pointer(two_hosts) -> None:
-    response = two_hosts.client.post(
-        "/ui/api/pots/use", json={"ref": "nope", "host": "managed"}
-    )
-
-    assert response.status_code == 404
-    assert host_registry.persisted_origin() == "local"
-
-
-# --- the real managed source against the reference host -------------------------
-
-
 def _older_without_include_claims(document: dict[str, Any]) -> dict[str, Any]:
     """Play a host whose ``history`` predates ``include_claims``."""
     payload = document.get("payload")
@@ -340,6 +311,7 @@ def test_the_whole_graph_is_the_graph_slice_operation(reference_explorer) -> Non
     managed = {p["id"]: p for p in pots["pots"] if p["origin"] == "managed"}
     assert managed["pot_shop"]["counts"] == {"claims": 0}
     assert managed["pot_shop"]["active"] is True
+    assert pots["counts_complete"] is True
     # One host.pot_list with counts, not one call per pot.
     assert _operations(explorer.seen).count("host.pot_list") >= 1
     assert "host.source_list" not in _operations(explorer.seen)

@@ -6,9 +6,9 @@ family. In the dev environment (installed with ``[all]`` + dev groups) every
 test runs, so a module-level import regression in any adapter family fails
 here instead of at a consumer's first import.
 
-``sentence-transformers`` (the ``embeddings`` extra) is deliberately checked
-via ``find_spec`` instead of an import — importing it loads torch, which
-would dominate the unit-suite runtime.
+``fastembed`` (the ``embeddings`` extra) is deliberately checked via
+``find_spec`` instead of an import — importing it loads ONNX Runtime, which
+adds seconds to the unit suite for nothing this test checks.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ _EXTRA_SMOKES = (
         "falkordb",
         "potpie_context_engine.adapters.outbound.graph.falkordb_writer",
     ),
-    ("neo4j", "neo4j", "potpie_context_engine.adapters.outbound.graph.neo4j_writer"),
     (
         "postgres",
         "sqlalchemy",
@@ -68,7 +67,7 @@ def test_extra_adapter_module_imports(extra: str, dependency: str, module: str) 
 
 
 def test_embeddings_extra_is_resolvable() -> None:
-    if importlib.util.find_spec("sentence_transformers") is None:
+    if importlib.util.find_spec("fastembed") is None:
         pytest.skip("[embeddings] extra not installed")
     assert (
         importlib.util.find_spec(

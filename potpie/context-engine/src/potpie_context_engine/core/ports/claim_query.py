@@ -1,7 +1,7 @@
 """Claim-query port for the graph read-surface readers.
 
 Each reader needs a small, well-defined query surface against the canonical
-:RELATES_TO claim store. Rather than coupling every reader to Neo4j/FalkorDB
+:RELATES_TO claim store. Rather than coupling every reader to one graph store
 directly, we expose a port:
 
     ClaimQueryPort.find_claims(...) -> list[ClaimRow]
@@ -14,6 +14,7 @@ computed read annotations.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -67,6 +68,62 @@ class ClaimRow:
 
 
 @dataclass(frozen=True, slots=True)
+class AllowedSources:
+    """The sources a host allows for one read: integer ids and repository names.
+
+    An element is shown only when every source it records is allowed; see
+    ``repository_visibility.is_hidden``. Empty allows nothing: a read that
+    filters nothing passes ``None`` instead.
+    """
+
+    ids: frozenset[int] = frozenset()
+    repositories: frozenset[str] = frozenset()
+    #: Every source is allowed but the hidden ones: the host names no allow
+    #: list, only repositories removed from the pot.
+    any_source: bool = False
+    #: Repositories never allowed, whatever the lists say: removed from the pot.
+    hidden_repositories: frozenset[str] = frozenset()
+    #: The host names sources by id: what records a repository but no source
+    #: id is an untagged import, hidden until it is written again with one.
+    require_source_ids: bool = False
+    #: Who is reading, when notes are their authors' own: a note, or a plan
+    #: tied to no source, is shown only to an author it records, and one
+    #: with no verified author to no one.
+    viewer: str | None = None
+    #: The reader may read every source the pot's imports can have come
+    #: from. Documents record no source, so a filtered read shows them only
+    #: then.
+    whole_pot: bool = False
+    #: The read feeds new work (an agent's turn), not the author's archive:
+    #: a note shows only when its run recorded every source it used.
+    complete_notes_only: bool = False
+    #: Sources the reader may not open whose admin opened some kinds of
+    #: claim to them, as ``(source id, predicate)`` and ``(repository,
+    #: predicate)`` pairs. Only a claim asked about with its predicate passes
+    #: through one, and it is shown as its structure alone; see
+    #: ``repository_visibility.opened_only``.
+    opened_ids: frozenset[tuple[int, str]] = frozenset()
+    opened_repositories: frozenset[tuple[str, str]] = frozenset()
+    #: A claim query finds only what shows through an opened source, so the
+    #: reader's own claims do not fill its page.
+    only_opened: bool = False
+
+    def allows_id(self, source_id: int, predicate: str | None = None) -> bool:
+        return (
+            self.any_source
+            or source_id in self.ids
+            or (predicate is not None and (source_id, predicate) in self.opened_ids)
+        )
+
+    def allows_repository(self, name: str, predicate: str | None = None) -> bool:
+        return name not in self.hidden_repositories and (
+            self.any_source
+            or name in self.repositories
+            or (predicate is not None and (name, predicate) in self.opened_repositories)
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimQueryFilter:
     """Filter spec the reader hands to the port.
 
@@ -107,6 +164,9 @@ class ClaimQueryFilter:
     environment_in: tuple[str, ...] = ()
     truth_in: tuple[str, ...] = ()
     endpoint_label: str | None = None
+    # Set only for a port that declares ``hides_in_query``: it leaves out,
+    # inside its own query, claims these sources do not show.
+    allowed: AllowedSources | None = None
 
 
 @runtime_checkable
@@ -147,6 +207,7 @@ class AsyncClaimQueryPort(Protocol):
 
 
 __all__ = [
+    "AllowedSources",
     "AsyncClaimQueryPort",
     "ClaimQueryFilter",
     "ClaimQueryPort",
@@ -155,11 +216,40 @@ __all__ = [
 
 
 def entity_properties_many(
-    query: ClaimQueryPort, *, pot_id: str, entity_keys: Iterable[str]
+    query: ClaimQueryPort,
+    *,
+    pot_id: str,
+    entity_keys: Iterable[str],
+    include_retired: bool = False,
 ) -> Mapping[str, Mapping[str, Any]]:
-    """Bulk optional capability; legacy/custom ports retain their read contract."""
+    """Bulk optional capability; legacy/custom ports retain their read contract.
+
+    ``include_retired`` reaches only a port whose bulk read names it; others
+    leave retired entities out, as before.
+    """
     keys = tuple(dict.fromkeys(entity_keys))
     bulk = getattr(query, "entity_properties_many", None)
     if callable(bulk):
-        return bulk(pot_id=pot_id, entity_keys=keys)
+        extra = (
+            {"include_retired": True}
+            if include_retired and takes_keyword(bulk, "include_retired")
+            else {}
+        )
+        return bulk(pot_id=pot_id, entity_keys=keys, **extra)
     return {key: query.entity_properties(pot_id=pot_id, entity_key=key) for key in keys}
+
+
+def takes_keyword(fn: Any, name: str) -> bool:
+    """Whether ``fn`` names ``name`` as a parameter that takes a keyword.
+
+    ``**kwargs`` does not count: a wrapper may forward it to a method that
+    does not take ``name``.
+    """
+    try:
+        param = inspect.signature(fn).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )

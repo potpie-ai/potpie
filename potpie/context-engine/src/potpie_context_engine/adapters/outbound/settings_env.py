@@ -1,37 +1,38 @@
 """Environment-backed ContextEngineSettingsPort."""
 
 import os
+import platform
+import sys
 from pathlib import Path
 
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
 
 
-def context_engine_neo4j_uri() -> str | None:
-    """Neo4j for the context graph (optional dedicated cluster/DB)."""
-    return (
-        os.getenv("CONTEXT_ENGINE_NEO4J_URI")
-        or os.getenv("CONTEXT_ENGINE_NEO4J_URL")
-        or ""
-    ).strip() or None
-
-
-def context_engine_neo4j_user() -> str | None:
-    v = (
-        os.getenv("CONTEXT_ENGINE_NEO4J_USERNAME")
-        or os.getenv("CONTEXT_ENGINE_NEO4J_USER")
-        or ""
-    ).strip()
-    return v or None
-
-
-def context_engine_neo4j_password() -> str | None:
-    v = (os.getenv("CONTEXT_ENGINE_NEO4J_PASSWORD") or "").strip()
-    return v or None
+_NEO4J_URL_VARS = (
+    "CONTEXT_ENGINE_NEO4J_URI",
+    "CONTEXT_ENGINE_NEO4J_URL",
+    "NEO4J_URI",
+    "NEO4J_URL",
+)
 
 
 def context_engine_graph_db_backend() -> str:
-    v = (os.getenv("GRAPH_DB_BACKEND") or "neo4j").strip().lower()
-    return v or "neo4j"
+    v = (os.getenv("GRAPH_DB_BACKEND") or "").strip().lower()
+    if v:
+        return v
+    # A deployment that ran on the old Neo4j default would otherwise start on
+    # an empty local graph without noticing.
+    leftover = [name for name in _NEO4J_URL_VARS if (os.getenv(name) or "").strip()]
+    if leftover:
+        raise ValueError(
+            f"{leftover[0]} is set but GRAPH_DB_BACKEND is not. Potpie no longer "
+            "supports Neo4j. Rebuild the graph as "
+            "spec/decisions/ADR-0013-remove-neo4j-graph-backend.md describes, "
+            "then set GRAPH_DB_BACKEND and remove the Neo4j settings."
+        )
+    # FalkorDB publishes no Windows or Intel macOS graph module.
+    intel_mac = sys.platform == "darwin" and platform.machine() == "x86_64"
+    return "ladybug" if sys.platform == "win32" or intel_mac else "falkordb"
 
 
 def context_engine_falkordb_url() -> str | None:
@@ -95,26 +96,6 @@ class EnvContextEngineSettings(ContextEngineSettingsPort):
         if s in ("0", "false", "no", "off", ""):
             return False
         return s in ("1", "true", "yes", "on")
-
-    def neo4j_uri(self) -> str | None:
-        return (
-            context_engine_neo4j_uri()
-            or os.getenv("NEO4J_URI")
-            or os.getenv("NEO4J_URL")
-        )
-
-    def neo4j_user(self) -> str | None:
-        return (
-            context_engine_neo4j_user()
-            or os.getenv("NEO4J_USERNAME")
-            or os.getenv("NEO4J_USER")
-        )
-
-    def neo4j_password(self) -> str | None:
-        pw = context_engine_neo4j_password()
-        if pw is not None:
-            return pw
-        return os.getenv("NEO4J_PASSWORD")
 
     def graph_db_backend(self) -> str:
         return context_engine_graph_db_backend()

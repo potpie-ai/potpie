@@ -112,6 +112,11 @@ def daemon_status() -> None:
                 "different Potpie version and does not serve this one's operations"
             )
             next_action = "restart it with 'potpie daemon restart'"
+        elif st.get("legacy"):
+            message = str(st.get("detail"))
+            next_action = (
+                f"end process {st.get('pid')} yourself, then run 'potpie daemon start'"
+            )
         elif st.get("up"):
             message = (
                 f"detached daemon process {st.get('pid')} exists but is not "

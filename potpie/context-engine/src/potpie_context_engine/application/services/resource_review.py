@@ -99,5 +99,5 @@ def build_review_operations(claims, *, pot_id, rows, refs, reason):
                 "_expected_claim_snapshot": _claim_snapshot(row),
             },
         }
-        operations.append(SemanticMutation.parse(raw))
+        operations.append(SemanticMutation.parse(raw, trusted=True))
     return tuple(operations)

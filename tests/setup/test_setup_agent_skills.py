@@ -6,13 +6,24 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import typer
 
-from potpie.cli.ui import interactive_prompts, setup_ux
+from potpie.cli.ui import setup_ux
 from potpie.cli.telemetry.context import TelemetryContext
 from potpie.cli.telemetry.product_analytics import (
     set_product_analytics_sink,
 )
 from tests.support.telemetry import RecordingAnalyticsSink
+
+
+_detect_installed_agents = setup_ux.installed_agents
+
+
+@pytest.fixture(autouse=True)
+def _all_agents_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        setup_ux, "installed_agents", lambda: ["claude", "cursor", "opencode", "codex"]
+    )
 
 
 @pytest.fixture()
@@ -62,8 +73,8 @@ def test_maybe_prompt_agent_skills_installs_selected(
     globally_installed: list[str] = []
 
     monkeypatch.setattr(
-        interactive_prompts,
-        "prompt_multi_checkbox",
+        setup_ux,
+        "_ask_agents",
         lambda *_a, **_k: ["claude"],
     )
     monkeypatch.setattr(
@@ -84,8 +95,8 @@ def test_agent_skills_picker_emits_one_outcome_per_agent(
     fake_sink: RecordingAnalyticsSink,
 ) -> None:
     monkeypatch.setattr(
-        interactive_prompts,
-        "prompt_multi_checkbox",
+        setup_ux,
+        "_ask_agents",
         lambda *_a, **_k: ["codex", "claude"],
     )
     monkeypatch.setattr(setup_ux, "rich_enabled", lambda **_k: False)
@@ -129,15 +140,21 @@ def test_agent_skills_picker_emits_one_outcome_per_agent(
         (lambda *_a, **_k: (_ for _ in ()).throw(EOFError()), "cancelled"),
     ],
 )
+# Ctrl-C at the picker cancels setup (exit 130); Enter with nothing ticked skips.
 def test_agent_skills_picker_records_skipped_or_cancelled_selection(
     monkeypatch: pytest.MonkeyPatch,
     fake_sink: RecordingAnalyticsSink,
     prompt,
     selection_outcome: str,
 ) -> None:
-    monkeypatch.setattr(interactive_prompts, "prompt_multi_checkbox", prompt)
+    monkeypatch.setattr(setup_ux, "_ask_agents", prompt)
 
-    setup_ux._maybe_prompt_agent_skills(setup_agent="claude")
+    if selection_outcome == "cancelled":
+        with pytest.raises(typer.Exit) as exc:
+            setup_ux._maybe_prompt_agent_skills(setup_agent="claude")
+        assert exc.value.exit_code == 130
+    else:
+        setup_ux._maybe_prompt_agent_skills(setup_agent="claude")
 
     assert [event.name for event in fake_sink.events] == [
         "cli_onboarding_agent_skills_selection_outcome",
@@ -155,8 +172,8 @@ def test_agent_skills_picker_emits_failed_agent_outcome(
     fake_sink: RecordingAnalyticsSink,
 ) -> None:
     monkeypatch.setattr(
-        interactive_prompts,
-        "prompt_multi_checkbox",
+        setup_ux,
+        "_ask_agents",
         lambda *_a, **_k: ["codex"],
     )
     monkeypatch.setattr(setup_ux, "rich_enabled", lambda **_k: False)
@@ -187,8 +204,8 @@ def test_agent_skills_picker_keeps_prior_agent_outcomes_when_later_install_fails
     fake_sink: RecordingAnalyticsSink,
 ) -> None:
     monkeypatch.setattr(
-        interactive_prompts,
-        "prompt_multi_checkbox",
+        setup_ux,
+        "_ask_agents",
         lambda *_a, **_k: ["claude", "codex"],
     )
     monkeypatch.setattr(setup_ux, "rich_enabled", lambda **_k: False)
@@ -223,8 +240,8 @@ def test_agent_skills_picker_marks_in_flight_agent_cancelled(
     fake_sink: RecordingAnalyticsSink,
 ) -> None:
     monkeypatch.setattr(
-        interactive_prompts,
-        "prompt_multi_checkbox",
+        setup_ux,
+        "_ask_agents",
         lambda *_a, **_k: ["claude", "codex"],
     )
     monkeypatch.setattr(setup_ux, "rich_enabled", lambda **_k: False)
@@ -286,7 +303,70 @@ def test_agent_usage_hint_formats_installed_harnesses() -> None:
     assert setup_ux._agent_usage_hint([]) is None
 
 
-def test_post_setup_wizard_runs_skills_after_integrations(
+def test_installed_agents_finds_agents_by_config_dir_or_executable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".config" / "opencode").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cursor = bin_dir / "cursor-agent"
+    cursor.write_text("#!/bin/sh\n")
+    cursor.chmod(0o755)
+    monkeypatch.setenv("POTPIE_HARNESS_HOME", str(home))
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    assert _detect_installed_agents() == ["cursor", "opencode", "codex"]
+
+
+def test_agent_picker_offers_only_installed_agents(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(setup_ux, "installed_agents", lambda: ["cursor", "codex"])
+    offered: list[list[str]] = []
+    monkeypatch.setattr(
+        setup_ux, "_ask_agents", lambda agents: offered.append(agents) or []
+    )
+
+    setup_ux._maybe_prompt_agent_skills(setup_agent="claude")
+
+    assert offered == [["cursor", "codex"]]
+    # Ticking nothing skips the install; it does not remove earlier skills.
+    assert "Skipped installing skills" in capsys.readouterr().out
+
+
+def test_agent_picker_is_skipped_when_no_agent_is_installed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(setup_ux, "installed_agents", lambda: [])
+    monkeypatch.setattr(
+        setup_ux,
+        "_ask_agents",
+        lambda *_a, **_k: pytest.fail("no picker without an installed agent"),
+    )
+
+    setup_ux._maybe_prompt_agent_skills(setup_agent="claude")
+
+    assert "No coding agent found" in capsys.readouterr().out
+
+
+class _Embeddings:
+    def __init__(self, calls: list[str]) -> None:
+        self.calls = calls
+
+    def start(self) -> "_Embeddings":
+        self.calls.append("embeddings started")
+        return self
+
+    def finish(self) -> None:
+        self.calls.append("embeddings finished")
+
+
+def test_post_setup_wizard_asks_agents_then_github_while_embeddings_run(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -296,30 +376,39 @@ def test_post_setup_wizard_runs_skills_after_integrations(
     calls: list[str] = []
 
     monkeypatch.setattr(setup_ux, "is_interactive_tty", lambda: True)
-    monkeypatch.setattr(
-        "typer.confirm",
-        lambda *_a, **_k: False,
-    )
+    monkeypatch.setattr(setup_ux, "_github_already_authenticated", lambda: False)
 
-    def _checkbox(
-        message: str, options: list[tuple[str, str]], **kwargs: object
-    ) -> list[str]:
-        if "integrations" in message.lower():
-            return []
-        calls.append("agents")
+    def _confirm(message: str, **kwargs: object) -> bool:
+        calls.append(f"github prompt default={kwargs.get('default')}")
+        return False
+
+    def _checkbox(agents: list[str]) -> list[str]:
+        calls.append("agent picker")
         return ["claude"]
 
-    monkeypatch.setattr(interactive_prompts, "prompt_multi_checkbox", _checkbox)
+    monkeypatch.setattr("typer.confirm", _confirm)
+    monkeypatch.setattr(setup_ux, "_ask_agents", _checkbox)
     monkeypatch.setattr(
         setup_ux,
         "install_agents_globally",
         lambda agents: calls.extend(agents) or [(agent, object()) for agent in agents],
     )
+    monkeypatch.setattr(
+        setup_ux, "_print_setup_finished", lambda **_k: calls.append("finished")
+    )
 
-    monkeypatch.setattr(setup_ux, "_maybe_prompt_first_pot", lambda **_k: None)
-    setup_ux.maybe_prompt_github_login(repo=repo, setup_agent="claude")
+    setup_ux.maybe_prompt_github_login(
+        repo=repo, setup_agent="claude", embeddings=_Embeddings(calls)
+    )
 
-    assert calls == ["agents", "claude"]
+    assert calls == [
+        "embeddings started",
+        "agent picker",
+        "claude",
+        "github prompt default=False",
+        "embeddings finished",
+        "finished",
+    ]
 
 
 def test_skill_support_files_install_and_refresh_with_the_skill(tmp_path):

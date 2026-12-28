@@ -6,14 +6,20 @@ import dataclasses
 import math
 import re
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
+from potpie_context_engine.core.ports.claim_query import (
+    ClaimQueryFilter,
+    ClaimRow,
+    AllowedSources,
+)
 
 from potpie_context_engine.core.claim_codec import (
     CONTRACT_EDGE_KEYS,
     RESERVED_EDGE_KEYS,
     _as_utc,
+    claim_is_applicable,
     iso,
     parse_dt,
     row_from_record,
@@ -35,7 +41,10 @@ def claim_query_params(
         "subgraphs": list(filter_.subgraph_in) or None,
         "excluded_subgraphs": list(filter_.subgraph_not_in) or None,
         "mutation_ids": list(filter_.mutation_id_in) or None,
-        "source_refs": list(filter_.source_ref_in) or None,
+        "source_refs": [
+            ref.strip().lower() for ref in filter_.source_ref_in if ref.strip()
+        ]
+        or None,
         "sources": list(filter_.source_system_in) or None,
         "exact_text": [value.lower() for value in filter_.exact_text_in] or None,
         "exact_pattern": filter_.exact_text_pattern,
@@ -51,28 +60,6 @@ def claim_query_params(
         "subject_label": filter_.subject_label,
         "object_label": filter_.object_label,
     }
-
-
-def claim_is_applicable(row: ClaimRow, *, as_of: datetime | None = None) -> bool:
-    """Return whether a claim applies in the half-open valid-time interval."""
-    # Malformed persisted times cannot establish applicability. Diagnostic
-    # reads with include_invalidated retain the row for explicit inspection.
-    if any(
-        value is not None and (value.tzinfo is None or value.utcoffset() is None)
-        for value in (row.valid_at, row.valid_until, row.invalid_at)
-    ):
-        return False
-    point = _as_utc(as_of or datetime.now(timezone.utc))
-    start = _as_utc(row.valid_at) if row.valid_at is not None else None
-    valid_until = _as_utc(row.valid_until) if row.valid_until is not None else None
-    invalid_at = _as_utc(row.invalid_at) if row.invalid_at is not None else None
-    if start is not None and start > point:
-        return False
-    if valid_until is not None and point >= valid_until:
-        return False
-    if invalid_at is not None and point >= invalid_at:
-        return False
-    return True
 
 
 def claim_matches_time_filter(
@@ -94,6 +81,24 @@ def claim_matches_time_filter(
     )
 
 
+def claim_search_text(row: ClaimRow) -> str:
+    """The lowercase text an exact-text filter looks for its needles in."""
+    return " ".join(
+        str(value)
+        for value in (
+            row.subject_key,
+            row.object_key,
+            row.claim_key,
+            row.fact,
+            row.description,
+            row.source_ref,
+            row.source_refs,
+            row.properties,
+        )
+        if value is not None
+    ).lower()
+
+
 def claim_matches_post_filter(
     row: ClaimRow, filter_: ClaimQueryFilter, *, query_time: datetime
 ) -> bool:
@@ -104,23 +109,13 @@ def claim_matches_post_filter(
         (filter_.environment_in, row.environment),
         (filter_.truth_in, row.truth),
     ):
-        if values and (actual or "").lower() not in {value.lower() for value in values}:
+        # Stored values may carry stray whitespace; readers strip it too.
+        if values and (actual or "").strip().lower() not in {
+            value.strip().lower() for value in values
+        }:
             return False
     if filter_.exact_text_in or filter_.exact_text_pattern:
-        haystack = " ".join(
-            str(value)
-            for value in (
-                row.subject_key,
-                row.object_key,
-                row.claim_key,
-                row.fact,
-                row.description,
-                row.source_ref,
-                row.source_refs,
-                row.properties,
-            )
-            if value is not None
-        ).lower()
+        haystack = claim_search_text(row)
         if filter_.exact_text_in and not any(
             needle.lower() in haystack for needle in filter_.exact_text_in
         ):
@@ -149,10 +144,10 @@ def embedding_score(fact: str | None, query: str) -> float:
 
 def stamp_similarity(rows: Iterable[ClaimRow], query: str) -> list[ClaimRow]:
     """Sort rows by lexical similarity and stamp ``semantic_similarity``."""
+    # Ties break on the claim key, not on the backend's scan order.
     scored = sorted(
         ((embedding_score(row.fact, query), row) for row in rows),
-        key=lambda pair: pair[0],
-        reverse=True,
+        key=lambda pair: (-pair[0], claim_tie_key(pair[1])),
     )
     return stamp_scored_rows(scored)
 
@@ -165,6 +160,48 @@ def stamp_scored_rows(scored: Iterable[tuple[float, ClaimRow]]) -> list[ClaimRow
         props["semantic_similarity"] = float(score)
         out.append(dataclasses.replace(row, properties=props))
     return out
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def newest_first(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
+    """Rows newest ``valid_at`` first, undated last, ties by claim key.
+
+    A limit applied to storage order kept whichever rows the backend happened
+    to scan first, so a newer claim could be dropped before ranking saw it.
+    """
+
+    def instant(row: ClaimRow) -> int:
+        # Whole microseconds: a float timestamp cannot tell apart instants a
+        # microsecond apart far from 1970.
+        value = row.valid_at
+        if value is None:
+            return 0
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return -((value - _EPOCH) // timedelta(microseconds=1))
+
+    return sorted(
+        rows,
+        key=lambda row: (row.valid_at is None, instant(row), claim_tie_key(row)),
+    )
+
+
+def claim_tie_key(row: ClaimRow) -> tuple[str, str, str, str, str]:
+    """A stable order for claims that tie, keyless ones by their triple.
+
+    A tuple, not a joined string: keys may contain the separator, so
+    ``("a:b", "c")`` and ``("a", "b:c")`` would otherwise compare equal. The
+    record ID last separates incarnations of one claim read with history.
+    """
+    return (
+        row.claim_key or "",
+        row.predicate,
+        row.subject_key,
+        row.object_key,
+        row.record_id or "",
+    )
 
 
 # Concatenating with [] preserves native arrays and wraps legacy scalar
@@ -185,7 +222,7 @@ WHERE ($include_retired OR (coalesce(r.retired,false)=false AND coalesce(a.retir
   AND ($subgraphs IS NULL OR r.subgraph IN $subgraphs)
   AND ($excluded_subgraphs IS NULL OR NOT (r.subgraph IN $excluded_subgraphs))
   AND ($mutation_ids IS NULL OR r.mutation_id IN $mutation_ids)
-  AND ($source_refs IS NULL OR r.source_ref IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE ref IN $source_refs))
+  AND ($source_refs IS NULL OR toLower(trim(r.source_ref)) IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE toLower(trim(ref)) IN $source_refs))
   AND ($sources IS NULL OR r.source_system IN $sources)
   AND ($endpoint_label IS NULL OR $endpoint_label IN labels(a) OR $endpoint_label IN labels(b))
   AND ($subject_label IS NULL OR $subject_label IN labels(a))
@@ -216,6 +253,144 @@ def vector_filter_is_selective(filter_: ClaimQueryFilter) -> bool:
     return bool(filter_.predicate_in or filter_.subgraph_not_in)
 
 
+def _stored_list_cypher(value: str, *, ids: bool) -> str:
+    """``value`` as a list, also when an older engine stored its JSON text.
+
+    The in-query form of ``repository_visibility._stored_list``. String
+    functions fail on a list, and list functions on a string, so the text of
+    a flat JSON list is split only inside a comprehension that keeps strings.
+    """
+    items = "split(replace(replace(text, '[', ''), ']', ''), ',')"
+    parsed = (
+        f"[item IN {items} WHERE trim(item) <> '' | toInteger(trim(item))]"
+        if ids
+        # A name keeps its own spaces: quotes are dropped after trimming.
+        else f"[name IN [item IN {items} | replace(trim(item), '\"', '')]"
+        " WHERE name <> '']"
+    )
+    return (
+        f"coalesce(head([text IN [{value}] WHERE typeOf(text) = 'String'"
+        f" | {parsed}]), CASE typeOf({value}) WHEN 'List' THEN {value}"
+        " ELSE [] END)"
+    )
+
+
+def _unreadable_cypher(value: str, *, ids: bool) -> str:
+    """Whether ``value`` is JSON text ``_stored_list_cypher`` cannot read.
+
+    The in-query form of ``repository_visibility._unreadable``: text with an
+    escape, with ``,[]"`` inside a name, or with an id that is not an integer.
+    """
+
+    def count(char: str) -> str:
+        return f"(size(text) - size(replace(text, '{char}', '')))"
+
+    inner = "trim(replace(replace(text, '[', ''), ']', ''))"
+    quotes = count('"')
+    if ids:
+        listed = (
+            f"{quotes} = 0 AND ({inner} = '' OR all(item IN split({inner},"
+            " ',') WHERE toString(toInteger(trim(item))) = trim(item)))"
+        )
+    else:
+        listed = (
+            f"({quotes} = 2 * ({count(',')} + 1) OR ({quotes} = 0 AND {inner} = ''))"
+        )
+    readable = (
+        "NOT text CONTAINS '\\\\' AND trim(text) STARTS WITH '['"
+        f" AND trim(text) ENDS WITH ']' AND {count('[')} = 1"
+        f" AND {count(']')} = 1 AND {listed}"
+    )
+    return (
+        f"(false IN [text IN [{value}] WHERE typeOf(text) = 'String'"
+        f" | coalesce({readable}, false)])"
+    )
+
+
+# Every adapter's reads name the claim edge ``r``; its predicate is ``r.name``.
+_CLAIM_EDGE = "r"
+
+
+def visible_cypher(element: str) -> str:
+    """A predicate that holds when every source ``element`` records is allowed.
+
+    The in-query form of ``repository_visibility.is_hidden``, over the
+    ``$allowed_ids``, ``$allowed_repos``, ``$any_source``, ``$hidden_repos``
+    and ``$require_ids`` parameters of ``allowed_params``: an element that
+    records no source holds too. On the claim edge a source also passes when
+    it opened the edge's predicate (``$opened_ids`` / ``$opened_repos``,
+    ``"id|PREDICATE"`` and ``"repository|PREDICATE"``); the bridge then cuts
+    such a claim to its structure. With ``$only_opened`` the claim edge holds
+    only when it needs such an opening.
+    """
+    opened_id = opened_repo = "false"
+    needs_opening = ""
+    if element == _CLAIM_EDGE:
+        # One that has ended is not opened: when it ended is not structure.
+        current = f"{element}.invalid_at IS NULL AND coalesce({element}.retired, false) = false"
+        opened_id = (
+            f"({current} AND (toString(prov_id) + '|' + {element}.name) IN $opened_ids)"
+        )
+        opened_repo = (
+            f"({current} AND (prov_repo + '|' + {element}.name) IN $opened_repos)"
+        )
+    ids = _stored_list_cypher(f"{element}.prov_sources", ids=True)
+    stored_names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
+    names = f"[prov_name IN {stored_names} WHERE prov_name <> '{NO_REPOSITORY}']"
+    unreadable = " OR ".join(
+        _unreadable_cypher(f"{element}.{name}", ids=name == "prov_sources")
+        for name in ("prov_sources", "prov_repositories")
+    )
+    if element == _CLAIM_EDGE:
+        needs_opening = (
+            f" AND NOT ($only_opened AND all(prov_id IN {ids} WHERE prov_id IN $allowed_ids)"
+            f" AND all(prov_repo IN {names} WHERE prov_repo IN $allowed_repos))"
+        )
+    authors = _stored_list_cypher(f"{element}.prov_authors", ids=False)
+    return (
+        f"(NOT ({unreadable}) AND ((size({ids}) = 0 AND size({names}) = 0"
+        f" AND ($viewer IS NULL OR ($viewer IN {authors}"
+        f" AND NOT '{NO_REPOSITORY}' IN {stored_names}"
+        f" AND NOT ($complete_notes_only AND coalesce({element}.prov_partial, false)))))"
+        f" OR ((size({ids}) > 0 OR size({names}) > 0)"
+        f" AND NOT ($require_ids AND size({ids}) = 0)"
+        f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids"
+        f" OR {opened_id})"
+        f" AND all(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos"
+        f" AND ($any_source OR prov_repo IN $allowed_repos OR {opened_repo}))))"
+        f"{needs_opening})"
+    )
+
+
+def allowed_params(allowed: AllowedSources) -> dict[str, object]:
+    return {
+        "allowed_ids": sorted(allowed.ids),
+        "allowed_repos": sorted(allowed.repositories),
+        "any_source": allowed.any_source,
+        "hidden_repos": sorted(allowed.hidden_repositories),
+        "require_ids": allowed.require_source_ids,
+        "viewer": allowed.viewer,
+        "complete_notes_only": allowed.complete_notes_only,
+        "only_opened": allowed.only_opened,
+        "opened_ids": sorted(f"{i}|{p}" for i, p in allowed.opened_ids),
+        "opened_repos": sorted(f"{n}|{p}" for n, p in allowed.opened_repositories),
+    }
+
+
+def visible_only(cypher: str, *elements: str) -> str:
+    """``cypher`` with its last ``WHERE`` also requiring each element visible.
+
+    Called on every read that filters, even one that allows nothing; a read
+    that filters nothing runs its query unchanged.
+    """
+    # The last RETURN, however it is spaced: templates are written on one line
+    # or several.
+    *_, last = re.finditer(r"\sRETURN\s", cypher)
+    head, tail = cypher[: last.start()], cypher[last.end() :]
+    clauses = "".join(f"\n  AND {visible_cypher(e)}" for e in elements)
+    return f"{head}{clauses}\nRETURN {tail}"
+
+
 ENTITY_LABELS_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
 WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false
@@ -228,9 +403,12 @@ __all__ = [
     "ENTITY_LABELS_CYPHER",
     "FIND_CLAIMS_CYPHER",
     "RESERVED_EDGE_KEYS",
+    "allowed_params",
     "claim_query_params",
     "embedding_score",
     "iso",
+    "newest_first",
+    "claim_tie_key",
     "parse_dt",
     "row_from_record",
     "stamp_scored_rows",
@@ -238,4 +416,6 @@ __all__ = [
     "vector_candidate_k",
     "vector_filter_is_selective",
     "vector_property",
+    "visible_cypher",
+    "visible_only",
 ]

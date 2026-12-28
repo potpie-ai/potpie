@@ -70,6 +70,18 @@ def test_foreign_commit_and_escaped_or_repeated_paths_are_refused(tmp_path, chan
         manifest.load_artifacts(tmp_path, COMMIT)
 
 
+def test_restored_artifacts_load_only_for_commits_with_the_same_sources(
+    tmp_path, monkeypatch
+):
+    trees = {COMMIT: "1" * 40, "b" * 40: "1" * 40, "c" * 40: "2" * 40}
+    monkeypatch.setattr(manifest, "source_tree", lambda commit, path: trees[commit])
+    _wheel(tmp_path)
+    manifest.write_manifest(tmp_path, COMMIT, "potpie/parsing")
+    assert manifest.load_artifacts(tmp_path, "b" * 40)
+    with pytest.raises(ValueError, match="commit mismatch"):
+        manifest.load_artifacts(tmp_path, "c" * 40)
+
+
 def test_native_selection_requires_matching_python_and_platform(tmp_path):
     _wheel(tmp_path, "potpie-parsing", "0.1.0", "cp313-cp313-linux_x86_64")
     _wheel(tmp_path, "potpie-parsing", "0.1.0", "cp314-cp314-linux_x86_64")

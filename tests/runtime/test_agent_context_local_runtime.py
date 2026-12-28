@@ -7,6 +7,7 @@ the agent door, the graph service, the readers and the workbench are all real.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -19,6 +20,7 @@ from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend im
     InMemoryGraphBackend,
 )
 from potpie_context_engine.core.agent_context_port import DEFAULT_INTENT_INCLUDES
+from potpie_context_engine.core.errors import PotArchived, PotNotFound
 from potpie_context_engine.core.ports.agent_context import StatusRequest
 from potpie_context_engine.core.ports.claim_query import ClaimRow
 from potpie_context_engine.requests import (
@@ -367,3 +369,56 @@ def test_propose_with_approved_by_pre_approves_a_review_required_plan(
         client.commit(CommitRequest(plan_id=approved.plan_id))
     )
     assert committed.ok and committed.status == "committed"
+
+
+def test_status_names_the_pot_it_reports_on(runtime) -> None:
+    other = runtime.engine.pots.create_pot(name="other")
+
+    report = runtime.engine.agent_context.status(StatusRequest(pot_id="other"))
+
+    # The active pot is still `default`; the report is about `other`.
+    assert (report.pot_id, report.active_pot) == (other.pot_id, "other")
+
+    # Names match exactly, so a padded name is its own pot, not `other`.
+    padded = runtime.engine.pots.create_pot(name=" other ")
+    report = runtime.engine.agent_context.status(StatusRequest(pot_id=" other "))
+    assert report.pot_id == padded.pot_id
+
+
+def test_status_reports_the_active_pot_for_a_blank_ref(runtime) -> None:
+    active = runtime.engine.pots.create_pot(name="shop", use=True)
+    runtime.engine.pots.add_source(
+        pot_id=active.pot_id,
+        kind="repo",
+        location="https://example.com/shop.git",
+        name="shop-repo",
+    )
+
+    report = runtime.engine.agent_context.status(StatusRequest(pot_id="   "))
+
+    assert report.pot_id == active.pot_id
+    assert report.pot_summary["sources"] == ["shop-repo"]
+
+
+def test_status_reports_daemon_down_when_its_lock_file_is_unreadable(runtime) -> None:
+    class _UnreadableLock:
+        def status(self):
+            raise PermissionError("start lock")
+
+    service = dataclasses.replace(
+        runtime.engine.agent_context, daemon=_UnreadableLock()
+    )
+
+    report = service.status(StatusRequest(pot_id=""))
+
+    assert report.daemon_up is False
+
+
+def test_status_refuses_a_missing_or_archived_pot(runtime) -> None:
+    runtime.engine.pots.create_pot(name="retired")
+    runtime.engine.pots.archive_pot(ref="retired")
+
+    with pytest.raises(PotArchived):
+        runtime.engine.agent_context.status(StatusRequest(pot_id="retired"))
+    with pytest.raises(PotNotFound):
+        runtime.engine.agent_context.status(StatusRequest(pot_id="tpyo"))

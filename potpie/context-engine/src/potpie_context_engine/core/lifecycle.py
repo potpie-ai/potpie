@@ -3,8 +3,7 @@
 ``potpie setup`` is one orchestration (``SetupOrchestrator``) over bespoke
 per-component methods. These value objects are the currency between them: a
 ``SetupPlan`` flows in, each step yields a ``StepResult``, and the run produces a
-``SetupReport``. See docs/context-graph/architecture.md "Component Lifecycle &
-Setup".
+``SetupReport``.
 
 The orchestrator splits **hard deps** (must succeed) from **soft steps**
 (best-effort): an unbuilt step raises ``CapabilityNotImplemented`` and is recorded

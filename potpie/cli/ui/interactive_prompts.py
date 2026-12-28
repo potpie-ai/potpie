@@ -9,13 +9,8 @@ from rich.text import Text
 
 from potpie.cli.ui.brand import (
     LOGO_STYLE,
-    LOGO_SUBTLE_SEPARATOR_STYLE,
     UI_FOCUS_STYLE,
     UI_MUTED_STYLE,
-)
-from potpie.cli.ui.potpie_logo_anim import (
-    content_width_for_panel,
-    panel_width_for_console,
 )
 from potpie.cli.ui.setup_wizard_ui import is_interactive_tty
 
@@ -35,18 +30,6 @@ def _option_line(*, focused: bool, label: str, chosen: bool = False) -> Text:
     else:
         style = UI_MUTED_STYLE
     return Text.assemble((prefix, style), (label, style))
-
-
-def _checkbox_line(*, focused: bool, checked: bool, label: str) -> Text:
-    box = "[x]" if checked else "[ ]"
-    prefix = "> " if focused else "  "
-    if checked:
-        style = LOGO_STYLE
-    elif focused:
-        style = UI_FOCUS_STYLE
-    else:
-        style = UI_MUTED_STYLE
-    return Text.assemble((prefix, style), (box, style), (" ", style), (label, style))
 
 
 def _read_key() -> str:
@@ -232,159 +215,6 @@ def prompt_yes_no(
         console.print()
 
 
-def _draw_checkboxes(
-    console: Console,
-    *,
-    options: list[tuple[str, str]],
-    focused: int,
-    checked: set[str],
-    repaint: bool,
-    confirming: bool = False,
-) -> None:
-    if repaint:
-        _cursor_up_and_clear_lines(len(options))
-    for index, (option_id, label) in enumerate(options):
-        console.print(
-            _checkbox_line(
-                focused=False if confirming else index == focused,
-                checked=option_id in checked,
-                label=label,
-            )
-        )
-
-
-def prompt_multi_checkbox(
-    message: str,
-    options: list[tuple[str, str]],
-    *,
-    default_checked: frozenset[str] | None = None,
-) -> list[str]:
-    """Arrow-key multi-select; Space toggles, Enter confirms."""
-    if not options:
-        return []
-
-    if not is_interactive_tty():
-        import typer
-
-        selected: list[str] = []
-        for option_id, label in options:
-            if typer.confirm(
-                f"{label}?", default=option_id in (default_checked or frozenset())
-            ):
-                selected.append(option_id)
-        return selected
-
-    checked: set[str] = set(default_checked or ())
-    focused = 0
-    console = _stderr_console()
-
-    console.print()
-    console.print(message)
-    console.print(
-        Text("↑/↓ move · Space/x to select · Enter to continue", style=UI_MUTED_STYLE)
-    )
-    _draw_checkboxes(
-        console,
-        options=options,
-        focused=focused,
-        checked=checked,
-        repaint=False,
-    )
-
-    try:
-        sys.stderr.write("\033[?25l")
-        while True:
-            key = _read_key()
-            option_id = options[focused][0]
-            if key == "up":
-                focused = (focused - 1) % len(options)
-                _draw_checkboxes(
-                    console,
-                    options=options,
-                    focused=focused,
-                    checked=checked,
-                    repaint=True,
-                )
-            elif key == "down":
-                focused = (focused + 1) % len(options)
-                _draw_checkboxes(
-                    console,
-                    options=options,
-                    focused=focused,
-                    checked=checked,
-                    repaint=True,
-                )
-            elif key == "enter":
-                _draw_checkboxes(
-                    console,
-                    options=options,
-                    focused=focused,
-                    checked=checked,
-                    repaint=True,
-                    confirming=True,
-                )
-                return [option_id for option_id, _ in options if option_id in checked]
-            elif key in ("space", "toggle"):
-                if option_id in checked:
-                    checked.remove(option_id)
-                else:
-                    checked.add(option_id)
-                _draw_checkboxes(
-                    console,
-                    options=options,
-                    focused=focused,
-                    checked=checked,
-                    repaint=True,
-                )
-            elif key == "ignore":
-                continue
-    except KeyboardInterrupt:
-        raise
-    finally:
-        sys.stderr.write("\033[?25h")
-        console.print()
-
-
-def prompt_text(message: str, *, default: str = "") -> str:
-    """Simple text prompt (restored TTY) for names and short answers."""
-    import typer
-
-    console = _stderr_console()
-    console.print()
-    console.print(message, style=LOGO_STYLE)
-    return typer.prompt("  Name", default=default or None)
-
-
-def _print_subtle_separator(console: Console) -> None:
-    width = content_width_for_panel(panel_width_for_console(console))
-    console.print(
-        Text(_SUBTLE_SEPARATOR_CHAR * max(24, width), style=LOGO_SUBTLE_SEPARATOR_STYLE)
-    )
-
-
-def prompt_first_pot_name(*, default: str = "foo-pot") -> str:
-    """Friendly post-setup prompt to name the user's first pot."""
-    import typer
-
-    console = _stderr_console()
-    console.print()
-    _print_subtle_separator(console)
-    console.print()
-    console.print(Text("Hey — setup is complete!", style=LOGO_STYLE))
-    console.print(
-        Text(
-            "Let's start by creating your first pot (your workspace for this project).",
-            style="white",
-        )
-    )
-    console.print(Text("What would you like to call it?", style="white"))
-    console.print()
-    return typer.prompt("  Pot name", default=default or None)
-
-
 __all__ = [
     "prompt_yes_no",
-    "prompt_multi_checkbox",
-    "prompt_text",
-    "prompt_first_pot_name",
 ]

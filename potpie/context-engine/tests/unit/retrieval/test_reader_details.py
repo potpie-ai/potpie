@@ -237,8 +237,10 @@ def test_public_records_preserve_each_verification_occurrence_outcome() -> None:
         if item.payload.get("predicate") == "RESOLVED"
     )
     outcomes = resolved["details"]["verification_outcomes"]
-    assert [(item["fact"], item["outcome"]) for item in outcomes] == [
-        ("check passed", "worked"),
+    # Both checks are kept. Their order is covered with explicit times in
+    # test_use_case_readers: two records can share a clock tick here.
+    assert sorted((item["fact"], item["outcome"]) for item in outcomes) == [
         ("check failed", "didnt_work"),
+        ("check passed", "worked"),
     ]
     assert resolved["verification_count"] == 1

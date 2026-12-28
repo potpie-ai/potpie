@@ -42,7 +42,12 @@ def _resource_record(record):
     return review_marker(record.fields)
 
 
-def capture_receipt(
+def capture_receipt(state, before, after, **kwargs):
+    """The receipt for the change from ``before`` to ``after``."""
+    return capture_encoded_receipt(state, before, after, **kwargs)[0]
+
+
+def capture_encoded_receipt(
     state,
     before,
     after,
@@ -56,6 +61,7 @@ def capture_receipt(
     unsupported_reason=None,
     **extra,
 ):
+    """The receipt and its journal JSON, which the size check already built."""
     context = current_journal_context()
     semantic, audit = capture_changes(before, after)
     ids = {c.record_id for c in (*semantic, *audit)}
@@ -132,5 +138,4 @@ def capture_receipt(
         unsupported_reason=reason,
         **extra,
     )
-    check_receipt_limits(receipt, state.limits)
-    return receipt
+    return receipt, check_receipt_limits(receipt, state.limits)

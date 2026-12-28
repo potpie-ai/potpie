@@ -95,11 +95,7 @@ def _product_analytics_settings_from_runtime(
     settings: RuntimeSettings,
 ) -> ProductAnalyticsSettings:
     return ProductAnalyticsSettings(
-        enabled=(
-            settings.posthog_api_key is not None
-            and settings.product_analytics_enabled
-            and not settings.telemetry_disabled
-        ),
+        enabled=settings.product_analytics_on,
         api_key=settings.posthog_api_key,
         host=settings.posthog_host,
     )

@@ -12,7 +12,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 
 .DEFAULT_GOAL := help
-.PHONY: help ui-build ui-build-ci cli-install cli-update cli-uninstall cli-status test-root test-product test-context-engine test-parsing test-integrations
+.PHONY: help ui-build ui-build-ci cli-install cli-update cli-uninstall cli-status test-root test-product test-context-engine test-parsing test-integrations check-graph-write
 
 ##@ Help
 
@@ -28,7 +28,7 @@ help: ## Show this help
 # the global `potpie` / `potpie-daemon` on your PATH run straight from the repo
 # source, so code changes — including the in-process daemon — are live on the
 # next invocation with no reinstall. The CLI also auto-loads this repo's .env
-# (Neo4j/Postgres creds) regardless of which directory you run it from, so a
+# (graph and Postgres settings) regardless of which directory you run it from, so a
 # global `potpie` reaches your local backends out of the box. Re-run
 # `make cli-install` only when dependencies or entry points change.
 CE_DIR := potpie/context-engine
@@ -50,10 +50,10 @@ TEST_TIER ?=
 test-root: test-product test-parsing test-integrations ## Test the complete root owner in separate component environments
 
 test-product: ## Test root CLI/runtime behavior, artifact controls, docs and graph UI
-	uv run --isolated --frozen --all-extras python scripts/test_suites.py root --profile $(TEST_PROFILE) --checks $(TEST_CHECKS)
+	uv run --isolated --frozen --all-extras --no-extra embeddings-gpu python scripts/test_suites.py root --profile $(TEST_PROFILE) --checks $(TEST_CHECKS)
 
 test-context-engine: ## Test the engine independently; TEST_TIER selects a CI acceptance tier
-	uv run --isolated --frozen --package potpie-context-engine --all-extras python scripts/test_suites.py engine --profile $(TEST_PROFILE) $(if $(TEST_TIER),--tier $(TEST_TIER),)
+	uv run --isolated --frozen --package potpie-context-engine --all-extras --no-extra embeddings-gpu python scripts/test_suites.py engine --profile $(TEST_PROFILE) $(if $(TEST_TIER),--tier $(TEST_TIER),)
 
 test-parsing: ## Test parsing's Python bindings and native Rust contracts
 	uv run --isolated --frozen --package potpie-parsing python scripts/test_suites.py parsing --profile $(TEST_PROFILE) --checks $(TEST_CHECKS)
@@ -103,3 +103,8 @@ cli-status: ## Show the global potpie install + run a quick health check
 	else \
 	  echo "ui:       ✗ not built (run: make ui-build)"; \
 	fi
+
+##@ Verification
+
+check-graph-write: ## Model-check the pot graph write door, plan commit and idempotency keys (needs Java)
+	./scripts/check-graph-write.sh

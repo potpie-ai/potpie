@@ -79,7 +79,7 @@ def test_reopen_receipt_revision_and_native_graph(tmp_path):
     with reopened._locked_store():
         conn = reopened._connection
         for table, expected in (
-            ("Entity", 2),
+            ("Entity", 3),  # two services and the write token
             ("Claim", 1),
             ("ExecutionReceipt", 1),
             ("GraphRevision", 1),
@@ -106,6 +106,131 @@ def test_pots_with_identical_keys_remain_isolated(tmp_path):
     backend.mutation.reset_pot("a")
     assert not rows(backend, "a")
     assert len(rows(LadybugGraphBackend(home=tmp_path), "b")) == 1
+
+
+def test_a_reader_sees_a_write_from_another_backend_on_the_same_db(tmp_path):
+    reader = LadybugGraphBackend(home=tmp_path)
+    writer = LadybugGraphBackend(home=tmp_path)
+    apply(writer, mutation="first")
+    assert len(rows(reader)) == 1
+    assert len(rows(reader)) == 1  # nothing changed: served without reloading
+
+    apply(
+        writer,
+        mutation="second",
+        plan=MutationBatch(
+            invalidations=[
+                InvalidationOp(
+                    target_entity_key=None,
+                    target_edge=None,
+                    reason="end observation",
+                    valid_to="2026-01-15T00:00:00+00:00",
+                    target_claim_keys=("claim:dependency",),
+                )
+            ]
+        ),
+    )
+
+    (claim,) = rows(reader)
+    assert claim.invalid_at is not None
+    assert reader.mutation.current_version("p") == 2
+
+
+def test_a_write_from_an_older_release_is_not_hidden_by_the_read_cache(tmp_path):
+    backend = LadybugGraphBackend(home=tmp_path)
+    apply(backend, mutation="first")
+    assert len(rows(backend)) == 1  # loaded and cached
+
+    # An older release resets the pot: it rewrites every table and, knowing
+    # nothing of the write token, leaves none behind.
+    older = LadybugGraphBackend(home=tmp_path)
+    with older._locked_store():
+        conn = older._connection
+        payload = ladybug_storage.read_payload(conn)
+        payload["rows"] = []
+        payload["graph_revisions"]["p"] = 2
+        ladybug_storage.write_payload(conn, payload)
+        ladybug_storage.execute(
+            conn,
+            "MATCH (e:Entity {storage_id: $id}) DETACH DELETE e",
+            {"id": ladybug_storage._GENERATION_ID},
+        )
+        ladybug_storage.execute(conn, "COMMIT")
+        older._transaction_open = False
+
+    assert rows(backend) == []
+    assert backend.mutation.current_version("p") == 2
+    apply(
+        backend,
+        mutation="after-reset",
+        plan=MutationBatch(entity_upserts=[EntityUpsert("service:api", ("Service",))]),
+    )
+    assert rows(LadybugGraphBackend(home=tmp_path)) == []
+    assert backend.mutation.current_version("p") == 3
+
+
+def _stored(path):
+    backend = LadybugGraphBackend(home=path.parent, db_path=path)
+    with backend._locked_store():
+        return ladybug_storage.read_payload(backend._connection)
+
+
+def test_incremental_writes_store_what_a_full_rewrite_would(tmp_path):
+    backend = LadybugGraphBackend(home=tmp_path)
+    invalidate = MutationBatch(
+        invalidations=[
+            InvalidationOp(
+                target_entity_key=None,
+                target_edge=None,
+                reason="end observation",
+                valid_to="2026-01-15T00:00:00+00:00",
+                target_claim_keys=("claim:dependency",),
+            )
+        ]
+    )
+    describe = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:api", ("Service",), {"description": "Gateway"})
+        ]
+    )
+    steps = [
+        lambda: apply(backend, pot="a", mutation="a1"),
+        lambda: apply(backend, pot="b", mutation="b1"),
+        lambda: backend.journal.activate(pot_id="b"),
+        lambda: apply(
+            backend,
+            pot="b",
+            mutation="b2",
+            plan=batch(date="2026-03-01T00:00:00+00:00"),
+        ),
+        lambda: apply(backend, pot="a", mutation="a2", plan=invalidate),
+        lambda: apply(
+            backend,
+            pot="a",
+            mutation="a3",
+            plan=batch(date="2026-02-01T00:00:00+00:00"),
+        ),
+        lambda: apply(backend, pot="b", mutation="b3", plan=describe),
+        # Removes rows ahead of pot b's, so every later row moves.
+        lambda: backend.mutation.reset_pot("a"),
+        lambda: apply(backend, pot="c", mutation="c1"),
+    ]
+    for step, run in enumerate(steps):
+        run()
+        # What the write meant to store, before any reload from the database.
+        reference = LadybugGraphBackend(
+            home=tmp_path, db_path=tmp_path / f"full-{step}.db"
+        )
+        with reference._locked_store():
+            reference._write_state(
+                backend._inner.store,
+                backend._inner.execution_registry,
+                revisions=backend._inner.revisions,
+                journal_data=backend._inner.journal_data,
+            )
+        assert _stored(tmp_path / "ladybug.db") == _stored(
+            tmp_path / f"full-{step}.db"
+        ), step
 
 
 def test_search_profile_omits_shared_snapshot_row_counts(tmp_path):

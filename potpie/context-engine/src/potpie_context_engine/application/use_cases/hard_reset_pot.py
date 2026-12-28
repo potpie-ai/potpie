@@ -25,7 +25,7 @@ def hard_reset_pot(
 ) -> dict[str, Any]:
     """Clear Postgres pipeline rows first, then reset the graph and resources.
 
-    Reconciliation / ingestion ledger rows are removed **before** Neo4j so async
+    Reconciliation / ingestion ledger rows are removed **before** the graph so async
     workers still holding ``event_id`` see ``unknown_event`` and cannot re-apply
     episodes after the graph was cleared. Resource bytes are purged **after**
     the graph succeeds so a failed graph reset cannot leave claims pointing at
@@ -41,6 +41,15 @@ def hard_reset_pot(
         out["detail"] = (
             "hard reset is refused while graph journal capture is active for "
             "this pot; it would discard the pot's commit history"
+        )
+        return out
+    # The same holds for a pot whose exact-text token index is enabled.
+    text_tokens_enabled = getattr(backend, "text_tokens_enabled", None)
+    if callable(text_tokens_enabled) and text_tokens_enabled(pot_id) is True:
+        out["error"] = "text_tokens_enabled"
+        out["detail"] = (
+            "hard reset is refused while the pot's exact-text token index is "
+            "enabled; the graph reset would refuse it after the ledgers were cleared"
         )
         return out
 

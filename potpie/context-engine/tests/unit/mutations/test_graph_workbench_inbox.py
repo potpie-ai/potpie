@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import multiprocessing
 from pathlib import Path
+import random
 import threading
 
 import pytest
@@ -20,6 +21,7 @@ from potpie_context_engine.core.workbench_service import (
     GraphWorkbenchService,
 )
 from potpie_context_engine.core.graph_inbox import GraphInboxItem
+from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 
 pytestmark = pytest.mark.unit
@@ -221,6 +223,54 @@ def test_local_json_inbox_store_round_trips_items(tmp_path) -> None:
     assert item.item_id in raw["items"][POT]
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"items": {"p": {"graph-inbox:kept": {}}',
+        b'{"items": {}, "items": {}}',
+        b'{"items": []}',
+        b"[]",
+    ],
+    ids=["truncated", "duplicate-key", "items-not-object", "non-object-root"],
+)
+def test_local_json_inbox_store_refuses_unreadable_state_without_overwriting(
+    tmp_path, content: bytes
+) -> None:
+    path = tmp_path / "graph_inbox.json"
+    path.write_bytes(content)
+    store = LocalJsonGraphInboxStore(home=tmp_path)
+
+    with pytest.raises(MutationPersistenceError):
+        store.save(
+            GraphInboxItem(
+                item_id="graph-inbox:new", pot_id=POT, status="pending", summary="x"
+            )
+        )
+    with pytest.raises(MutationPersistenceError):
+        store.list(pot_id=POT)
+
+    assert path.read_bytes() == content
+
+
+def test_local_json_inbox_store_names_the_file_when_old_state_cannot_be_saved(
+    tmp_path,
+) -> None:
+    # Earlier versions wrote NaN, which the durable writer now refuses.
+    path = tmp_path / "graph_inbox.json"
+    content = b'{"items": {"other": {"graph-inbox:old": {"score": NaN}}}}'
+    path.write_bytes(content)
+    store = LocalJsonGraphInboxStore(home=tmp_path)
+
+    with pytest.raises(MutationPersistenceError, match="graph_inbox.json"):
+        store.save(
+            GraphInboxItem(
+                item_id="graph-inbox:new", pot_id=POT, status="pending", summary="x"
+            )
+        )
+
+    assert path.read_bytes() == content
+
+
 def test_local_json_inbox_store_preserves_cross_process_writes(tmp_path) -> None:
     context = multiprocessing.get_context("spawn")
     first = context.Process(
@@ -356,3 +406,145 @@ def test_concurrent_claims_produce_exactly_one_winner(tmp_path) -> None:
     )
     assert stored is not None
     assert stored.claimed_by == winners[0].item.claimed_by
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_inbox_items_survive_the_store_so_compare_and_set_matches(
+    tmp_path, seed
+) -> None:
+    # A claim swaps an item only when the stored item equals the one the
+    # worker read. A field that comes back different after the round trip
+    # would make every claim on that item lose.
+    rng = random.Random(seed)
+
+    def instant() -> datetime:
+        zone = timezone(timedelta(minutes=rng.choice([0, 330, -480])))
+        return datetime(2026, 1, 1, tzinfo=zone) + timedelta(
+            microseconds=rng.randrange(10**13)
+        )
+
+    def optional(*values: str) -> str | None:
+        return rng.choice([None, *values])
+
+    store = LocalJsonGraphInboxStore(home=tmp_path)
+    item = GraphInboxItem(
+        item_id=f"graph-inbox:{seed}",
+        pot_id=POT,
+        status="pending",
+        summary=rng.choice(["Round trip", "café ☕"]),
+        details=optional("why it matters"),
+        evidence=tuple(rng.sample(["github:pr:1", "note", "café"], rng.randrange(3))),
+        source_refs=tuple(rng.sample(["github:pr:1", "jira:A-1"], rng.randrange(3))),
+        suspected_subgraphs=tuple(rng.sample(["debugging", "decisions"], 1)),
+        created_by={
+            "surface": rng.choice(["cli", "mcp"]),
+            "actor": optional("alice"),
+            "n": rng.choice([1, 1.5, True, None]),
+            "tags": rng.choice([[], ["x", "y"]]),
+        },
+        created_at=instant(),
+    )
+    store.save(item)
+    held = store.get(pot_id=POT, item_id=item.item_id)
+    assert held == item
+    for status in ("claimed", "claimed", "applied"):
+        replacement = replace(
+            held,
+            status=status,
+            claimed_by=rng.choice(["w1", "w2"]),
+            claimed_at=instant(),
+            claim_expires_at=instant(),
+            closed_by=optional("w1"),
+            closed_at=rng.choice([None, instant()]),
+            linked_plan_id=optional("mutation-plan:1"),
+            linked_mutation_id=optional("m1"),
+            rejection_reason=optional("duplicate"),
+        )
+        assert store.compare_and_set(expected=held, replacement=replacement)
+        held = replacement
+    assert store.get(pot_id=POT, item_id=item.item_id) == held
+
+
+def test_closing_an_item_another_agent_holds_is_refused(tmp_path) -> None:
+    # Closing used to ignore the claim, so a second agent could mark an item
+    # applied while the claim holder was still working on it.
+    workbench, _backend = _service(tmp_path)
+    added = workbench.inbox_add(pot_id=POT, summary="Held item")
+    assert added.item is not None
+    workbench.inbox_claim(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        claimed_by="agent:alice",
+    )
+
+    stolen = workbench.inbox_mark_rejected(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        closed_by="agent:bob",
+        rejection_reason="looks done",
+    )
+    own = workbench.inbox_mark_applied(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        closed_by="agent:alice",
+        linked_plan_id="mutation-plan:test",
+    )
+
+    assert stolen.ok is False
+    assert stolen.action == "mark-rejected"
+    assert "already claimed by 'agent:alice'" in (stolen.detail or "")
+    assert own.ok is True
+    stored = LocalJsonGraphInboxStore(home=tmp_path).get(
+        pot_id=POT,
+        item_id=added.item.item_id,
+    )
+    assert stored is not None
+    assert stored.status == "applied"
+    assert stored.closed_by == "agent:alice"
+
+
+def test_concurrent_closes_produce_exactly_one_winner(tmp_path) -> None:
+    workbench, _backend = _service(tmp_path)
+    added = workbench.inbox_add(pot_id=POT, summary="Contended close")
+    assert added.item is not None
+    barrier = threading.Barrier(4)
+    store = workbench.inbox_store
+    first_read = threading.local()
+
+    class _ReadTogether:
+        # Every worker reads the pending item before any of them writes, so
+        # only an atomic swap keeps the losers from overwriting the winner.
+        def __getattr__(self, name):
+            return getattr(store, name)
+
+        def get(self, **kwargs):
+            item = store.get(**kwargs)
+            if not getattr(first_read, "done", False):
+                first_read.done = True
+                barrier.wait(timeout=5)
+            return item
+
+    workbench.inbox_store = _ReadTogether()
+
+    def close(actor: str):
+        return workbench.inbox_close(
+            pot_id=POT,
+            item_id=added.item.item_id,
+            closed_by=actor,
+            rejection_reason=f"closed by {actor}",
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(close, [f"agent:{i}" for i in range(4)]))
+
+    winners = [result for result in results if result.ok]
+    assert len(winners) == 1
+    for loser in (result for result in results if not result.ok):
+        assert loser.detail == "inbox item changed while it was being closed"
+        assert "graph inbox show" in (loser.recommended_next_action or "")
+    stored = LocalJsonGraphInboxStore(home=tmp_path).get(
+        pot_id=POT,
+        item_id=added.item.item_id,
+    )
+    assert stored is not None
+    assert stored.closed_by == winners[0].item.closed_by

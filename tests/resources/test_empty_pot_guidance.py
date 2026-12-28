@@ -57,6 +57,9 @@ class _Pots:
     def list_sources(self, *, pot_id: str):
         return [_Source(f"src_{pot_id}")]
 
+    def repo_default(self, *, repo):
+        return None
+
     def add_source(self, *, pot_id: str, kind: str, location: str, name=None):
         return _Source(f"src_{pot_id}")
 

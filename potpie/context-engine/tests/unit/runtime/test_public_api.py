@@ -6,7 +6,7 @@ Two invariants from the modularization plan:
    ``potpie_context_engine.api``) resolve.
 2. Importing them does not load any optional delivery-surface or backend
    third-party dependency — consumers on the base install must be able to
-   import the graph API without FastAPI, Typer, MCP, FalkorDB, Neo4j,
+   import the graph API without FastAPI, Typer, MCP, FalkorDB,
    SQLAlchemy, Hatchet, OpenTelemetry, or Sentry installed.
 
 The isolation check runs in a subprocess so modules imported by other tests
@@ -34,13 +34,13 @@ _FORBIDDEN_TOP_LEVEL = (
     "falkordb",
     "falkordblite",
     "redis",
-    "neo4j",
     "sqlalchemy",
     "psycopg",
     "hatchet_sdk",
     "opentelemetry",
     "sentry_sdk",
-    "sentence_transformers",
+    "fastembed",
+    "onnxruntime",
 )
 
 _IMPORT_SNIPPET = """

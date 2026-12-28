@@ -57,7 +57,11 @@ class QdrantStore(Protocol):
         limit: int,
         offset: int = 0,
     ) -> list[VectorHit]:
-        """Exact cosine search over points whose payload equals every ``match``."""
+        """Exact cosine search over points whose payload equals every ``match``.
+
+        Callers use each hit's ``id`` and ``score``; a store may leave
+        ``payload`` empty.
+        """
 
     def optimize(self) -> None:
         """Compact storage after writes settle; a no-op when nothing needs it.

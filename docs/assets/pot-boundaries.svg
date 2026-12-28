@@ -1,0 +1,24 @@
+<svg font-family="'Sulphur Point', sans-serif" font-weight="700" xmlns="http://www.w3.org/2000/svg" width="768" height="320" viewBox="0 0 768 320" role="img">
+<title>Two repositories share payments context; mail keeps a separate retry history</title>
+<rect width="768" height="320" fill="#FFFFFF"/>
+<rect x="40" y="104" width="416" height="176" rx="16" fill="rgba(220,252,89,0.13)" stroke="#000000" stroke-width="2"/>
+<rect x="536" y="104" width="192" height="176" rx="16" fill="rgba(220,252,89,0.13)" stroke="#000000" stroke-width="2"/>
+<text x="248" y="147.98" font-size="24" fill="#022D2C" text-anchor="middle">Payments pot</text>
+<text x="632" y="147.98" font-size="24" fill="#022D2C" text-anchor="middle">Mail pot</text>
+<path d="M136 72 L136 104 M128 96 L136 104 L144 96" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M360 72 L360 104 M352 96 L360 104 L368 96" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M632 72 L632 104 M624 96 L632 104 L640 96" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="64" y="40" width="144" height="32" rx="8" fill="#022D2C"/>
+<text x="136" y="60.32" font-size="13" fill="#B4D13F" text-anchor="middle">API repo</text>
+<rect x="288" y="40" width="144" height="32" rx="8" fill="#022D2C"/>
+<text x="360" y="60.32" font-size="13" fill="#B4D13F" text-anchor="middle">Worker repo</text>
+<rect x="560" y="40" width="144" height="32" rx="8" fill="#022D2C"/>
+<text x="632" y="60.32" font-size="13" fill="#B4D13F" text-anchor="middle">Mail repo</text>
+<rect x="176" y="176" width="144" height="80" rx="8" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="248" y="204.32" font-size="13" fill="#022D2C" text-anchor="middle">Retry worker</text>
+<text x="248" y="220.32" font-size="13" fill="#022D2C" text-anchor="middle">Replays payment</text>
+<text x="248" y="236.32" font-size="13" fill="#022D2C" text-anchor="middle">events</text>
+<rect x="560" y="176" width="144" height="56" rx="8" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="632" y="200.32" font-size="13" fill="#022D2C" text-anchor="middle">Retry worker</text>
+<text x="632" y="216.32" font-size="13" fill="#022D2C" text-anchor="middle">Retries an email</text>
+</svg>

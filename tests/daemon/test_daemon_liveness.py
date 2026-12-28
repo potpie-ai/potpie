@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from potpie.daemon import process_liveness
 from potpie.daemon.discovery import read_daemon_pid, write_daemon_pid
 from potpie.daemon.lifecycle import Daemon, _RecordedDaemonProcess
 from potpie.daemon.process_liveness import pid_alive
+from potpie.runtime.ownership import RuntimeOwnershipLock
 
 _POSIX_ONLY = pytest.mark.skipif(
     sys.platform == "win32", reason="POSIX reaping semantics"
@@ -182,6 +184,95 @@ def test_status_clears_records_of_a_daemon_whose_process_exited(
     assert status["up"] is False
     assert status["pid"] is None
     assert read_daemon_pid(tmp_path) is None
+
+
+def test_status_clears_records_whose_pid_now_names_another_process(
+    tmp_path: Path,
+) -> None:
+    """After a reboot the recorded pid can belong to any live process.
+
+    Only a daemon holds the runtime lock, so a live pid without it is stale.
+    """
+    write_daemon_pid(tmp_path, os.getpid())
+
+    status = Daemon(home=tmp_path, in_process=False).status()
+
+    assert status["up"] is False
+    assert read_daemon_pid(tmp_path) is None
+
+
+def test_status_keeps_records_while_the_runtime_lock_is_held(tmp_path: Path) -> None:
+    write_daemon_pid(tmp_path, os.getpid())
+    lock = RuntimeOwnershipLock((tmp_path / "daemon.runtime.lock").resolve())
+    assert lock.acquire().ok
+    try:
+        status = Daemon(home=tmp_path, in_process=False).status()
+    finally:
+        lock.release()
+
+    assert status["up"] is True
+    assert read_daemon_pid(tmp_path) == os.getpid()
+
+
+def test_status_waits_for_a_start_in_progress_before_probing(tmp_path: Path) -> None:
+    """Probing the runtime lock takes it, which would refuse a daemon booting."""
+    write_daemon_pid(tmp_path, os.getpid())
+    start = RuntimeOwnershipLock((tmp_path / "daemon.start.lock").resolve())
+    assert start.acquire().ok
+    seen: list[dict[str, Any]] = []
+    probe = threading.Thread(
+        target=lambda: seen.append(Daemon(home=tmp_path, in_process=False).status())
+    )
+    try:
+        probe.start()
+        probe.join(timeout=0.5)
+        waited = probe.is_alive()
+        records_kept = read_daemon_pid(tmp_path) == os.getpid()
+    finally:
+        start.release()
+    probe.join(timeout=10)
+
+    assert waited and records_kept
+    assert seen[0]["up"] is False
+    assert read_daemon_pid(tmp_path) is None
+
+
+@pytest.mark.parametrize("old_record", ["exited", "none"])
+def test_status_reports_the_daemon_a_start_in_progress_put_in_place(
+    tmp_path: Path, old_record: str
+) -> None:
+    """Status reads the PID only after the start it waited for has finished.
+
+    Reading it first would report the replaced daemon (or none at all, when the
+    start had not yet written one) as the daemon status found.
+    """
+    if old_record == "exited":
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait(timeout=10)
+        write_daemon_pid(tmp_path, child.pid)
+    start = RuntimeOwnershipLock((tmp_path / "daemon.start.lock").resolve())
+    runtime = RuntimeOwnershipLock((tmp_path / "daemon.runtime.lock").resolve())
+    assert start.acquire().ok
+    seen: list[dict[str, Any]] = []
+    probe = threading.Thread(
+        target=lambda: seen.append(Daemon(home=tmp_path, in_process=False).status())
+    )
+    try:
+        probe.start()
+        probe.join(timeout=0.5)
+        waited = probe.is_alive()
+        # The start this status waits for boots a daemon in this process.
+        assert runtime.acquire().ok
+        write_daemon_pid(tmp_path, os.getpid())
+        start.release()
+        probe.join(timeout=10)
+    finally:
+        runtime.release()
+        start.release()
+
+    assert waited
+    assert seen[0]["up"] is True
+    assert seen[0]["pid"] == os.getpid()
 
 
 def test_a_recorded_daemon_process_is_never_signalled() -> None:

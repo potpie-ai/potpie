@@ -24,13 +24,6 @@ from tests.graph_reliability import assertion_batch, isolated_backend
                 reason="disposable FalkorDB server required",
             ),
         ),
-        pytest.param(
-            "neo4j",
-            marks=pytest.mark.skipif(
-                not os.getenv("PROTOCOL_TEST_NEO4J_URI"),
-                reason="disposable Neo4j server required",
-            ),
-        ),
     ],
 )
 def test_scoped_writer_reads_preserve_closed_incarnations(
@@ -64,9 +57,7 @@ def test_scoped_writer_reads_preserve_closed_incarnations(
         unrelated.edge_upserts[0].from_entity_key = "service:unrelated"
         unrelated.edge_upserts[0].properties["claim_key"] = "claim:unrelated"
         backend.mutation.apply(unrelated, expected_pot_id=pot)
-        writer = (
-            backend.mutation._get_writer() if profile == "neo4j" else backend.writer
-        )
+        writer = backend.writer
 
         async def check():
             assert await writer.claim_rows(pot) == []

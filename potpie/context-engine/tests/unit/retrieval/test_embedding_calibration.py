@@ -11,9 +11,9 @@ from __future__ import annotations
 import pytest
 
 from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
-    DEFAULT_SENTENCE_TRANSFORMER_MODEL,
+    DEFAULT_EMBEDDING_MODEL,
     HashingEmbedder,
-    SentenceTransformerEmbedder,
+    OnnxEmbedder,
 )
 from potpie_context_engine.adapters.outbound.resources.index import (
     SqliteFtsResourceIndex,
@@ -48,8 +48,8 @@ def test_only_the_measured_model_is_calibrated(model, calibrated) -> None:
     ("model", "calibrated"),
     [("all-MiniLM-L6-v2", True), ("all-mpnet-base-v2", False)],
 )
-def test_sentence_transformer_calibration_follows_its_model(model, calibrated) -> None:
-    embedder = SentenceTransformerEmbedder(model_name=model)
+def test_onnx_embedder_calibration_follows_its_model(model, calibrated) -> None:
+    embedder = OnnxEmbedder(model_name=model)
 
     assert embedder.calibrated is calibrated
     # Declaring calibration must not load the model.
@@ -59,7 +59,7 @@ def test_sentence_transformer_calibration_follows_its_model(model, calibrated) -
 def test_the_default_model_is_the_measured_one() -> None:
     """Changing the default model without re-measuring would silently drop
     every deployment onto the uncalibrated fallback."""
-    assert embedding_model_is_calibrated(DEFAULT_SENTENCE_TRANSFORMER_MODEL)
+    assert embedding_model_is_calibrated(DEFAULT_EMBEDDING_MODEL)
     assert CALIBRATED_EMBEDDING_MODELS == frozenset({"all-minilm-l6-v2"})
 
 
@@ -75,7 +75,7 @@ def test_the_index_reports_its_embedders_calibration(
     tmp_path, model, calibrated
 ) -> None:
     index = QdrantHybridResourceIndex(
-        embedder=SentenceTransformerEmbedder(model_name=model), home=tmp_path
+        embedder=OnnxEmbedder(model_name=model), home=tmp_path
     )
 
     assert index.similarity_calibrated() is calibrated

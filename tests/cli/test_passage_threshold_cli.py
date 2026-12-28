@@ -191,5 +191,5 @@ def test_search_also_exposes_reader_warnings(passage_service):
     envelope = passage_service[0].search(
         SearchRequest(pot_id="p", query="QME", include=("resources",))
     )
-    assert "Weak passage matches" in query._envelope_human(envelope)
+    assert "Weak passage matches" in query.envelope_human(envelope)
     assert envelope.to_dict()["metadata"]["readers"]["resources"]["warnings"]

@@ -26,14 +26,6 @@ _GRAPH_FILES = frozenset(
         "test_falkordb_claim_corrections.py",
         "test_falkordb_temporal.py",
         "test_falkordb_verification.py",
-        "test_neo4j_atomic_mutations.py",
-        "test_neo4j_execution_reliability.py",
-        "test_neo4j_revision_integrity.py",
-        "test_neo4j_write_entrypoints.py",
-        "test_neo4j_claim_lifecycle.py",
-        "test_neo4j_claim_corrections.py",
-        "test_neo4j_temporal_reads.py",
-        "test_neo4j_verification.py",
         "test_scoped_claim_reads.py",
     }
 )
@@ -41,8 +33,23 @@ _RESTART_SELECTORS = frozenset(
     {
         "test_falkordb_reliability.py::test_server_aof_receipt_survives_restart",
         "test_falkordb_reliability.py::test_lite_receipt_survives_process_restart",
-        "test_neo4j_execution_reliability.py::test_native_server_restart_retains_execution_receipt",
         "test_journal_crash.py",
+    }
+)
+
+_GENERAL_EXPECTED_SKIPS = frozenset(
+    {
+        # Ladybug acceptance runs in the Windows job.
+        ("test_graph_backend_conformance.py", None, "ladybug"),
+        ("test_ladybug_roundtrip.py", "", ""),
+        # The live Qdrant service runs in Linux ARM acceptance.
+        ("test_qdrant_resource_index.py", None, "service"),
+        # An in-memory backend has no storage to survive a restart.
+        (
+            "test_protocol_backends.py",
+            "test_restart_disabled_reenabled_and_source_loss",
+            "in_memory",
+        ),
     }
 )
 
@@ -95,12 +102,24 @@ def pytest_collection_modifyitems(config, items):
     config.hook.pytest_deselected(items=deselected)
 
 
+def _expected_general_skip(nodeid):
+    path, _, case = nodeid.rpartition("/")[2].partition("::")
+    test, _, parameter = case.partition("[")
+    parameter = parameter.removesuffix("]")
+    return any(
+        path == expected_path
+        and expected_test in (None, test)
+        and parameter == expected_parameter
+        for expected_path, expected_test, expected_parameter in _GENERAL_EXPECTED_SKIPS
+    )
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
-    if session.config.getoption("acceptance_tier") == "general":
-        return
     reporter = session.config.pluginmanager.get_plugin("terminalreporter")
     skipped = reporter.stats.get("skipped", ()) if reporter is not None else ()
+    if session.config.getoption("acceptance_tier") == "general":
+        skipped = [r for r in skipped if not _expected_general_skip(r.nodeid)]
     if skipped:
         reporter.write_sep(
             "=", "Required acceptance scenarios skipped: release gate failed"

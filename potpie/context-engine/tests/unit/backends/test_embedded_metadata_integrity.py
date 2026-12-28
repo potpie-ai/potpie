@@ -312,3 +312,49 @@ def test_duplicate_json_keys_never_erase_execution_authority(
     assert cached.state == "completed"
     assert cached.result == original
     assert backend._inner.revisions[POT] == 1
+
+
+def test_a_graph_from_2_0_1_loads_and_takes_writes_after_the_backfill(tmp_path):
+    from pathlib import Path
+
+    from potpie_context_engine.adapters.outbound.graph.embedded_record_ids import (
+        backfill_embedded_record_ids,
+    )
+
+    fixture = (
+        Path(__file__).parents[2]
+        / "fixtures"
+        / "released_homes"
+        / "graph-2.0.1-embedded.json"
+    )
+    path = tmp_path / "graph.json"
+    path.write_text(fixture.read_text())
+    pot, key = "pot_a7a0d2eacd14", "repo:pot-a7a0d2eacd14"
+    plan = MutationBatch(
+        entity_upserts=[EntityUpsert(key, ("Repository",), {"summary": "after"})]
+    )
+
+    def write(mutation_id):
+        return EmbeddedGraphBackend(home=tmp_path).mutation.apply(
+            plan,
+            expected_pot_id=pot,
+            provenance_context=ProvenanceContext(mutation_id=mutation_id),
+        )
+
+    # 2.0.1 stored receipts without execution metadata and records without ids.
+    with pytest.raises(Exception, match="no record_id"):
+        write("before")
+
+    assert backfill_embedded_record_ids(path) == (7, 6)
+    assert backfill_embedded_record_ids(path) == (0, 0)
+    result = write("after")
+
+    assert result.ok
+    backend = EmbeddedGraphBackend(home=tmp_path)
+    assert (
+        backend.claim_query.entity_properties(pot_id=pot, entity_key=key)["summary"]
+        == "after"
+    )
+    receipts = json.loads(path.read_text())["mutation_receipts"]
+    assert len(receipts) == 3
+    assert sum("execution" in item["result"] for item in receipts) == 1

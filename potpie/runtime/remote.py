@@ -67,6 +67,7 @@ from potpie.runtime.host_operations import (
     RepoDefaultClearRequest,
     RepoDefaultSetRequest,
     SourceAddRequest,
+    SourceRemoveRequest,
     SourceListRequest,
     WhoamiRequest,
     WhoamiResult,
@@ -829,6 +830,11 @@ class RemoteHostClient:
     ) -> ClientOutcome:
         return await self.call(HostOperation.SOURCE_ADD, request, selector=selector)
 
+    async def source_remove(
+        self, selector: ContextSelector, request: SourceRemoveRequest
+    ) -> ClientOutcome:
+        return await self.call(HostOperation.SOURCE_REMOVE, request, selector=selector)
+
     async def whoami(self) -> ClientOutcome:
         return await self.call(HostOperation.WHOAMI, WhoamiRequest())
 
@@ -1261,7 +1267,15 @@ class ManagedPotDirectory:
         raise _local_only("source status")
 
     def remove_source(self, *, pot_id: str, source_id: str) -> None:
-        raise _local_only("source remove")
+        try:
+            self._call(
+                self._client.source_remove(
+                    ContextSelector(kind="explicit", value=pot_id),
+                    SourceRemoveRequest(source_id=source_id),
+                )
+            )
+        finally:
+            self._forget_repo_sources()
 
     def list_repo_defaults(self) -> dict[str, str]:
         raise _local_only("listing every repo default")

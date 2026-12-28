@@ -33,14 +33,27 @@ from potpie_context_engine.core.errors import (
     PotArchived,
     PotNameConflict,
     PotNotFound,
+    SourceNotFound,
+)
+from potpie_context_engine.core.repository_identity import (
+    repo_identity_key,
+    repo_ref_matches,
+    repo_ref_spellings,
 )
 
 from potpie.auth.ports.credentials import CredentialStore
+from potpie.cli.repo_location import current_git_remote as shared_current_git_remote
+from potpie.cli.query_arguments import context_selector_parts, parse_scope_pairs
 from potpie.cli.repo_location import (
-    current_git_remote as shared_current_git_remote,
-    normalize_repo_ref as shared_normalize_repo_ref,
-    repo_identity_key,
+    current_git_remote_locator as shared_current_git_remote_locator,
 )
+from potpie.cli.repo_location import (
+    current_git_remote_spellings as shared_current_git_remote_spellings,
+)
+from potpie.cli.telemetry.contract_metrics import (
+    record_cli_contract_metrics as _record_cli_contract_metrics,
+)
+from potpie.config.local_state import LocalStateUnreadableError
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
     archived_pot_message,
@@ -48,7 +61,7 @@ from potpie.pots.resolution import (
     match_pot_ref,
 )
 
-# --- exit codes (cli-flow.md output contract) -------------------------------
+# --- exit codes (output contract) ------------------------------------------
 EXIT_OK = 0
 EXIT_VALIDATION = 1
 EXIT_UNAVAILABLE = 2
@@ -116,22 +129,28 @@ def _new_cli_state() -> dict[str, Any]:
         # memo spans the whole command.
         "pot_directory_factory": None,
         "managed_pots": None,
+        # ``time.perf_counter()`` at which a command resumed from a recorded
+        # exchange really began (see ``set_command_started_at``).
+        "command_started_at": None,
     }
 
 
 _state: dict[str, Any] = _new_cli_state()
-_CLI_METRIC_ATTRIBUTE_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "arch",
-        "cli_version",
-        "command",
-        "error_code",
-        "os",
-        "output_mode",
-        "result",
-        "subcommand",
-    }
-)
+
+
+def set_command_started_at(started_at: float | None) -> None:
+    """Measure command durations from ``started_at`` instead of the body's start.
+
+    A command resumed from a recorded exchange runs its body after the
+    operation was already answered; its reported duration still has to cover
+    the whole invocation. ``None`` restores the default.
+    """
+    _state["command_started_at"] = started_at
+
+
+def _command_started_at() -> float:
+    started_at = _state.get("command_started_at")
+    return time.perf_counter() if started_at is None else started_at
 
 
 def set_json(value: bool) -> None:
@@ -237,6 +256,13 @@ def get_auth_service(runtime: Any | None = None):
 
 
 def get_config_service(runtime: Any | None = None):
+    # Before any runtime exists, read config.json directly: building one
+    # selects the graph backend from that same file, so a bad saved value
+    # would otherwise lock out the `config` commands that repair it.
+    if runtime is None and _state["runtime"] is None:
+        from potpie.runtime.composition import local_config_service
+
+        return local_config_service()
     from potpie.runtime.root_services import build_config_service
 
     return _get_root_product_service("config", build_config_service, runtime)
@@ -497,63 +523,24 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
     if current_origin() == MANAGED_ORIGIN:
         return _managed_connection().engine(_managed_selector(explicit_pot))
 
-    from potpie.runtime import (
-        DaemonEngineClient,
-        HttpDaemonTransport,
-        LocalEngineClient,
-        ProtocolTransportError,
-    )
-    from potpie.runtime.local_engine import build_local_resource_manager
-
     selector = _context_selector(explicit_pot)
     mode = os.getenv("CONTEXT_ENGINE_HOST_MODE", "daemon").strip().lower()
     if mode != "in_process":
-        from potpie.config.local_paths import (
-            default_home,
-        )
-        from potpie.daemon.discovery import (
-            DaemonDiscoveryError,
-            load_daemon_connection,
-        )
+        from potpie.config.local_paths import default_home
 
         home = Path(os.getenv("CONTEXT_ENGINE_HOME") or default_home()).resolve()
         try:
-            connection = load_daemon_connection(home)
-        except DaemonDiscoveryError as exc:
-            raise EngineClientError(
-                ProtocolTransportError(
-                    code="daemon_discovery_unavailable",
-                    message="canonical daemon discovery is unavailable",
-                    recommended_next_action="run 'potpie daemon restart'",
-                    retry_posture="safe",
-                )
-            ) from exc
-        key = (
-            str(home),
-            connection.discovery.instance_id,
-            selector.kind,
-            selector.value,
-        )
-        client = _state.get("engine_daemon_client")
-        if client is None or _state.get("engine_daemon_key") != key:
-            client = DaemonEngineClient(
-                selector=selector,
-                transport=HttpDaemonTransport(
-                    endpoint=connection.discovery.endpoint,
-                    bearer_token=connection.bearer_token,
-                ),
-                expected_instance_id=connection.discovery.instance_id,
-            )
-            handshake = _run_engine_awaitable(client.handshake())
-            if not getattr(handshake, "ok", False):
-                raise EngineClientError(
-                    _actionable_handshake_error(
-                        handshake.error, pid=connection.discovery.pid
-                    )
-                )
-            _state["engine_daemon_client"] = client
-            _state["engine_daemon_key"] = key
-        return client
+            return _daemon_engine_client(home, selector)
+        except EngineClientError as exc:
+            if getattr(exc.error, "code", None) not in _DAEMON_START_CURES:
+                raise
+            _start_daemon_on_demand(home, exc)
+        return _daemon_engine_client(home, selector)
+
+    # Only a process that serves the engine itself needs the local engine; a
+    # daemon client never loads it.
+    from potpie.runtime import LocalEngineClient
+    from potpie.runtime.local_engine import build_local_resource_manager
 
     runtime = runtime if runtime is not None else get_runtime()
     from potpie.runtime.composition import LocalRuntimeComposition
@@ -593,6 +580,135 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
         coordinator=coordinator,
         context_free_handler=context_free_handler,
     )
+
+
+#: Connection failures that starting the daemon, or replacing one from an
+#: older Potpie, can cure. Each happens before any operation is sent, so
+#: connecting again afterwards cannot repeat an operation.
+_DAEMON_START_CURES: Final[frozenset[str]] = frozenset(
+    {
+        "daemon_discovery_unavailable",
+        "daemon_unavailable",
+        "daemon_connection_lost",
+        "daemon_transport_failed",
+        "daemon_instance_mismatch",
+        "operation_catalog_mismatch",
+        "protocol_version_incompatible",
+    }
+)
+
+
+def _daemon_engine_client(home: Path, selector: Any):
+    """A handshaken client for the daemon recorded in ``home``, or raise."""
+    from potpie.daemon.discovery import DaemonDiscoveryError, load_daemon_connection
+    from potpie.runtime import (
+        DaemonEngineClient,
+        HttpDaemonTransport,
+        ProtocolTransportError,
+    )
+
+    try:
+        connection = load_daemon_connection(home)
+    except DaemonDiscoveryError as exc:
+        raise EngineClientError(
+            ProtocolTransportError(
+                code="daemon_discovery_unavailable",
+                message="canonical daemon discovery is unavailable",
+                recommended_next_action="run 'potpie daemon restart'",
+                retry_posture="safe",
+            )
+        ) from exc
+    key = (
+        str(home),
+        connection.discovery.instance_id,
+        selector.kind,
+        selector.value,
+    )
+    client = _state.get("engine_daemon_client")
+    if client is None or _state.get("engine_daemon_key") != key:
+        client = DaemonEngineClient(
+            selector=selector,
+            transport=HttpDaemonTransport(
+                endpoint=connection.discovery.endpoint,
+                bearer_token=connection.bearer_token,
+            ),
+            expected_instance_id=connection.discovery.instance_id,
+        )
+        handshake = _run_engine_awaitable(client.handshake())
+        if not getattr(handshake, "ok", False):
+            raise EngineClientError(
+                _actionable_handshake_error(
+                    handshake.error, pid=connection.discovery.pid
+                )
+            )
+        _state["engine_daemon_client"] = client
+        _state["engine_daemon_key"] = key
+        # This process loaded the catalog and the daemon accepted it. If
+        # the fast path wanted a snapshot and had none, record one now.
+        from potpie.runtime import catalog_snapshot
+
+        catalog_snapshot.store_if_requested(home)
+    return client
+
+
+def _start_daemon_on_demand(home: Path, failure: EngineClientError) -> None:
+    """Start the daemon, or replace an older one, so the caller can reconnect.
+
+    Raises a plain account of what is wrong when no daemon this command could
+    start or replace will serve it: one from a newer or locally built Potpie,
+    or a process that holds the daemon's place but does not answer.
+    """
+    from potpie.daemon.lifecycle import Daemon, DaemonStartError, DaemonStopError
+    from potpie.runtime import ProtocolTransportError
+
+    if not is_json() and failure.error.code not in {
+        "operation_catalog_mismatch",
+        "protocol_version_incompatible",
+    }:
+        typer.echo("Potpie daemon is not answering; starting it…", err=True)
+    try:
+        status = Daemon(home=home, in_process=False).ensure_running()
+    except DaemonStartError as exc:
+        raise EngineClientError(
+            ProtocolTransportError(
+                code="daemon_start_failed",
+                message=f"Potpie could not start its daemon: {exc}",
+                details={"log": str(exc.log_path)} if exc.log_path else {},
+                recommended_next_action=(
+                    "see why in 'potpie daemon logs', then run 'potpie daemon start'"
+                ),
+                retry_posture="safe",
+            )
+        ) from exc
+    except DaemonStopError as exc:
+        raise EngineClientError(exc.error) from exc
+    if status["action"] == "replaced" and not is_json():
+        old = status.get("replaced_version")
+        typer.echo(
+            "Replaced the Potpie daemon from "
+            + (f"potpie {old}" if old else "an older Potpie")
+            + " with this version.",
+            err=True,
+        )
+    if status["action"] != "none" or status.get("ready"):
+        return
+    if status.get("compatible") is False:
+        # From a newer Potpie, or from this release built differently: which
+        # one should serve is the person's call, so say how, unchanged.
+        raise failure
+    pid = status.get("pid")
+    raise EngineClientError(
+        ProtocolTransportError(
+            code="daemon_not_answering",
+            message=f"The Potpie daemon (process {pid}) is running but not answering.",
+            details={"pid": pid},
+            recommended_next_action=(
+                "run 'potpie daemon restart'; if the daemon cannot be stopped, "
+                f"end process {pid} yourself and run 'potpie daemon start'"
+            ),
+            retry_posture="safe",
+        )
+    ) from failure
 
 
 def _actionable_handshake_error(error: object, *, pid: int) -> object:
@@ -651,7 +767,7 @@ def activation_command_outcome(
         capture_activation_command_outcome,
     )
 
-    started_at = time.perf_counter()
+    started_at = _command_started_at()
 
     def capture(
         outcome: Literal["succeeded", "expected_failed", "cancelled"],
@@ -780,12 +896,12 @@ def _run_engine_awaitable(awaitable):
 def _context_selector(explicit_pot: str | None):
     from potpie.runtime import ContextSelector
 
-    if explicit_pot:
-        return ContextSelector(kind="explicit", value=explicit_pot)
-    repo = current_repo_identity_for_cli()
-    if repo:
-        return ContextSelector(kind="repository", value=repo_identity_key(repo))
-    return ContextSelector(kind="active")
+    kind, value = context_selector_parts(
+        explicit_pot,
+        repo_identity=current_repo_identity_for_cli,
+        locator=_current_repo_locator,
+    )
+    return ContextSelector(kind=kind, value=value)
 
 
 def get_store() -> CredentialStore:
@@ -901,7 +1017,7 @@ def contract() -> Iterator[None]:
     No command should leak a traceback; an unbuilt capability returns the
     structured not-implemented contract (exit 2) rather than crashing.
     """
-    start = time.perf_counter()
+    start = _command_started_at()
     result = "ok"
     error_code = "none"
     try:
@@ -964,6 +1080,16 @@ def contract() -> Iterator[None]:
             next_action=exc.recommended_next_action,
             exit_code=EXIT_VALIDATION,
         )
+    except SourceNotFound as exc:
+        # The pot resolved; sending the operator to `pot list` cannot help.
+        result = "source_not_found"
+        error_code = "source_not_found"
+        fail(
+            code="source_not_found",
+            message=str(exc),
+            next_action=exc.recommended_next_action,
+            exit_code=EXIT_VALIDATION,
+        )
     except PotNotFound as exc:
         result = "pot_not_found"
         error_code = "pot_not_found"
@@ -971,6 +1097,16 @@ def contract() -> Iterator[None]:
             code="pot_not_found",
             message=str(exc),
             next_action="list pots with 'potpie pot list' or create one with 'potpie setup'",
+            exit_code=EXIT_VALIDATION,
+        )
+    except LocalStateUnreadableError as exc:
+        # The user's own file needs repair; it is not an internal error.
+        result = "local_state_unreadable"
+        error_code = "local_state_unreadable"
+        fail(
+            code="local_state_unreadable",
+            message=str(exc),
+            next_action=f"repair {exc.path} or move it aside",
             exit_code=EXIT_VALIDATION,
         )
     except ValueError as exc:
@@ -1095,53 +1231,6 @@ def _fail_with_boundary_error(error: object, *, fallback: str) -> NoReturn:
     )
 
 
-def _record_cli_contract_metrics(
-    *,
-    started_at: float,
-    result: str,
-    error_code: str,
-) -> None:
-    from potpie_context_engine.bootstrap import sentry_metrics_runtime
-
-    attributes = _cli_metric_attributes(result=result, error_code=error_code)
-    duration_ms = max((time.perf_counter() - started_at) * 1000.0, 0.0)
-    # No flush here: the CLI routes these to the telemetry spool, which a
-    # detached flusher ships after the command has already answered.
-    try:
-        sentry_metrics_runtime.count(
-            "ce.cli.invocations_total",
-            attributes=attributes,
-        )
-        sentry_metrics_runtime.distribution(
-            "ce.cli.duration_ms",
-            duration_ms,
-            unit="millisecond",
-            attributes=attributes,
-        )
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _cli_metric_attributes(
-    *,
-    result: str,
-    error_code: str,
-) -> dict[str, str | int | float | bool]:
-    from potpie.cli.telemetry.context import current_telemetry_context
-
-    telemetry = current_telemetry_context()
-    attributes: dict[str, str | int | float | bool] = {
-        "error_code": error_code,
-        "result": result,
-    }
-    if telemetry is None:
-        return attributes
-    for key, value in telemetry.fields().items():
-        if key in _CLI_METRIC_ATTRIBUTE_KEYS:
-            attributes[key] = value
-    return attributes
-
-
 def resolve_pot_scope(
     host: Any, explicit: str | None = None, *, infer_from_repo: bool = True
 ) -> tuple[str, str]:
@@ -1155,15 +1244,30 @@ def resolve_pot_scope(
     command that *establishes* the repo→pot mapping, so inferring its target
     from existing registrations would route the new source to the wrong pot
     (or fail as ambiguous when other pots already track the same repo).
+
+    A blank explicit ref, such as ``--pot "$POT"`` with ``$POT`` unset, is
+    refused rather than treated as absent: falling through to the active pot
+    would let a confirmed destructive command act on a pot nobody named.
     """
-    if explicit:
+    if explicit is not None:
+        if not explicit.strip():
+            fail(
+                code="validation_error",
+                message="The pot ref is empty.",
+                next_action="pass a pot id or name, or omit --pot to use the current pot",
+            )
         return resolve_pot_ref(host, explicit, hint_prefix="--pot").pot_id, "explicit"
     pots = _directory(host)
-    repo_identity = _current_repo_identity() if infer_from_repo else None
-    default_pot = _repo_default_pot_id(host, repo_identity)
-    if default_pot:
-        return default_pot, "repo_default"
-    matches = _pots_matching_current_repo(host) if infer_from_repo else []
+    # The answer names the pot every later call uses, so a lookup that fails
+    # is refused rather than read as "no match" and sent to the active pot.
+    # Only the current key: the older ``host:443/o/r`` spelling is also the
+    # current key of ``ssh://host:443/o/r``, so it cannot say whose default
+    # it holds.
+    for repo_key in _current_repo_keys()[:1] if infer_from_repo else ():
+        default_pot = repo_default_pot_id(host, repo_key, strict=True)
+        if default_pot:
+            return default_pot, "repo_default"
+    matches = _pots_matching_current_repo(host, strict=True) if infer_from_repo else []
     active = pots.active_pot()
     if len(matches) == 1:
         return matches[0][0], "linked_repo"
@@ -1273,43 +1377,6 @@ def _matches_on_other_origins(origin: str, ref: str) -> list[str]:
     return found
 
 
-def parse_scope_pairs(scope: str | None) -> dict[str, str]:
-    """``key:value[,key:value]`` → dict, refusing anything that is not that.
-
-    One parser for every ``--scope`` flag. A lenient copy on the write path
-    dropped a malformed pair and wrote an unscoped claim at exit 0, so the
-    caller's narrowing silently became no narrowing at all. A scope the CLI
-    cannot read is a refusal, never a smaller filter.
-
-    Raised as ``ValueError`` so the shared ``contract()`` renders it as
-    ``validation_error`` in whichever output mode the caller asked for.
-    """
-    if not scope:
-        return {}
-    out: dict[str, str] = {}
-    for pair in scope.split(","):
-        pair = pair.strip()
-        if not pair:
-            continue
-        if ":" not in pair:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; expected key:value pairs"
-            )
-        key, value = pair.split(":", 1)
-        key = key.strip()
-        if not key:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; scope keys must not be empty"
-            )
-        value = value.strip()
-        if not value:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; scope values must not be empty"
-            )
-        out[key] = value
-    return out
-
-
 def require_text(value: str | None, *, argument: str, example: str) -> str:
     """The trimmed ``value``, refusing one that says nothing.
 
@@ -1335,12 +1402,13 @@ def repo_pot_candidates(
     host: Any, repo: str | None = None, *, include_counts: bool = True
 ) -> dict[str, Any]:
     repo_identity = _repo_identity_from_option(repo)
+    keys = repo_keys_from_option(repo)
     matches = (
         _pots_matching_current_repo(host)
         if repo in (None, "", ".", "current")
-        else _pots_matching_repo_identity(host, repo_identity)
+        else _pots_matching_repo_keys(host, keys)
     )
-    default_pot_id = _repo_default_pot_id(host, repo_identity)
+    default_pot_id = _repo_default_for_keys(host, keys)
     active = _safe_call(lambda: _directory(host).active_pot(), None)
     rows: list[dict[str, Any]] = []
     for pot_id, name in matches:
@@ -1365,12 +1433,13 @@ def repo_pot_candidates(
 
 def repo_effective_pot_info(host: Any, repo: str | None = None) -> dict[str, Any]:
     repo_identity = _repo_identity_from_option(repo)
+    keys = repo_keys_from_option(repo)
     matches = (
         _pots_matching_current_repo(host)
         if repo in (None, "", ".", "current")
-        else _pots_matching_repo_identity(host, repo_identity)
+        else _pots_matching_repo_keys(host, keys)
     )
-    default_pot_id = _repo_default_pot_id(host, repo_identity)
+    default_pot_id = _repo_default_for_keys(host, keys)
     active = _safe_call(lambda: _directory(host).active_pot(), None)
     active_id = getattr(active, "pot_id", None) if active is not None else None
     match_ids = {pot_id for pot_id, _ in matches}
@@ -1705,6 +1774,29 @@ def pot_source_count(host: Any, pot_id: str) -> int:
     )
 
 
+def repo_keys_from_option(repo: str | None) -> tuple[str, ...]:
+    """Every key ``--repo`` (or the current repo) may be stored under.
+
+    The canonical key comes first. A URL that spells out its scheme's default
+    port also has the ``host:443/o/r`` key older versions stored.
+    """
+    value = (repo or "").strip()
+    if value in ("", ".", "current"):
+        return _current_repo_keys()
+    key = repo_identity_key(value)
+    if not key:
+        return ()
+    if "://" in value:
+        return tuple(dict.fromkeys((key, *repo_ref_spellings(value))))
+    return (key,)
+
+
+def _repo_default_for_keys(host: Any, keys: tuple[str, ...]) -> str | None:
+    # Defaults are read under the current key only; an older spelling may
+    # be another scheme's current key (see ``resolve_pot_scope``).
+    return _repo_default_pot_id(host, keys[0]) if keys else None
+
+
 def _repo_identity_from_option(repo: str | None) -> str | None:
     return (
         _current_repo_identity()
@@ -1724,7 +1816,9 @@ def _pot_summary(host: Any, pot_id: str | None) -> dict[str, Any] | None:
     }
 
 
-def _pots_matching_current_repo(host: Any) -> list[tuple[str, str]]:
+def _pots_matching_current_repo(
+    host: Any, *, strict: bool = False
+) -> list[tuple[str, str]]:
     """Return ``(pot_id, name)`` for every pot whose repo source matches cwd.
 
     A pot is the project boundary, not a single repository. This helper only
@@ -1739,24 +1833,22 @@ def _pots_matching_current_repo(host: Any) -> list[tuple[str, str]]:
         cwd = Path.cwd().resolve()
     except OSError:
         return []
-    remote = _current_git_remote(cwd)
+    remotes = _current_git_remote_spellings(cwd)
     return _pots_matching_repo_source(
-        host, lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remote=remote)
+        host,
+        lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remotes=remotes),
+        strict=strict,
     )
 
 
-def _pots_matching_repo_identity(
-    host: Any, repo_identity: str | None
-) -> list[tuple[str, str]]:
-    if not repo_identity:
+def _pots_matching_repo_keys(host: Any, keys: tuple[str, ...]) -> list[tuple[str, str]]:
+    if not keys:
         return []
-    return _pots_matching_repo_source(
-        host, lambda ref: repo_identity_key(ref) == repo_identity
-    )
+    return _pots_matching_repo_source(host, lambda ref: repo_ref_matches(ref, keys))
 
 
 def _pots_matching_repo_source(
-    host: Any, matches_ref: Callable[[str], bool]
+    host: Any, matches_ref: Callable[[str], bool], *, strict: bool = False
 ) -> list[tuple[str, str]]:
     """``(pot_id, name)`` for each live pot with a repo source ``matches_ref`` accepts.
 
@@ -1765,7 +1857,7 @@ def _pots_matching_repo_source(
     directory contains the cwd, or which remote the tree has, is a client-side
     fact. One entry per pot, in pot order, as the per-pot walk produced.
     """
-    index = _safe_call(lambda: _directory(host).list_repo_sources(), [])
+    index = _lookup(lambda: _directory(host).list_repo_sources(), [], strict=strict)
     matches: list[tuple[str, str]] = []
     matched: set[str] = set()
     for row in index or ():
@@ -1782,6 +1874,24 @@ def _pots_matching_repo_source(
     return matches
 
 
+def _current_repo_locator() -> str | None:
+    """The origin as ``scheme://host:port/path`` when it has an older spelling."""
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return None
+    return shared_current_git_remote_locator(cwd)
+
+
+def _current_repo_keys() -> tuple[str, ...]:
+    """Every key the working tree's repo may be stored under, newest first."""
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return ()
+    return _current_git_remote_spellings(cwd) or (str(cwd),)
+
+
 def _current_repo_identity() -> str | None:
     try:
         cwd = Path.cwd().resolve()
@@ -1790,18 +1900,20 @@ def _current_repo_identity() -> str | None:
     return _current_git_remote(cwd) or str(cwd)
 
 
-def repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:
+def repo_default_pot_id(
+    host: Any, repo_identity: str | None, *, strict: bool = False
+) -> str | None:
     """Return the locally persisted default pot id for a repo identity, if valid."""
     if not repo_identity:
         return None
     getter = getattr(_directory(host), "repo_default", None)
     if not callable(getter):
         return None
-    pot_id = _safe_call(lambda: getter(repo=repo_identity), None)
+    pot_id = _lookup(lambda: getter(repo=repo_identity), None, strict=strict)
     if not pot_id:
         return None
     pot_id = str(pot_id)
-    pot = _pot_for_id(host, pot_id)
+    pot = _pot_for_id(host, pot_id, strict=strict)
     # A pointer at a pot that is gone or archived is stale, not authoritative:
     # an archived pot's graph state was cleared, so routing there answers empty.
     if pot is None or is_archived(pot):
@@ -1819,8 +1931,8 @@ def _repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:
     return repo_default_pot_id(host, repo_identity)
 
 
-def _pot_for_id(host: Any, pot_id: str):
-    for pot in _safe_call(lambda: _directory(host).list_pots(), []) or []:
+def _pot_for_id(host: Any, pot_id: str, *, strict: bool = False):
+    for pot in _lookup(lambda: _directory(host).list_pots(), [], strict=strict) or []:
         if getattr(pot, "pot_id", None) == pot_id:
             return pot
     return None
@@ -1833,8 +1945,28 @@ def _safe_call(fn, default):
         return default
 
 
+def _lookup(fn, default, *, strict: bool):
+    """``fn()``; on failure ``default``, or with ``strict`` a refusal."""
+    if not strict:
+        return _safe_call(fn, default)
+    try:
+        return fn()
+    except LocalStateUnreadableError:
+        raise  # The user's own file needs repair; say so, not "daemon".
+    except Exception:  # noqa: BLE001 - any lookup failure is "cannot say"
+        fail(
+            code="context_selection_unavailable",
+            message="Potpie could not read which pot this repo belongs to.",
+            next_action=(
+                "check daemon readiness with 'potpie doctor', or name the pot "
+                "with '--pot <id-or-name>'"
+            ),
+            exit_code=EXIT_UNAVAILABLE,
+        )
+
+
 def _repo_source_matches_cwd(
-    source_name: str, *, cwd: Path, remote: str | None
+    source_name: str, *, cwd: Path, remotes: tuple[str, ...]
 ) -> bool:
     if not source_name:
         return False
@@ -1851,16 +1983,19 @@ def _repo_source_matches_cwd(
         ):
             return True
 
-    normalized_source = _normalize_repo_ref(source_name)
-    return bool(remote and normalized_source and normalized_source == remote)
+    return repo_ref_matches(source_name, remotes)
 
 
 def _current_git_remote(cwd: Path) -> str | None:
     return shared_current_git_remote(cwd)
 
 
-def _normalize_repo_ref(value: str) -> str | None:
-    return shared_normalize_repo_ref(value)
+def _current_git_remote_spellings(cwd: Path) -> tuple[str, ...]:
+    """The origin's key, then the spelling older versions stored, if any."""
+    remote = _current_git_remote(cwd)
+    if not remote:
+        return ()
+    return tuple(dict.fromkeys((remote, *shared_current_git_remote_spellings(cwd))))
 
 
 _ROUTING_REASON_LABELS: Final[dict[str, str]] = {

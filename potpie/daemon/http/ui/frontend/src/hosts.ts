@@ -65,9 +65,8 @@ export function initialTarget(
 /** Option label: the host is named only when pots from both are listed. */
 export function potLabel(pot: PotRef, mixed: boolean): string {
   const host = mixed ? ` (${pot.origin})` : "";
-  // A pot listed without counts is not an empty pot: say nothing rather than 0.
-  const claims = pot.counts ? ` - ${pot.counts.claims ?? 0} claims` : "";
-  return `${pot.name}${host}${claims}`;
+  const claims = pot.counts?.claims;
+  return `${pot.name}${host}${claims == null ? "" : ` - ${claims} claims`}`;
 }
 
 /** True when the listing holds pots from more than one host. */

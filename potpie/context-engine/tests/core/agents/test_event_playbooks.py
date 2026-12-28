@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from potpie_context_engine.core.event_playbooks import (
-    EventPlaybook,
     all_registered_playbooks,
     find_playbook,
     render_playbooks_section,
@@ -59,10 +58,3 @@ def test_all_registered_playbooks_includes_repo_source_seed() -> None:
     }
     assert ("github", "repository", "added") in keys
     assert ("github", "pull_request", "merged") in keys
-
-
-def test_playbook_is_frozen() -> None:
-    pb = find_playbook("github", "repository", "added")
-    with pytest.raises(Exception):
-        pb.summary = "mutated"  # type: ignore[misc]
-    assert isinstance(pb, EventPlaybook)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -13,6 +14,8 @@ from potpie.pots.contracts import (
     PotInfo,
     SourceInfo,
 )
+from potpie.pots.local_service import LocalPotManagementService
+from potpie.pots.local_store import LocalPotStore
 
 pytestmark = pytest.mark.unit
 
@@ -377,6 +380,83 @@ def test_source_status_with_id_returns_enriched_row() -> None:
     assert payload["registration_only"] is True
     assert payload["ingestion_status"] == "not_started"
     assert "status" in payload
+
+
+@pytest.fixture
+def local_pots(tmp_path) -> LocalPotManagementService:
+    service = LocalPotManagementService(
+        store=LocalPotStore(home=tmp_path / "home"), backend=SimpleNamespace()
+    )
+    _common.set_runtime(SimpleNamespace(pots=service))
+    return service
+
+
+def test_source_status_names_a_missing_source_not_a_missing_pot(local_pots) -> None:
+    from potpie_context_engine.core.errors import PotNotFound
+
+    pot = local_pots.create_pot(name="shop", use=True)
+    _common.set_json(True)
+
+    result = CliRunner().invoke(pots.source_app, ["status", "src-typo"])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    payload = json.loads(result.output)
+    assert payload["code"] == "source_not_found"
+    assert payload["recommended_next_action"] == (
+        f"list the pot's sources with 'potpie source list --pot local:{pot.pot_id}'"
+    )
+    with pytest.raises(PotNotFound) as missing_pot:
+        local_pots.source_status(pot_id="no-such-pot", source_id="src-typo")
+    # SourceNotFound subclasses PotNotFound, so check the exact type.
+    assert type(missing_pot.value) is PotNotFound
+
+
+def test_source_remove_distinguishes_a_removal_from_a_noop(local_pots) -> None:
+    owner = local_pots.create_pot(name="owner", use=True)
+    other = local_pots.create_pot(name="other")
+    source = local_pots.add_source(
+        pot_id=owner.pot_id, kind="repo", location="github.com/acme/shop"
+    )
+    sibling = local_pots.add_source(
+        pot_id=owner.pot_id, kind="repo", location="github.com/acme/site"
+    )
+    runner = CliRunner()
+    args = ["remove", source.source_id, "--pot"]
+
+    result = runner.invoke(pots.source_app, [*args, other.pot_id])
+    assert result.exit_code == 0, result.output
+    assert "nothing removed" in result.output
+    assert local_pots.list_sources(pot_id=owner.pot_id) == [source, sibling]
+
+    _common.set_json(True)
+    for pot_id, expected in (
+        (other.pot_id, None),
+        (owner.pot_id, source.source_id),
+        (owner.pot_id, None),
+    ):
+        result = runner.invoke(pots.source_app, [*args, pot_id])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {"removed": expected}
+    assert local_pots.list_sources(pot_id=owner.pot_id) == [sibling]
+
+
+@pytest.mark.parametrize("malformed", [{}, "", None])
+def test_source_remove_rejects_a_malformed_source_list(local_pots, malformed) -> None:
+    pot = local_pots.create_pot(name="shop", use=True)
+    path = local_pots.store.home / "pots.json"
+    state = json.loads(path.read_bytes())
+    state["sources"][pot.pot_id] = malformed
+    before = json.dumps(state).encode("utf-8")
+    path.write_bytes(before)
+    _common.set_json(True)
+
+    result = CliRunner().invoke(
+        pots.source_app, ["remove", "src-typo", "--pot", pot.pot_id]
+    )
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert json.loads(result.output)["code"] == "local_state_unreadable"
+    assert path.read_bytes() == before
 
 
 def test_source_status_no_id_human_output_contains_kind_and_location() -> None:

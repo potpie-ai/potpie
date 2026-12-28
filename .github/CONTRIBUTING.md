@@ -58,11 +58,11 @@ git remote add upstream https://github.com/potpie-ai/potpie.git
 ### Set up your environment
 
 Install the workspace packages and development dependencies using the same sync
-command as the regression workflow. This includes optional features and their ML
-dependencies.
+command as the regression workflow. This includes every optional feature except
+`embeddings-gpu`, which conflicts with the CPU `embeddings` extra.
 
 ```bash
-uv sync --frozen --all-packages --all-extras
+uv sync --frozen --all-packages --all-extras --no-extra embeddings-gpu
 uv run pre-commit install
 ```
 
@@ -89,10 +89,14 @@ directory for development. You do not need a `.env` file or a Potpie account for
 the local CLI. Operations that call external providers need that provider's
 credentials.
 
-The default local graph backend uses FalkorDBLite without a Docker server.
-FalkorDBLite has no Windows build, and its Linux wheels require glibc 2.39 or
-newer. On those unsupported systems, set `CONTEXT_ENGINE_BACKEND=embedded` to use
-the file-backed local backend, or configure a FalkorDB server.
+Potpie defaults to Ladybug on Windows and on macOS with `x86_64` Python
+(including under Rosetta). It defaults to FalkorDBLite on Linux and on macOS
+with `arm64` Python. Neither backend needs Docker. On Linux, the
+[prebuilt FalkorDBLite wheels](../docs/installation.md#platform-notes)
+require glibc 2.34 or newer.
+
+If you need a different backend, set `CONTEXT_ENGINE_BACKEND=embedded` for
+file-backed storage or configure a FalkorDB server.
 
 ### Install the development CLI globally
 
@@ -146,8 +150,7 @@ The hooks run Ruff linting and formatting, validate the lockfile and configurati
 files, and check workflows. Rust changes also trigger `cargo fmt`. If a hook edits
 a file, review the edit and rerun the checks.
 
-Update the lockfile when changing dependency manifests. For changes to specified
-behavior, follow the [specification change process](../spec/process.md).
+Update the lockfile when changing dependency manifests.
 
 ## Testing
 
@@ -197,7 +200,7 @@ need the isolated services configured in the [regression workflow](workflows/tes
 
 ### Database recovery tests
 
-Context Engine recovery tests kill and restart disposable FalkorDB and Neo4j
+Context Engine recovery tests kill and restart disposable FalkorDB
 containers. Install Docker and start its daemon before running these tests:
 
 ```bash
@@ -253,7 +256,8 @@ for a maintainer to approve and merge it.
 
 ## Documentation
 
-User-facing docs live under [`docs/`](../docs/). Update the matching page when a
+User-facing docs live under [`docs/`](../docs/) and are published to
+[docs.potpie.ai](https://docs.potpie.ai). Update the matching page when a
 change affects a command, setup step, or integration. Keep examples consistent
 with the implemented behavior and check any commands you change.
 

@@ -30,11 +30,9 @@ from potpie_context_engine.core.journal_fields import (
     set_field,
 )
 from potpie_context_engine.core.ontology import SYSTEM_EDGE_TYPES
-from .claim_codec import row_from_record
+from .claim_codec import _as_utc, row_from_record
 from .claim_lifecycle import (
     ClaimLifecycleConflict,
-    claim_scope,
-    has_stable_source,
     validate_incarnation_history,
 )
 
@@ -114,7 +112,7 @@ def validate_state(
         )
         for key, r in entities.items()
     ]
-    edges, singletons, history = [], {}, []
+    edges, history = [], []
     now = datetime.now(timezone.utc)
     for claim in claims:
         body = claim.fields
@@ -160,9 +158,14 @@ def validate_state(
         valid_at = body.get("valid_at") or properties.get("valid_at")
 
         def effective(value):
-            if isinstance(value, str):
-                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return value is not None and value <= now
+            if value is None:
+                return False
+            try:
+                if isinstance(value, str):
+                    value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                return _as_utc(value) <= now
+            except (TypeError, ValueError) as exc:
+                raise JournalError("restored claim has an ambiguous timestamp") from exc
 
         if (
             effective(invalid_at)
@@ -197,21 +200,6 @@ def validate_state(
                 raise JournalError(
                     "restored protocol relation contradicts its parent identity"
                 )
-        spec = definition.edge_types.get(predicate)
-        from potpie_context_engine.core.graph_contract import (
-            evidence_strength_for_truth,
-        )
-
-        if (
-            spec is not None
-            and spec.singleton
-            and evidence_strength_for_truth(properties.get("truth")) == "deterministic"
-        ):
-            if has_stable_source(row):
-                key = claim_scope(row)
-                prior = singletons.setdefault(key, target.record_id)
-                if prior != target.record_id:
-                    raise JournalError("singleton cardinality conflict")
         refs = list(body.get("source_refs", properties.get("source_refs", ())))
         source_ref = body.get("source_ref", properties.get("source_ref"))
         if source_ref:
@@ -240,7 +228,9 @@ def validate_state(
             ):
                 raise JournalError("resource reference cannot be verified")
     try:
-        validate_incarnation_history(history)
+        validate_incarnation_history(
+            history, singleton_predicates=definition.singleton_predicates
+        )
     except ClaimLifecycleConflict as exc:
         raise JournalError(str(exc)) from exc
     errors = definition.validate_structural_mutations(entity_ops, edges)

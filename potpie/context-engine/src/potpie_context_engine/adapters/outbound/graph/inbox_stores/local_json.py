@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -11,11 +9,14 @@ from typing import Any
 
 from potpie_context_engine.adapters.outbound.local_paths import default_home
 from potpie_context_engine.adapters.outbound.graph._local_json_atomic import (
+    durable_json_replace,
     locked_json_store,
+    strict_json_load,
 )
 from potpie_context_engine.core.graph_inbox import GraphInboxItem
+from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 
-logger = logging.getLogger(__name__)
+_REPAIR = "The file was left unchanged; repair it or move it aside, then retry."
 
 
 @dataclass(slots=True)
@@ -111,28 +112,33 @@ class LocalJsonGraphInboxStore:
         return tuple(records)
 
     def _load(self) -> dict[str, Any]:
+        # Only a missing file is an empty inbox. Reading anything else as empty
+        # would let the next save overwrite every queued item.
         try:
-            raw = self._path.read_text(encoding="utf-8")
+            with self._path.open(encoding="utf-8") as stream:
+                data = strict_json_load(stream)
         except FileNotFoundError:
             return {"items": {}}
-        except OSError as exc:
-            logger.warning("graph inbox store unreadable at %s: %s", self._path, exc)
-            return {"items": {}}
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            logger.warning("graph inbox store corrupt at %s; resetting", self._path)
-            return {"items": {}}
-        if not isinstance(data, dict):
-            return {"items": {}}
-        data.setdefault("items", {})
+        except (OSError, ValueError) as exc:
+            raise MutationPersistenceError(
+                f"graph inbox store unreadable at {self._path}: {exc}. {_REPAIR}"
+            ) from exc
+        if not isinstance(data, dict) or not isinstance(
+            data.setdefault("items", {}), dict
+        ):
+            raise MutationPersistenceError(
+                f"graph inbox store at {self._path} is not an inbox document. {_REPAIR}"
+            )
         return data
 
     def _save(self, data: dict[str, Any]) -> None:
-        self.home.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-        tmp.replace(self._path)
+        try:
+            durable_json_replace(self._path, data)
+        except ValueError as exc:
+            # Older saves allowed NaN and Infinity, which no longer serialize.
+            raise MutationPersistenceError(
+                f"graph inbox store at {self._path} cannot be saved: {exc}. {_REPAIR}"
+            ) from exc
 
 
 def _record_in_window(

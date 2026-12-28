@@ -92,7 +92,7 @@ def test_graph_read_and_resolve_text_carry_the_fix_answer_fields() -> None:
         graph_cli._read_human(
             read, format_="raw", sort="auto", dedupe="auto", event_limit=None
         ),
-        query_cli._envelope_human(resolved),
+        query_cli.envelope_human(resolved),
     ):
         assert "Cookie name was shared" in text
         assert "Suffix the cookie name" in text

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
+import logging
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -116,6 +117,32 @@ async def test_local_client_executes_typed_search_against_bound_context() -> Non
     assert request.query == "typed boundary"
     assert request.include == ("raw_graph",)
     assert request.max_items == 3
+    assert (await manager.shutdown()) == Success(None)
+
+
+@pytest.mark.anyio
+async def test_an_engine_failure_log_names_its_operation_and_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.local_engine")
+    selected = PotInfo(pot_id="pot-1", name="selected", active=True)
+    services = _services(_Pots([selected], selected))
+    services.agent_context.search.side_effect = RuntimeError("index went away")
+    manager = build_local_resource_manager(services)
+    client = LocalEngineClient(
+        selector=ContextSelector(kind="explicit", value="selected"),
+        authentication={"kind": "local_cli"},
+        resource_manager=manager,
+        coordinator=OperationCoordinator(),
+        request_id_factory=lambda: "request-9",
+    )
+
+    outcome = await client.search(SearchRequest(query="retries"))
+
+    assert isinstance(outcome, Failure)
+    (logged,) = [r.getMessage() for r in caplog.records]
+    assert "search (request request-9)" in logged
+    assert "RuntimeError: index went away" in logged
     assert (await manager.shutdown()) == Success(None)
 
 
@@ -430,3 +457,33 @@ async def test_reset_recovery_rejects_contradictory_authority(corruption) -> Non
     assert not outcome.value.reset
     mutation.reset_pot.assert_not_called()
     resources.purge_pot.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_typed_graph_reads_accept_what_the_graph_service_accepts() -> None:
+    """A filter-only search and a qualified view reach the service unchanged.
+
+    The service treats an empty query as no text filter and resolves the
+    subgraph from ``subgraph.view``; the explorer's API relies on both.
+    """
+    from potpie_context_engine.requests import ReadRequest, SearchEntitiesRequest
+
+    seen: list[object] = []
+    graph = SimpleNamespace(
+        read=lambda request: seen.append(request) or "read",
+        search_entities=lambda request: seen.append(request) or "searched",
+    )
+    operations = LocalEngineOperations(SimpleNamespace(graph=graph))
+
+    read = await operations.read(
+        ContextIdentity("pot-1"),
+        ReadRequest(subgraph="", view="knowledge.document_context"),
+    )
+    searched = await operations.search_entities(
+        ContextIdentity("pot-1"), SearchEntitiesRequest(query="", type="Repository")
+    )
+
+    assert read == Success("read")
+    assert searched == Success("searched")
+    assert seen[0].subgraph == "" and seen[0].view == "knowledge.document_context"
+    assert seen[1].query == "" and seen[1].type == "Repository"

@@ -146,4 +146,56 @@ def test_verify_release_rejects_hash_mismatch(tmp_path: Path) -> None:
         )
 
 
+def test_release_plan_filters_requested_packages_before_reading_other_dist_dirs(
+    tmp_path: Path,
+) -> None:
+    dist_dir = tmp_path / "dist"
+    parsing_dir = dist_dir / "parsing"
+    parsing_dir.mkdir(parents=True)
+    for platform in (
+        "manylinux_2_28_x86_64",
+        "manylinux_2_28_aarch64",
+        "macosx_11_0_arm64",
+        "macosx_10_12_x86_64",
+        "win_amd64",
+        "win_arm64",
+    ):
+        (parsing_dir / f"potpie_parsing-0.1.1-cp312-abi3-{platform}.whl").write_bytes(
+            b"wheel"
+        )
+    (parsing_dir / "potpie_parsing-0.1.1.tar.gz").write_bytes(b"sdist")
+
+    metadata_path = tmp_path / "release-metadata.json"
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "release_scope": "all",
+                "packages": {
+                    "potpie-parsing": {
+                        "version": "0.1.1",
+                        "source": "potpie/parsing/pyproject.toml",
+                    },
+                    "potpie-context-engine": {
+                        "version": "0.3.0",
+                        "source": "potpie/context-engine/pyproject.toml",
+                    },
+                    "potpie": {
+                        "version": "2.1.0",
+                        "source": "pyproject.toml",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    plan = verify.release_plan(metadata_path, dist_dir, ["potpie-parsing"])
+
+    assert [package.name for package in plan] == ["potpie-parsing"]
+    assert len(plan[0].artifacts) == 7
+
+    with pytest.raises(ValueError, match="not present in release metadata"):
+        verify.release_plan(metadata_path, dist_dir, ["unknown-pkg"])
+
+
 pytestmark = [pytest.mark.source_contract]

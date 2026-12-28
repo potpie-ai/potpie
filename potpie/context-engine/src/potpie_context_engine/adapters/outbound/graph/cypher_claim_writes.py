@@ -31,7 +31,7 @@ async def write_claim(
     embedder: Any | None = None,
 ) -> None:
     # These are encoding/enrichment helpers, not lifecycle policy.
-    from .cypher import _coerce_props_for_neo4j, _embedding_props, _stable_source_ref
+    from .cypher import _coerce_props, _embedding_props, _stable_source_ref
 
     anchor = provenance.graph_updated_at or datetime.now(timezone.utc)
     props = dict(edge.properties)
@@ -132,7 +132,7 @@ async def write_claim(
         subject=edge.from_entity_key,
         object=edge.to_entity_key,
         record_id=resolution.record_id,
-        props=_coerce_props_for_neo4j(props),
+        props=_coerce_props(props),
         now=anchor.isoformat(),
     )
     record = await result.single()

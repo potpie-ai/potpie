@@ -33,21 +33,17 @@ def _check_postgres(db: Any) -> tuple[bool, str | None]:
         return False, repr(exc)
 
 
-def _check_neo4j(container: Any) -> tuple[bool, str | None]:
+def _check_graph(container: Any) -> tuple[bool, str | None]:
     try:
-        s = container.settings
-        if not s.is_enabled():
+        if not container.settings.is_enabled():
             return False, "context graph disabled"
-        from neo4j import GraphDatabase
-
-        driver = GraphDatabase.driver(
-            s.neo4j_uri(), auth=(s.neo4j_user(), s.neo4j_password())
-        )
-        try:
-            driver.verify_connectivity()
-            return True, None
-        finally:
-            driver.close()
+        if container.backend is None:
+            return False, "no graph backend"
+        readiness = container.backend.mutation.readiness("__readiness_probe__")
+        if not readiness.ready:
+            return False, readiness.detail
+        container.backend.analytics.counts("__readiness_probe__")
+        return True, None
     except Exception as exc:  # noqa: BLE001
         return False, repr(exc)
 
@@ -72,7 +68,7 @@ def ready(
 ) -> dict[str, Any]:
     """Readiness — dependencies are reachable.
 
-    Postgres + Neo4j are hard requirements; Redis is optional (NoOp
+    Postgres and the graph backend are hard requirements; Redis is optional (NoOp
     fallback) so it never fails readiness. Probes run inside a span and
     emit an ``up``/``down`` gauge per dependency for Grafana.
     """
@@ -81,7 +77,7 @@ def ready(
     with obs.span("http.ready", kind="server"):
         for name, fn, hard in (
             ("postgres", lambda: _check_postgres(db), True),
-            ("neo4j", lambda: _check_neo4j(container), True),
+            ("graph", lambda: _check_graph(container), True),
             ("redis", lambda: _check_redis(container), False),
         ):
             ok, detail = fn()

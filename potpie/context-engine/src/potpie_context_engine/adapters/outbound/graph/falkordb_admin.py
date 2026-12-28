@@ -18,7 +18,7 @@ from potpie_context_engine.core.mutation_execution import MutationPersistenceErr
 from potpie_context_engine.core.reconciliation import MutationResult, MutationSummary
 
 from ._mutation_execution import _mutation_result_to_dict, complete_execution
-from .cypher import _coerce_props_for_neo4j
+from .cypher import _coerce_props
 from .falkordb_journal import _read
 from .falkordb_receipts import RECEIPT_COLUMNS
 from .native_snapshot import (
@@ -141,7 +141,7 @@ def _snapshot_effects(graph, pipe, incoming, params, clauses):
     )
     for i, entity in enumerate(entities):
         key, labels, props = stored_entity(entity, params["pot"])
-        params.update({f"ek{i}": key, f"ep{i}": _coerce_props_for_neo4j(props)})
+        params.update({f"ek{i}": key, f"ep{i}": _coerce_props(props)})
         suffix = "".join(f":{label}" for label in labels)
         clauses.append(
             f"CALL {{ WITH v CREATE (e:Entity {{group_id:$pot,entity_key:$ek{i}}}) "
@@ -154,7 +154,7 @@ def _snapshot_effects(graph, pipe, incoming, params, clauses):
         embedding = props.pop("fact_embedding", None)
         params.update(
             {
-                f"cp{i}": _coerce_props_for_neo4j(props),
+                f"cp{i}": _coerce_props(props),
                 f"cs{i}": claim["subject_key"],
                 f"co{i}": claim["object_key"],
             }

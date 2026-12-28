@@ -189,13 +189,24 @@ class SemanticMutation:
     mentions: tuple[GraphEntityRef, ...] = ()
 
     extra: Mapping[str, Any] = field(default_factory=dict)
+    internal: Mapping[str, Any] = field(default_factory=dict)
+    """Trusted engine directives (``_``-prefixed ``extra`` keys) such as claim
+    preservation. Only in-process callers passing ``trusted=True`` set them."""
     raw: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def parse(cls, raw: Any) -> "SemanticMutation":
+    def parse(cls, raw: Any, *, trusted: bool = False) -> "SemanticMutation":
         if not isinstance(raw, Mapping):
             raise SemanticMutationParseError(
                 f"operation must be an object, got {type(raw).__name__}"
+            )
+        extra = _parse_mapping(raw.get("extra") or None, field_name="extra")
+        internal = {
+            key: extra.pop(key) for key in list(extra) if str(key).startswith("_")
+        }
+        if internal and not trusted:
+            raise SemanticMutationParseError(
+                f"extra keys {sorted(internal)} are reserved for the engine"
             )
         op = str(raw.get("op") or raw.get("operation") or "").strip()
         if not op:
@@ -265,7 +276,8 @@ class SemanticMutation:
             actor=GraphEntityRef.parse(raw.get("actor")),
             targets=_parse_entity_refs(raw.get("targets")),
             mentions=_parse_entity_refs(raw.get("mentions")),
-            extra=dict(raw.get("extra") or {}),
+            extra=extra,
+            internal=internal,
             raw=dict(raw),
         )
 
@@ -298,19 +310,26 @@ class SemanticMutationRequest:
         allow_review_required: bool = False,
         approved_by: str | None = None,
         provenance_context: ProvenanceContext | None = None,
+        operations: tuple[SemanticMutation, ...] | None = None,
     ) -> "SemanticMutationRequest":
         """Parse a JSON payload (batch-shaped or single-op alias) into a request.
 
         ``pot_id`` (CLI ``--pot``) overrides the payload's ``pot_id`` when given,
         so the active pot wins over a stale value baked into a file.
+        ``operations``, already parsed in process, replace the payload's own
+        and keep any trusted engine directives they carry.
         """
         if not isinstance(payload, Mapping):
             raise SemanticMutationParseError(
                 f"mutation payload must be an object, got {type(payload).__name__}"
             )
 
-        ops_raw = _normalize_operations(payload)
-        operations = tuple(SemanticMutation.parse(op) for op in ops_raw)
+        if operations is None:
+            operations = tuple(
+                SemanticMutation.parse(op) for op in _normalize_operations(payload)
+            )
+        elif not operations:
+            raise SemanticMutationParseError("'operations' must not be empty")
 
         resolved_pot = (pot_id or _opt_str(payload.get("pot_id")) or "").strip()
         if not resolved_pot:

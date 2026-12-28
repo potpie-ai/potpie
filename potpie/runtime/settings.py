@@ -50,6 +50,24 @@ class RuntimeSettings:
     context_engine_github_token: str | None
     github_webhook_secret: str | None
 
+    @property
+    def crash_reports_on(self) -> bool:
+        """Crash reports have a sink and no setting switches them off."""
+        return (
+            self.sentry_dsn is not None
+            and self.sentry_enabled
+            and not self.telemetry_disabled
+        )
+
+    @property
+    def product_analytics_on(self) -> bool:
+        """Product analytics have a sink and no setting switches them off."""
+        return (
+            self.posthog_api_key is not None
+            and self.product_analytics_enabled
+            and not self.telemetry_disabled
+        )
+
 
 def load_runtime_settings(
     environ: Mapping[str, str] | None = None,

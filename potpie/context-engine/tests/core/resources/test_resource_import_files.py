@@ -362,3 +362,44 @@ def test_partial_pdf_metadata_survives_revision_changes_and_snapshot_restore(
     with target.restore_snapshot(pot_id="legacy", payload=archive):
         pass
     assert target.export_snapshot(pot_id="legacy") == archive
+
+
+def test_an_aborted_import_leaves_a_restored_archive_of_the_live_revision_intact(
+    tmp_path, monkeypatch
+):
+    from potpie_context_engine.adapters.outbound.resources import (
+        local_resource_store,
+    )
+
+    source = local_resource_store.LocalResourceStore(home=tmp_path / "source")
+
+    def upload(store, text):
+        manifest = {
+            "sections": [{"slug": "body", "chunks": [{"seq": 0, "label": "Body"}]}]
+        }
+        return store.import_dir(
+            pot_id="p",
+            slug="guide",
+            files={"meta.json": json.dumps(manifest), "body/0000.txt": text},
+        )
+
+    upload(source, "one")
+    upload(source, "two")
+    archive = source.export_snapshot(pot_id="p")
+    # A restored snapshot may already archive the live revision 2.
+    files = archive["files"]
+    files["guide/.versions/2/meta.json"] = files["guide/meta.json"]
+    files["guide/.versions/2/body/0000.txt"] = "archived two"
+    target = local_resource_store.LocalResourceStore(home=tmp_path / "target")
+    with target.restore_snapshot(pot_id="p", payload=archive):
+        pass
+
+    def abort(**_):
+        raise RuntimeError("import aborted before the swap")
+
+    monkeypatch.setattr(local_resource_store, "_swap_into_place", abort)
+    with pytest.raises(RuntimeError):
+        upload(target, "three")
+
+    files = target.export_snapshot(pot_id="p")["files"]
+    assert files["guide/.versions/2/body/0000.txt"] == "archived two"

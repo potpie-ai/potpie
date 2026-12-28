@@ -9,21 +9,17 @@ from typing import Any
 import click
 
 from potpie.cli.commands._common import get_store
-from potpie.cli.repo_location import resolve_repo_location
 from potpie.cli.telemetry.onboarding_events import (
     agent_skills_failure_kind,
     capture_agent_skills_install_outcome,
     capture_agent_skills_selection_outcome,
     capture_github_prompt_outcome,
     capture_github_prompt_shown,
-    capture_integration_auth_event,
-    capture_onboarding_event,
     capture_project_binding_event,
     capture_wizard_event,
     elapsed_ms,
     now_ms,
     onboarding_entrypoint,
-    sanitized_failure_kind,
 )
 from potpie.cli.ui.setup_wizard_ui import (
     SetupWizardUI,
@@ -33,6 +29,7 @@ from potpie.cli.ui.setup_wizard_ui import (
 )
 from potpie_context_engine.core.lifecycle import SetupPlan, SetupReport
 from potpie.setup.contracts import (
+    NoOpSetupObserver,
     SetupObserver,
     SetupOrchestrator,
 )
@@ -43,8 +40,10 @@ STEP_LABELS: dict[str, tuple[str, str]] = {
     "config": ("Creating config files…", "Config files ready"),
     "installer": ("Installing CLI / service…", "CLI ready"),
     "embeddings.model": (
-        "Setting up embedding model…",
-        "Embedding model ready",
+        "Setting up search model…",
+        # Neutral, because the detail says the outcome: ready on a device, or
+        # the built-in embedder with the extra to install.
+        "Search model",
     ),
     "backend.provision": ("Provisioning graph backend…", "Backend ready"),
     "pot.init": ("Initializing control plane…", "Control plane ready"),
@@ -124,34 +123,6 @@ class _CompositeSetupObserver:
                 continue
 
 
-class _WizardSetupObserver:
-    def __init__(self, wizard: SetupWizardUI) -> None:
-        self._wizard = wizard
-        self._visible_steps = {step.step_id for step in wizard.steps}
-
-    def step_started(self, *, step: str, hard: bool) -> None:
-        del hard
-        if step not in self._visible_steps:
-            return
-        try:
-            self._wizard.start_step(step)
-        except KeyError:
-            return
-
-    def step_completed(self, *, result: Any, duration_ms: int) -> None:
-        if result.step not in self._visible_steps:
-            return
-        try:
-            self._wizard.complete_step(
-                result.step,
-                status=STATE_MAP.get(result.state, "warn"),
-                detail=result.detail,
-                duration_ms=duration_ms,
-            )
-        except KeyError:
-            return
-
-
 class _PlainSetupObserver:
     def __init__(self, planned_steps: list[Any], *, agent: str) -> None:
         self._visible_steps = {step.step for step in planned_steps}
@@ -192,27 +163,41 @@ def run_setup_live(
     config_home: Path | None = None,
     pot_name: str | None = None,
     observer: SetupObserver | None = None,
+    defer_embeddings: bool = False,
 ) -> SetupReport:
-    """Run setup while the Rich checklist reflects the real active step."""
+    """Run setup behind one spinner, then print only the outcomes.
+
+    The individual steps (config, backend, control plane, daemon) are
+    diagnostics: they appear only when a hard step fails.
+    """
+    del agent, scan, use_rich, config_home, pot_name
+    from potpie.cli.ui.setup_wizard_ui import stderr_console
+
     started_ms = now_ms()
     capture_wizard_event("cli_onboarding_wizard_shown")
-    wizard = SetupWizardUI(use_rich=use_rich)
-    preview = setup.preview(plan)
-    visible_steps = [step for step in preview.steps if _visible_in_preview(step)]
-    for step in visible_steps:
-        running, done = _step_labels(step.step, agent=agent)
-        wizard.add_step(
-            step.step, running, chomp=step.step in CHOMP_STEPS, done_label=done
+    console = stderr_console()
+    console.print(f"[bold]Potpie setup[/bold] · {_display_path(repo)}")
+    if _telemetry_enabled():
+        console.print(
+            "[dim]Usage and crash reporting is on. "
+            "Turn off: potpie telemetry disable[/dim]"
         )
-
-    wizard.run_intro(repo=repo, agent=agent, scan=scan)
-    setup.set_observer(_CompositeSetupObserver(_WizardSetupObserver(wizard), observer))
-    with wizard.live():
-        report = setup.run(plan)
+    setup.set_observer(observer or NoOpSetupObserver())
+    with console.status("Setting up Potpie…"):
+        report = (
+            setup.run(plan, defer_embeddings=True)
+            if defer_embeddings
+            else setup.run(plan)
+        )
 
     failed_step_id = _first_hard_failed_step(report)
     if failed_step_id is not None:
-        wizard.print_failed(step_id=failed_step_id)
+        failed = next(step for step in report.steps if step.step == failed_step_id)
+        _running, label = _step_labels(failed_step_id, agent=plan.agent)
+        console.print(f"[red]✗ {label} failed[/red]")
+        if failed.detail:
+            console.print(f"  {failed.detail}", markup=False)
+        console.print("Run with verbose logs: potpie -v setup")
         capture_wizard_event(
             "cli_onboarding_wizard_failed_view_shown",
             duration_ms=elapsed_ms(started_ms),
@@ -220,14 +205,49 @@ def run_setup_live(
         )
         return report
 
-    _print_complete_summary(
-        wizard,
-        report,
-        config_home=config_home,
-        pot_name=pot_name,
-        started_ms=started_ms,
+    for line in _setup_outcome_lines(report, repo=repo):
+        console.print(line, markup=False)
+    capture_wizard_event(
+        "cli_onboarding_wizard_completed",
+        duration_ms=elapsed_ms(started_ms),
     )
     return report
+
+
+def _display_path(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return f"~/{resolved.relative_to(Path.home())}"
+    except ValueError:
+        return str(resolved)
+
+
+def _telemetry_enabled() -> bool:
+    from potpie.cli.telemetry import settings
+
+    try:
+        return settings.load_telemetry_status().telemetry == "enabled"
+    except Exception:  # noqa: BLE001 - a notice must not fail setup.
+        return False
+
+
+def _setup_outcome_lines(report: Any, *, repo: Path) -> list[str]:
+    """Verified outcomes only, in the user's words."""
+    steps = {step.step: step for step in report.steps}
+    lines = ["✓ Potpie is running locally"]
+    pot = report.plan.pot
+    source = steps.get("source")
+    name = repo.resolve().name
+    if source is not None and source.state == "done":
+        lines.append(f"✓ Added {name} to the {pot} pot")
+    elif source is not None and (source.metadata or {}).get("already_registered"):
+        lines.append(f"✓ {name} is in the {pot} pot")
+    elif source is not None and source.state == "failed":
+        lines.append(f"! Could not add {name} to the {pot} pot: {source.detail}")
+    skills = steps.get("skills")
+    if skills is not None and skills.state == "done":
+        lines.append(f"✓ Installed skills for {_agent_label(report.plan.agent)}")
+    return lines
 
 
 def run_setup_plain(
@@ -238,10 +258,16 @@ def run_setup_plain(
     agent: str,
     scan: bool,
     observer: SetupObserver | None = None,
+    defer_embeddings: bool = False,
 ) -> SetupReport:
     """Run setup with deterministic streaming lines for non-live terminals."""
     preview = setup.preview(plan)
-    visible_steps = [step for step in preview.steps if _visible_in_preview(step)]
+    visible_steps = [
+        step
+        for step in preview.steps
+        if _visible_in_preview(step)
+        and not (defer_embeddings and step.step == "embeddings.model")
+    ]
     click.echo("Potpie Setup", err=True)
     click.echo("Setting up local onboarding for this repo.", err=True)
     extras = f"repo={repo.resolve()} agent={agent}"
@@ -255,6 +281,8 @@ def run_setup_plain(
             observer,
         )
     )
+    if defer_embeddings:
+        return setup.run(plan, defer_embeddings=True)
     return setup.run(plan)
 
 
@@ -325,7 +353,7 @@ def _visible_in_preview(step: Any) -> bool:
 
 def _first_hard_failed_step(report: Any) -> str | None:
     for step in report.steps:
-        if step.hard and step.state == "failed":
+        if step.hard and not step.ok:
             return step.step
     return None
 
@@ -360,15 +388,6 @@ def _step_labels(step_id: str, *, agent: str) -> tuple[str, str]:
         running = f"Installing agent skills ({agent})…"
     return running, done
 
-
-# Post-setup integration picker (order used for sequential login).
-POST_SETUP_INTEGRATION_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("linear", "Linear"),
-    ("atlassian", "Atlassian"),
-)
-POST_SETUP_INTEGRATION_ORDER: tuple[str, ...] = tuple(
-    option_id for option_id, _ in POST_SETUP_INTEGRATION_OPTIONS
-)
 
 # Agent harnesses supported by ``install_agent_bundle`` (repo-local templates);
 # ``default`` is the plain AGENTS.md bundle, an alias of codex's layout.
@@ -421,12 +440,10 @@ def _agent_label(agent: str) -> str:
     return key.replace("_", " ").title()
 
 
-def _install_agents_globally_with_progress(agents: list[str]) -> list[tuple[str, Any]]:
-    from potpie.cli.ui.output import print_plain_line
-
-    results: list[tuple[str, Any]] = []
-
-    def install_agent(agent: str) -> bool:
+def _install_agents_globally_with_progress(agents: list[str]) -> list[str]:
+    """Install skills for each agent; return the agents that now have them."""
+    done: list[str] = []
+    for agent in agents:
         started_ms = now_ms()
         try:
             result = install_agents_globally([agent])
@@ -449,85 +466,27 @@ def _install_agents_globally_with_progress(agents: list[str]) -> list[tuple[str,
                 failure_kind=agent_skills_failure_kind(exc),
             )
             raise
-        results.extend(result)
-        changed = _result_changed(result)
         capture_agent_skills_install_outcome(
             agent=agent,
             entrypoint="post_setup_agent_skills",
             scope="global",
-            outcome="installed" if changed else "already_installed",
+            outcome="installed" if _result_changed(result) else "already_installed",
             duration_ms=elapsed_ms(started_ms),
         )
-        return changed
-
-    if rich_enabled(as_json=False):
-        from rich.console import Group
-        from rich.live import Live
-        from rich.text import Text
-
-        from potpie.cli.ui.brand import LOGO_STYLE, UI_MUTED_STYLE
-        from potpie.cli.ui.setup_wizard_ui import stderr_console
-
-        completed: list[tuple[str, str]] = []
-
-        def render(active_label: str | None = None, dots: str = "") -> Group:
-            lines = [Text("Potpie skills", style="bold")]
-            for label, status in completed:
-                lines.append(Text(f"  ✓ {label} ({status})", style=LOGO_STYLE))
-            if active_label:
-                lines.append(
-                    Text(
-                        f"  Installing {active_label} skills{dots}",
-                        style=UI_MUTED_STYLE,
-                    )
-                )
-            return Group(*lines)
-
-        with Live(render(), console=stderr_console(), refresh_per_second=12) as live:
-            for agent in agents:
-                label = _agent_label(agent)
-                for dots in ("   ", ".  ", ".. ", "...", " ..", "  ."):
-                    live.update(render(label, dots))
-                    time.sleep(0.06)
-                if install_agent(agent):
-                    completed.append((label, "installed"))
-                else:
-                    completed.append((label, "already installed"))
-                live.update(render())
-        return results
-
-    for agent in agents:
-        label = _agent_label(agent)
-        print_plain_line(
-            f"Installing Potpie skills for {label}...",
-            as_json=False,
-            markup=False,
-        )
-        if install_agent(agent):
-            print_plain_line(
-                f"✓ {label} (installed)",
-                as_json=False,
-                markup=False,
-            )
-        else:
-            print_plain_line(
-                f"✓ {label} (already installed)",
-                as_json=False,
-                markup=False,
-            )
-    return results
+        done.append(agent)
+    return done
 
 
 def _result_changed(result: list[tuple[str, Any]]) -> bool:
     return any(bool(getattr(item, "changed", ())) for _, item in result)
 
 
-def _format_agent_list(labels: list[str]) -> str:
+def _format_agent_list(labels: list[str], *, conjunction: str = "and") -> str:
     if len(labels) <= 1:
         return labels[0] if labels else ""
     if len(labels) == 2:
-        return f"{labels[0]} and {labels[1]}"
-    return f"{', '.join(labels[:-1])}, and {labels[-1]}"
+        return f"{labels[0]} {conjunction} {labels[1]}"
+    return f"{', '.join(labels[:-1])}, {conjunction} {labels[-1]}"
 
 
 def _agent_usage_hint(agent_ids: list[str]) -> str | None:
@@ -555,8 +514,18 @@ def _globally_installed_harnesses() -> list[str]:
     return installed
 
 
+def _skippable(exc: BaseException) -> bool:
+    """Ctrl-C, end of input, or a login command's own cancel (exit 130)."""
+    import typer
+
+    # typer.Abort is Typer's own class, not a click.Abort subclass.
+    if isinstance(exc, (KeyboardInterrupt, EOFError, click.Abort, typer.Abort)):
+        return True
+    return isinstance(exc, typer.Exit) and getattr(exc, "exit_code", None) == 130
+
+
 def _try_login(handler) -> None:
-    """Run a login handler; continue setup when the user declines or auth fails."""
+    """Run a login handler; a failed login leaves setup running."""
     import typer
 
     try:
@@ -564,63 +533,6 @@ def _try_login(handler) -> None:
     except typer.Exit as exc:
         if getattr(exc, "exit_code", None) == 130:
             raise
-        pass
-    except (KeyboardInterrupt, EOFError):
-        raise
-
-
-def _integration_label(provider: str) -> str:
-    labels = dict(POST_SETUP_INTEGRATION_OPTIONS)
-    key = provider.strip().lower()
-    return labels.get(key, key.replace("_", " ").title())
-
-
-def _integration_login_command(provider: str) -> str:
-    key = provider.strip().lower()
-    if key == "atlassian":
-        key = "jira"
-    return f"potpie {key} login"
-
-
-def _print_integration_skipped(provider: str) -> None:
-    from potpie.cli.ui.format import print_line
-
-    label = _integration_label(provider)
-    command = _integration_login_command(provider)
-    message = f"Skipped {label} — connect later with `{command}`."
-    print_line("", as_json=False, markup=False)
-    print_line(message, as_json=False, tone="skipped")
-    print_line("", as_json=False, markup=False)
-
-
-def _integration_login_aborted(exc: BaseException) -> bool:
-    if isinstance(exc, (KeyboardInterrupt, EOFError, click.Abort)):
-        return True
-    return type(exc).__name__ == "Abort"
-
-
-def _try_integration_login(provider: str) -> None:
-    """Run one post-setup integration login; Ctrl+C skips without aborting setup."""
-    from potpie.cli.auth.auth_commands import run_integration_login
-
-    import typer
-
-    started_ms = now_ms()
-    try:
-        run_integration_login(provider)
-    except typer.Exit:
-        pass
-    except BaseException as exc:
-        if not _integration_login_aborted(exc):
-            raise
-        capture_integration_auth_event(
-            "cli_onboarding_integration_auth_skipped",
-            provider=provider,
-            entrypoint="post_setup_integration_picker",
-            duration_ms=elapsed_ms(started_ms),
-            failure_kind="user_aborted",
-        )
-        _print_integration_skipped(provider)
 
 
 def _github_status() -> dict[str, Any]:
@@ -638,135 +550,279 @@ def _github_already_authenticated() -> bool:
     suffix = f" as {login}" if login else ""
     from potpie.cli.ui.output import print_plain_line
 
-    print_plain_line(
-        f"GitHub already connected{suffix}; skipping login.",
-        as_json=False,
-        markup=False,
-    )
+    print_plain_line(f"✓ GitHub connected{suffix}", as_json=False, markup=False)
     return True
 
 
-def _maybe_prompt_agent_skills(*, setup_agent: str) -> None:
-    from potpie.cli.ui.interactive_prompts import prompt_multi_checkbox
+# Signs that a coding agent is installed: an executable on PATH, or its
+# configuration directory under the harness home.
+_AGENT_MARKERS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "claude": (("claude",), (".claude",)),
+    "cursor": (("cursor", "cursor-agent"), (".cursor",)),
+    "opencode": (("opencode",), (".config/opencode",)),
+    "codex": (("codex",), (".codex",)),
+}
 
-    valid = frozenset(agent for agent in POST_SETUP_AGENT_ORDER if agent != "default")
-    default_checked = (
-        frozenset({setup_agent.strip().lower()})
-        if setup_agent.strip().lower() in valid
-        else frozenset()
+
+def installed_agents() -> list[str]:
+    """Coding agents found on this machine, in picker order."""
+    import shutil
+
+    from potpie.skills.harness_home import harness_home
+
+    home = harness_home()
+    found: list[str] = []
+    for agent in POST_SETUP_AGENT_ORDER:
+        markers = _AGENT_MARKERS.get(agent)
+        if markers is None:
+            continue
+        executables, config_dirs = markers
+        if any(shutil.which(name) for name in executables) or any(
+            (home / path).exists() for path in config_dirs
+        ):
+            found.append(agent)
+    return found
+
+
+def _ask_agents(agents: list[str]) -> list[str]:
+    """Questionary checkbox with every detected agent ticked.
+
+    ``unsafe_ask`` raises ``KeyboardInterrupt`` instead of returning ``None``,
+    so the caller decides what Ctrl-C means.
+    """
+    import sys
+
+    import questionary
+    from prompt_toolkit.output import create_output
+
+    from potpie.cli.ui.brand import LOGO_COLOR
+    from potpie.cli.ui.setup_wizard_ui import _setup_console_uses_stderr
+
+    style = questionary.Style(
+        [
+            ("qmark", f"fg:{LOGO_COLOR} bold"),
+            ("question", "bold"),
+            ("pointer", f"fg:{LOGO_COLOR} bold"),
+            ("highlighted", f"fg:{LOGO_COLOR}"),
+            ("selected", f"fg:{LOGO_COLOR}"),
+            ("instruction", "fg:#808080"),
+        ]
     )
+    return questionary.checkbox(
+        "Install Potpie skills for all projects?",
+        choices=[
+            questionary.Choice(_agent_label(agent), value=agent, checked=True)
+            for agent in agents
+        ],
+        instruction="↑/↓ Move · Space Toggle · Enter Continue",
+        qmark="?",
+        style=style,
+        # The next line names the agents that got skills; no "done (N selections)".
+        erase_when_done=True,
+        # Same stream as the rest of setup, so `potpie setup > log` still shows it.
+        output=create_output(
+            stdout=sys.stderr if _setup_console_uses_stderr() else sys.stdout
+        ),
+    ).unsafe_ask()
+
+
+def _maybe_prompt_agent_skills(*, setup_agent: str) -> list[str]:
+    """Ask which detected agents get skills; return the agents that got them."""
+    import typer
+
+    from potpie.cli.ui.output import print_plain_line
+
+    del setup_agent
     started_ms = now_ms()
-    try:
-        selected = prompt_multi_checkbox(
-            "Which agent harnesses should receive Potpie skills globally?",
-            [
-                (option_id, label)
-                for option_id, label in POST_SETUP_AGENT_OPTIONS
-                if option_id != "default"
-            ],
-            default_checked=default_checked,
-        )
-    except (KeyboardInterrupt, EOFError):
-        capture_agent_skills_selection_outcome(
-            selection_outcome="cancelled",
-            selected_agents=(),
-            duration_ms=elapsed_ms(started_ms),
-        )
-        return
+    detected = installed_agents()
+    selected: list[str] = []
+    if detected:
+        try:
+            selected = list(_ask_agents(detected) or [])
+        except (KeyboardInterrupt, EOFError):
+            capture_agent_skills_selection_outcome(
+                selection_outcome="cancelled",
+                selected_agents=(),
+                duration_ms=elapsed_ms(started_ms),
+            )
+            raise typer.Exit(code=130) from None
 
-    selected_set = frozenset(selected)
-    agents = [
-        agent
-        for agent in POST_SETUP_AGENT_ORDER
-        if agent in selected_set and agent != "default"
-    ]
-    if not agents:
-        capture_agent_skills_selection_outcome(
-            selection_outcome="skipped",
-            selected_agents=(),
-            duration_ms=elapsed_ms(started_ms),
-        )
-        return
-
+    agents = [agent for agent in detected if agent in frozenset(selected)]
     capture_agent_skills_selection_outcome(
-        selection_outcome="selected",
+        selection_outcome="selected" if agents else "skipped",
         selected_agents=tuple(agents),
         duration_ms=elapsed_ms(started_ms),
     )
-    _install_agents_globally_with_progress(agents)
+    if not agents:
+        print_plain_line(
+            # Ticking nothing leaves skills from an earlier run in place.
+            ("Skipped installing skills." if detected else "No coding agent found.")
+            + " Add skills later: "
+            "potpie skills install --agent <claude|codex|cursor|opencode>",
+            as_json=False,
+            markup=False,
+        )
+        return []
+    done = _install_agents_globally_with_progress(agents)
+    labels = [_agent_label(agent) for agent in done]
+    print_plain_line(
+        f"✓ Installed skills for {_format_agent_list(labels)}",
+        as_json=False,
+        markup=False,
+    )
+    return done
+
+
+def _maybe_prompt_github() -> None:
+    """Optional GitHub login; Ctrl-C at the question or while waiting skips it."""
+    import typer
+
+    from potpie.cli.auth.github_commands import github_login_impl
+    from potpie.cli.ui.output import print_plain_line
+
+    if _github_already_authenticated():
+        capture_github_prompt_outcome("skipped", duration_ms=0)
+        return
+    started_ms = now_ms()
+    capture_github_prompt_shown(default_answer=False)
+    try:
+        from potpie.cli.ui.setup_wizard_ui import _setup_console_uses_stderr
+
+        # Same stream as the picker, so `potpie setup > log` still shows it.
+        confirmed = typer.confirm(
+            "Connect GitHub to access private repos?",
+            default=False,
+            err=_setup_console_uses_stderr(),
+        )
+        capture_github_prompt_outcome(
+            "accepted" if confirmed else "declined",
+            duration_ms=elapsed_ms(started_ms),
+        )
+        if not confirmed:
+            print_plain_line(
+                "GitHub skipped. Connect later: potpie github login",
+                as_json=False,
+                markup=False,
+            )
+            return
+        print_plain_line("Ctrl+C skips GitHub.", as_json=False, markup=False)
+        with onboarding_entrypoint("post_setup_github_prompt"):
+            _try_login(github_login_impl)
+    except BaseException as exc:
+        if not _skippable(exc):
+            raise
+        capture_github_prompt_outcome("aborted", duration_ms=elapsed_ms(started_ms))
+        # Ctrl-C can land after the login saved credentials; say so, not "skipped".
+        if _github_already_authenticated():
+            return
+        print_plain_line(
+            "GitHub skipped. Connect later: potpie github login",
+            as_json=False,
+            markup=False,
+        )
+
+
+class BackgroundEmbeddings:
+    """Prepare the embedding model on a worker thread while the user answers.
+
+    The worker only records its result; the main thread does all printing,
+    so nothing writes to the terminal while a question is on screen.
+    """
+
+    def __init__(
+        self,
+        setup: SetupOrchestrator,
+        plan: SetupPlan,
+        *,
+        observer: SetupObserver | None = None,
+    ) -> None:
+        import threading
+
+        self.result: Any = None
+        embedder = getattr(getattr(setup, "backend", None), "embedder", None)
+        self._will_download = callable(getattr(embedder, "prepare", None))
+        setup.set_observer(observer or NoOpSetupObserver())
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(setup, plan),
+            name="potpie-embeddings",
+            daemon=True,
+        )
+
+    def _run(self, setup: SetupOrchestrator, plan: SetupPlan) -> None:
+        self.result = setup.prepare_embeddings(plan)
+
+    def start(self) -> "BackgroundEmbeddings":
+        """Start the download silently; the user hears about it only if
+        setup ends up waiting for it."""
+        import os
+
+        # Library progress bars would draw over the prompts.
+        os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+        self._thread.start()
+        return self
+
+    def finish(self) -> None:
+        """Block on a download still running once everything else is done.
+
+        Only then does a progress bar appear; a finished download says
+        nothing, and a failed one says that built-in search is in use.
+        """
+        if self._thread.is_alive():
+            from rich.progress import (
+                BarColumn,
+                Progress,
+                TextColumn,
+                TimeElapsedColumn,
+            )
+
+            from potpie.cli.ui.setup_wizard_ui import stderr_console
+
+            with Progress(
+                TextColumn("Finishing search model download (~87 MB)"),
+                BarColumn(),
+                TimeElapsedColumn(),
+                console=stderr_console(),
+                transient=True,
+            ) as progress:
+                progress.add_task("download", total=None)
+                self._thread.join()
+        result = self.result
+        if result is None or result.state == "done":
+            return
+        from potpie.cli.ui.output import print_plain_line
+
+        if self._will_download:
+            message = "! Model download failed. Using built-in search."
+        elif result.state == "failed":
+            # An explicitly requested model that cannot load says how to fix
+            # it; the automatic fallback is "skipped" and stays quiet.
+            message = f"! Search model unavailable: {result.detail}"
+        else:
+            return
+        print_plain_line(message, as_json=False, markup=False)
 
 
 def maybe_prompt_github_login(
     *,
     repo: Path | None = None,
     setup_agent: str = "claude",
-    default_pot_name: str = "foo-pot",
+    default_pot_name: str = "default",
+    embeddings: BackgroundEmbeddings | None = None,
 ) -> None:
-    """After setup: GitHub, integrations, global skills, then first pot naming."""
+    """After the setup run: coding agents, then GitHub, then the next step.
+
+    ``embeddings`` downloads while the user answers.
+    """
+    del default_pot_name
     if not is_interactive_tty():
         capture_github_prompt_outcome("skipped", duration_ms=0)
+        if embeddings is not None:
+            embeddings.start().finish()
         return
 
-    from potpie.cli.auth.github_commands import github_login_impl
-    from potpie.cli.ui.interactive_prompts import prompt_multi_checkbox
-
-    import typer
-
-    if not _github_already_authenticated():
-        prompt_started_ms = now_ms()
-        capture_github_prompt_shown(default_answer=True)
-        try:
-            confirmed = typer.confirm(
-                "Would you like to log in to GitHub now?",
-                default=True,
-            )
-        except (KeyboardInterrupt, EOFError):
-            capture_github_prompt_outcome(
-                "aborted",
-                duration_ms=elapsed_ms(prompt_started_ms),
-            )
-            confirmed = False
-        else:
-            capture_github_prompt_outcome(
-                "accepted" if confirmed else "declined",
-                duration_ms=elapsed_ms(prompt_started_ms),
-            )
-        if confirmed:
-            with onboarding_entrypoint("post_setup_github_prompt"):
-                _try_login(github_login_impl)
-    else:
-        capture_github_prompt_outcome("skipped", duration_ms=0)
-
-    capture_onboarding_event(
-        "cli_onboarding_integration_picker_shown",
-        phase="integration_auth",
-        entrypoint="post_setup_integration_picker",
-        properties={"available_provider_count": len(POST_SETUP_INTEGRATION_OPTIONS)},
-    )
-    try:
-        selected = prompt_multi_checkbox(
-            "Which integrations would you like to connect?",
-            list(POST_SETUP_INTEGRATION_OPTIONS),
-        )
-    except (KeyboardInterrupt, EOFError):
-        selected = []
-    capture_onboarding_event(
-        "cli_onboarding_integration_picker_completed",
-        phase="integration_auth",
-        entrypoint="post_setup_integration_picker",
-        properties={
-            "selected_provider_count": len(selected),
-            "selected_providers": tuple(selected),
-        },
-    )
-
-    if selected:
-        selected_set = frozenset(selected)
-        for provider in POST_SETUP_INTEGRATION_ORDER:
-            if provider not in selected_set:
-                continue
-            with onboarding_entrypoint("post_setup_integration_picker"):
-                _try_integration_login(provider)
+    if embeddings is not None:
+        embeddings.start()
 
     if repo is not None:
         capture_project_binding_event(
@@ -776,127 +832,31 @@ def maybe_prompt_github_login(
         )
         _maybe_prompt_agent_skills(setup_agent=setup_agent)
 
-    _maybe_prompt_first_pot(repo=repo, default_pot_name=default_pot_name)
+    _maybe_prompt_github()
+
+    if embeddings is not None:
+        embeddings.finish()
+
+    _print_setup_finished(repo=repo)
 
 
-def _register_repo_source(*, repo: str) -> str:
-    from potpie.cli.commands._common import get_root_runtime
-    from potpie.cli.commands.pots import register_repo_source
-
-    started_ms = now_ms()
-    capture_project_binding_event(
-        "cli_onboarding_repo_source_add_started",
-        entrypoint="post_setup_first_pot",
-        properties={"source_kind": "repo"},
-    )
-    host = get_root_runtime()
-    from potpie.cli.commands._common import get_pot_service
-
-    pots = get_pot_service(host)
-    active = pots.active_pot()
-    if active is None:
-        capture_project_binding_event(
-            "cli_onboarding_repo_source_add_completed",
-            entrypoint="post_setup_first_pot",
-            properties={"step_state": "skipped", "duration_ms": elapsed_ms(started_ms)},
-        )
-        return "skipped"
-    existing = pots.list_sources(pot_id=active.pot_id)
-    resolved = resolve_repo_location(repo)
-    if any(
-        s.kind == "repo"
-        and (
-            getattr(s, "location", None) == resolved
-            or getattr(s, "name", None) == resolved
-        )
-        for s in existing
-    ):
-        capture_project_binding_event(
-            "cli_onboarding_repo_source_add_completed",
-            entrypoint="post_setup_first_pot",
-            properties={"step_state": "skipped", "duration_ms": elapsed_ms(started_ms)},
-        )
-        return "skipped"
-    try:
-        register_repo_source(host, pot_id=active.pot_id, location=repo)
-    except Exception as exc:  # noqa: BLE001
-        capture_project_binding_event(
-            "cli_onboarding_repo_source_add_failed",
-            entrypoint="post_setup_first_pot",
-            properties={
-                "failure_kind": sanitized_failure_kind(exc),
-                "duration_ms": elapsed_ms(started_ms),
-            },
-        )
-        raise
-    capture_project_binding_event(
-        "cli_onboarding_repo_source_add_completed",
-        entrypoint="post_setup_first_pot",
-        properties={"step_state": "done", "duration_ms": elapsed_ms(started_ms)},
-    )
-    return "done"
-
-
-def _maybe_prompt_first_pot(
-    *,
-    repo: Path | None,
-    default_pot_name: str,
-) -> None:
-    from potpie.cli.ui.interactive_prompts import prompt_first_pot_name
-
-    capture_project_binding_event(
-        "cli_onboarding_first_pot_prompt_shown",
-        entrypoint="post_setup_first_pot",
-        properties={"repo_provided": repo is not None},
-    )
-    try:
-        name = prompt_first_pot_name(default=default_pot_name).strip()
-    except (KeyboardInterrupt, EOFError):
-        capture_project_binding_event(
-            "cli_onboarding_project_binding_incomplete",
-            entrypoint="post_setup_first_pot",
-            properties={"missing_piece": "first_pot"},
-        )
-        return
-    if not name:
-        name = default_pot_name
-
-    repo_str = str(repo.resolve()) if repo is not None else None
-    name_source = "default" if name == default_pot_name else "custom"
-    from potpie.cli.commands._common import get_pot_service
-
-    pot = get_pot_service().create_pot(name=name, use=True)
-    capture_project_binding_event(
-        "cli_onboarding_first_pot_created",
-        entrypoint="post_setup_first_pot",
-        properties={"pot_name_source": name_source, "repo_provided": repo is not None},
-    )
-    source_state = "missing"
-    if repo_str:
-        source_state = _register_repo_source(repo=repo_str)
-    capture_project_binding_event(
-        "cli_onboarding_project_binding_completed",
-        entrypoint="post_setup_first_pot",
-        properties={"source_state": source_state},
-    )
-
-    agent_hint = _agent_usage_hint(_globally_installed_harnesses())
-    if rich_enabled(as_json=False):
-        from potpie.cli.ui.potpie_logo_anim import play_setup_finish
-        from potpie.cli.ui.setup_wizard_ui import stderr_console
-
-        play_setup_finish(
-            stderr_console(),
-            pot_name=pot.name,
-            agent_hint=agent_hint,
-        )
-        return
-
+def _print_setup_finished(*, repo: Path | None) -> None:
     from potpie.cli.ui.output import print_plain_line
 
-    print_plain_line(f"✓ Pot {pot.name} is ready.", as_json=False, markup=False)
-    if agent_hint:
-        print_plain_line(agent_hint, as_json=False, markup=False)
+    agents = _globally_installed_harnesses()
+    print_plain_line("", as_json=False, markup=False)
+    if not agents:
+        print_plain_line("Check your setup: potpie status", as_json=False, markup=False)
+        return
+    labels = _format_agent_list(
+        [_agent_label(agent) for agent in agents], conjunction="or"
+    )
+    where = f" in {repo.resolve().name}" if repo is not None else ""
+    for line in (
+        f"Open {labels}{where} and ask:",
+        "“Use Potpie to build a baseline for this repository.”",
+    ):
+        print_plain_line(line, as_json=False, markup=False)
 
 
 __all__ = [
@@ -909,10 +869,10 @@ __all__ = [
     "run_setup_plain",
     "render_setup_report",
     "maybe_prompt_github_login",
+    "BackgroundEmbeddings",
+    "installed_agents",
     "install_agents_globally",
     "install_agents_to_repo",
-    "POST_SETUP_INTEGRATION_OPTIONS",
-    "POST_SETUP_INTEGRATION_ORDER",
     "POST_SETUP_AGENT_OPTIONS",
     "POST_SETUP_AGENT_ORDER",
 ]

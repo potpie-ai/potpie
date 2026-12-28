@@ -7,13 +7,15 @@ import json
 import os
 import socket
 import stat
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping, cast
 
-from potpie.runtime.protocol import PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION
-from potpie.runtime.transport import RuntimeEndpoint
+from potpie.runtime.protocol_version import (
+    PROTOCOL_MAX_VERSION,
+    PROTOCOL_MIN_VERSION,
+)
+from potpie.runtime.runtime_endpoint import RuntimeEndpoint
 
 
 DISCOVERY_SCHEMA_VERSION = 1
@@ -94,8 +96,13 @@ def pid_path(home: Path) -> Path:
     return Path(home) / PID_FILENAME
 
 
-def select_runtime_endpoint(home: Path, *, instance_id: str) -> RuntimeEndpoint:
-    """Prefer a private UDS and use authenticated loopback TCP as fallback."""
+def select_runtime_endpoint(home: Path, *, instance_id: str) -> RuntimeEndpoint | None:
+    """Prefer a private UDS; ``None`` falls back to authenticated loopback TCP.
+
+    The TCP port is not chosen here: a port probed free and then released can be
+    taken before the daemon binds it. The daemon binds port ``0`` itself and
+    publishes the port the OS gave it in its discovery record.
+    """
 
     home = Path(home).resolve()
     if os.name == "posix" and hasattr(socket, "AF_UNIX"):
@@ -105,11 +112,7 @@ def select_runtime_endpoint(home: Path, *, instance_id: str) -> RuntimeEndpoint:
             return RuntimeEndpoint(kind="uds", address=str(socket_path))
         except (OSError, RuntimeError, ValueError):
             pass
-    return RuntimeEndpoint(
-        kind="tcp",
-        address="127.0.0.1",
-        port=_available_loopback_port(),
-    )
+    return None
 
 
 def write_daemon_credential(home: Path, bearer_token: str) -> Path:
@@ -224,7 +227,9 @@ def remove_daemon_runtime_records(
             path.unlink()
         except FileNotFoundError:
             pass
-    if endpoint_path is not None:
+    # Only a socket: a failed boot publishes discovery before it binds, so the
+    # path may still be a regular file the boot refused to replace.
+    if endpoint_path is not None and endpoint_path.is_socket():
         try:
             endpoint_path.unlink()
         except FileNotFoundError:
@@ -278,16 +283,12 @@ def _uds_path(home: Path, *, instance_id: str) -> Path:
     candidate = home / "daemon.sock"
     if len(os.fsencode(candidate)) <= _CONSERVATIVE_UDS_PATH_LIMIT:
         return candidate
+    import tempfile
+
     uid = os.getuid() if hasattr(os, "getuid") else 0
     private_tmp = Path(tempfile.gettempdir()) / f"potpie-runtime-{uid}"
     digest = hashlib.sha256(str(home).encode()).hexdigest()[:16]
     return private_tmp / f"{digest}-{instance_id[:8]}.sock"
-
-
-def _available_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _prepare_private_directory(path: Path) -> None:
@@ -302,6 +303,8 @@ def _prepare_private_directory(path: Path) -> None:
 
 
 def _atomic_private_write(path: Path, data: str) -> None:
+    import tempfile
+
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         dir=path.parent,

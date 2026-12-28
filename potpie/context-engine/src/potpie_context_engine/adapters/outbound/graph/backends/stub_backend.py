@@ -6,7 +6,7 @@ returns the structured not-implemented contract instead of crashing on an
 unknown name. This backend composes the six fail-closed capability stubs and a
 ``provision`` that raises ``CapabilityNotImplemented`` — the profile owner swaps
 in a real backend behind the same ``GraphBackend`` interface (see the embedded /
-neo4j backends for the shape).
+falkordb backends for the shape).
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ class StubGraphBackend:
     @property
     def enabled(self) -> bool:
         # Not provisioned — nothing to enable yet. (Not part of the Protocol;
-        # mirrors Neo4jGraphBackend.enabled for callers that probe it.)
+        # mirrors FalkorDBGraphBackend.enabled for callers that probe it.)
         return False
 
     @property

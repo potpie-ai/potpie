@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import uuid
 
 import pytest
@@ -23,7 +22,7 @@ from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend imp
 from potpie_context_engine.application.services.graph_service import DefaultGraphService
 
 
-@pytest.fixture(params=("in_memory", "embedded", "falkordb_lite", "neo4j"))
+@pytest.fixture(params=("in_memory", "embedded", "falkordb_lite"))
 def answers(request, tmp_path, monkeypatch):
     profile = request.param
     pot_id = "w7-w8-" + uuid.uuid4().hex
@@ -34,19 +33,6 @@ def answers(request, tmp_path, monkeypatch):
     )
     if profile == "falkordb_lite":
         pytest.importorskip("redislite.falkordb_client")
-    if profile == "neo4j":
-        endpoint = os.environ.get("PROTOCOL_TEST_NEO4J_URI")
-        if not endpoint:
-            pytest.skip("PROTOCOL_TEST_NEO4J_URI must name an isolated test server")
-        monkeypatch.setenv("CONTEXT_ENGINE_NEO4J_URI", endpoint)
-        monkeypatch.setenv(
-            "CONTEXT_ENGINE_NEO4J_USERNAME",
-            os.environ.get("PROTOCOL_TEST_NEO4J_USERNAME", "neo4j"),
-        )
-        monkeypatch.setenv(
-            "CONTEXT_ENGINE_NEO4J_PASSWORD",
-            os.environ.get("PROTOCOL_TEST_NEO4J_PASSWORD", "test"),
-        )
     backend = (
         EmbeddedGraphBackend(home=tmp_path / "embedded")
         if profile == "embedded"
@@ -55,8 +41,6 @@ def answers(request, tmp_path, monkeypatch):
     try:
         yield pot_id, DefaultGraphService(backend=backend)
     finally:
-        if profile == "neo4j":
-            assert backend.mutation.reset_pot(pot_id)["ok"]
         if profile == "falkordb_lite":
             from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
                 shutdown_embedded_servers,

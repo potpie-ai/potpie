@@ -9,7 +9,7 @@ It runs on two paths:
 
 * Reconciliation plan enrichment (``potpie_context_engine.core.canonical_label_inference``) — runs
   before structural writes so the validator sees canonical labels.
-* Neo4j classifier pass over the canonical graph —
+* Classifier pass over the canonical graph —
   runs after episodic extraction so flexible LLM output is pinned to the
   ontology.
 

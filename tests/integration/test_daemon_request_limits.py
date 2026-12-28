@@ -27,6 +27,7 @@ from potpie.runtime import (
     OperationCoordinator,
     PROTOCOL_VERSION,
     RuntimeEndpoint,
+    RuntimeOwnershipLock,
     generate_bearer_token,
 )
 from potpie.runtime.endpoint import DEFAULT_MAX_REQUEST_BYTES
@@ -60,7 +61,7 @@ async def _runtime(tmp_path: Path, **options):
         endpoint=endpoint,
         bearer_token=token,
         operation_handler=_Echo(),
-        ownership_lock_path=tmp_path / "runtime.lock",
+        ownership=RuntimeOwnershipLock(tmp_path / "runtime.lock"),
         instance_id="instance-1",
         coordinator=OperationCoordinator(),
         **options,

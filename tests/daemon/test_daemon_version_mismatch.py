@@ -14,6 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from potpie.cli.commands import _common, graph
+from potpie.daemon.lifecycle import Daemon
 from potpie.runtime import DaemonEngineClient, ProtocolError, RuntimeEndpoint
 from potpie_context_engine import Failure
 from tests.graph_cli_support import _Graph, _Host
@@ -48,6 +49,9 @@ def test_a_catalog_mismatch_names_the_restart_and_the_old_process(monkeypatch):
         )
 
     monkeypatch.setattr(DaemonEngineClient, "handshake", refused)
+    # The running daemon is not older than this CLI, so it is left alone.
+    left_alone = {"up": True, "ready": False, "compatible": False, "action": "none"}
+    monkeypatch.setattr(Daemon, "ensure_running", lambda self, **_kw: left_alone)
     _common.set_runtime(_Host(_Graph()))
     _common.set_json(True)
     try:

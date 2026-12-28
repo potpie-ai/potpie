@@ -7,6 +7,7 @@ it once, from one load of its state.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -98,3 +99,39 @@ def test_the_root_pot_service_serves_the_same_index(tmp_path) -> None:
     pots.add_source(pot_id=pot.pot_id, kind="repo", location="github.com/acme/shop")
 
     assert PotResourceService(pots).list_repo_sources() == pots.list_repo_sources()
+
+
+def test_a_source_added_by_pot_name_is_filed_under_the_pot_id(tmp_path) -> None:
+    pots = _service(tmp_path)
+    shop = pots.create_pot(name="shop", use=True)
+
+    source = pots.add_source(pot_id="shop", kind="repo", location="/srv/acme/shop")
+
+    assert [row.pot_id for row in pots.list_repo_sources()] == [shop.pot_id]
+    assert [s.source_id for s in pots.list_sources(pot_id=shop.pot_id)] == [
+        source.source_id
+    ]
+    assert pots.list_sources(pot_id="shop") == pots.list_sources(pot_id=shop.pot_id)
+    pots.remove_source(pot_id="shop", source_id=source.source_id)
+    assert pots.list_repo_sources() == []
+
+
+def test_a_new_pot_never_claims_a_source_an_older_version_filed_under_its_name(
+    tmp_path,
+) -> None:
+    # An older version filed the source under "shop", then that pot was
+    # renamed and a new pot took the name: nothing says who owns the row.
+    pots = _service(tmp_path)
+    old = pots.create_pot(name="shop", use=True)
+    state = pots.store._load()
+    state.setdefault("sources", {})["shop"] = [
+        {"source_id": "src_old", "kind": "repo", "name": "/srv/x", "location": "/srv/x"}
+    ]
+    pots.store._path.write_text(json.dumps(state), encoding="utf-8")
+    pots.rename_pot(ref=old.pot_id, new_name="store")
+    new = pots.create_pot(name="shop", use=True)
+
+    assert pots.list_sources(pot_id=new.pot_id) == []
+    assert pots.list_repo_sources() == []
+    pots.remove_source(pot_id=new.pot_id, source_id="src_old")
+    assert pots.store._load()["sources"]["shop"][0]["source_id"] == "src_old"

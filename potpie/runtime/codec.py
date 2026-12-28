@@ -495,6 +495,21 @@ def decode_response(
     )
 
 
+def response_from_document(
+    document: object, *, request: ProtocolRequest
+) -> ProtocolResponse:
+    """The typed response in a parsed response body, as a transport returns it.
+
+    A body that is not this protocol's response to ``request`` was still
+    produced after the request left, so it is a dispatched transport failure
+    carrying the decoder's code.
+    """
+    decoded = decode_response(document, request=request)
+    if isinstance(decoded, Failure):
+        raise TransportFailure(code=decoded.error.code, dispatched=True)
+    return decoded.value
+
+
 def _decode_result(
     value: object, request: ProtocolRequest
 ) -> Success[object] | Failure[ProtocolError]:
@@ -893,4 +908,5 @@ __all__ = [
     "decode_response",
     "encode_request",
     "encode_response",
+    "response_from_document",
 ]

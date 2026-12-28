@@ -31,7 +31,7 @@ from tests.protocol_fixture import (
     read as fixture_read,
 )
 
-PROFILES = ("in_memory", "embedded", "falkordb_lite", "falkordb", "neo4j")
+PROFILES = ("in_memory", "embedded", "falkordb_lite", "falkordb")
 POT = "protocol-test-" + uuid.uuid4().hex
 
 
@@ -48,13 +48,13 @@ def backend_factory(request, tmp_path, monkeypatch):
 
     backend = factory()
     # These two fixed pots exist only on the explicitly selected test server.
-    if profile in ("neo4j", "falkordb"):
+    if profile == "falkordb":
         for pot in (POT, "other-pot"):
             assert backend.mutation.reset_pot(pot)["ok"]
     try:
         yield profile, factory, backend
     finally:
-        if profile in ("neo4j", "falkordb"):
+        if profile == "falkordb":
             for pot in (POT, "other-pot"):
                 assert backend.mutation.reset_pot(pot)["ok"]
         if profile == "falkordb_lite":

@@ -151,9 +151,10 @@ def test_pots_api_includes_counts_for_selector() -> None:
         def __init__(self):
             self.p1 = Pot("p1", "empty", True)
             self.p2 = Pot("p2", "review")
+            self.p3 = Pot("p3", "unavailable")
 
         def list_pots(self):
-            return [self.p1, self.p2]
+            return [self.p1, self.p2, self.p3]
 
         def active_pot(self):
             return self.p1
@@ -167,6 +168,8 @@ def test_pots_api_includes_counts_for_selector() -> None:
 
     class Graph:
         def data_plane_status(self, pot_id):
+            if pot_id == "p3":
+                raise RuntimeError("graph counts unavailable")
             return Status(
                 {"claims": 82, "entities": 46} if pot_id == "p2" else {"claims": 0}
             )
@@ -180,6 +183,9 @@ def test_pots_api_includes_counts_for_selector() -> None:
     assert body["pots"][0]["counts"]["claims"] == 0
     assert body["pots"][1]["source_count"] == 1
     assert body["pots"][1]["counts"] == {"claims": 82, "entities": 46}
+    assert body["pots"][2]["id"] == "p3"
+    assert "claims" not in body["pots"][2].get("counts", {})
+    assert body["counts_complete"] is False
 
 
 def test_ui_session_beacon_records_usage_without_sensitive_payload(
@@ -276,3 +282,28 @@ def test_ui_session_beacon_succeeds_when_analytics_is_noop() -> None:
     response = client.post("/ui/api/telemetry/session")
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+
+
+async def test_local_explorer_expands_a_node_past_the_agent_default_limit() -> None:
+    """A neighborhood cut at 50 edges drops neighbors the kept edges point at."""
+    from potpie.daemon.http.ui.source import LocalExplorerSource
+    from potpie_context_engine import Success
+
+    sent: list[Any] = []
+
+    class _Client:
+        async def neighborhood(self, request: Any) -> Any:
+            sent.append(request)
+            return Success(GraphSlice(pot_id="p", nodes=(), edges=(), truncated=False))
+
+    source = LocalExplorerSource(
+        pots=object(),
+        graph=object(),
+        backend=object(),
+        engine_client=lambda _: _Client(),
+    )
+    await source.neighborhood("p", key="repo:x", depth=1)
+
+    assert sent[0].entity_key == "repo:x"
+    # Above FalkorDB's 4000-edge cap; the in-memory backends have none.
+    assert sent[0].limit > 4000

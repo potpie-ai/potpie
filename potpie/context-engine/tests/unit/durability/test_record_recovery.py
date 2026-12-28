@@ -39,9 +39,10 @@ def test_record_retry_recovers_original_preparation_and_execution(
         raise OSError("lost persistence acknowledgement")
 
     monkeypatch.setattr(EmbeddedGraphBackend, "_persist", fail_once)
-    failed = runtime.record(request)
-    assert not failed.accepted
-    prepared = plans.get(pot_id="p", plan_id=failed.metadata["plan_id"])
+    first = runtime.record(request)
+    # A write that landed before the error is reported as recorded.
+    assert first.accepted is persisted
+    prepared = plans.get(pot_id="p", plan_id=first.metadata["plan_id"])
     assert prepared.prepared is not None
 
     # Reopen both stores so a cached result cannot hide a durability failure.

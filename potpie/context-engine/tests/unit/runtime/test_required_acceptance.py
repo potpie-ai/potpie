@@ -61,22 +61,20 @@ def _run(tmp_path: Path, files: dict[str, str], tier: str | None):
 def test_tiers_partition_tests_and_keep_unlisted_restart_tests(
     tmp_path, tier, selected
 ):
-    result = _run(
-        tmp_path,
-        {
-            "test_general.py": "def test_general(): pass\n",
-            "test_optional_dependency.py": (
-                "import pytest\n"
-                "pytest.skip('optional dependency unavailable', allow_module_level=True)\n"
-            ),
-            "conformance/test_graph_journal.py": (
-                "def test_graph(): pass\n"
-                "def test_embedded_restart_and_failure_before_publication(): pass\n"
-            ),
-            "conformance/test_journal_crash.py": "def test_serial(): pass\n",
-        },
-        tier,
-    )
+    files = {
+        "test_general.py": "def test_general(): pass\n",
+        "conformance/test_graph_journal.py": (
+            "def test_graph(): pass\n"
+            "def test_embedded_restart_and_failure_before_publication(): pass\n"
+        ),
+        "conformance/test_journal_crash.py": "def test_serial(): pass\n",
+    }
+    if tier != "general":
+        files["test_optional_dependency.py"] = (
+            "import pytest\n"
+            "pytest.skip('optional dependency unavailable', allow_module_level=True)\n"
+        )
+    result = _run(tmp_path, files, tier)
     assert result.returncode == 0, result.stdout + result.stderr
     executed = {
         line.split("::")[-1].split()[0]
@@ -87,19 +85,63 @@ def test_tiers_partition_tests_and_keep_unlisted_restart_tests(
 
 
 @pytest.mark.parametrize(
-    ("tier", "file", "exit_code"),
+    ("tier", "file", "case", "exit_code"),
     [
-        ("general", "test_optional.py", 0),
-        ("graph", "conformance/test_graph_reliability.py", 1),
-        ("restart", "conformance/test_journal_crash.py", 1),
-        (None, "test_windows_selection.py", 1),
+        ("general", "test_graph_backend_conformance.py", "ladybug", 0),
+        ("general", "test_graph_backend_conformance.py", "falkordb", 1),
+        ("general", "test_protocol_backends.py", "in_memory", 1),
+        ("general", "test_optional.py", "ladybug", 1),
+        ("graph", "conformance/test_graph_reliability.py", "ladybug", 1),
+        ("restart", "conformance/test_journal_crash.py", "ladybug", 1),
+        (None, "test_windows_selection.py", "ladybug", 1),
     ],
 )
-def test_only_general_tier_allows_skips(tmp_path, tier, file, exit_code):
+def test_only_listed_general_skips_pass_the_gate(tmp_path, tier, file, case, exit_code):
     result = _run(
         tmp_path,
-        {file: "import pytest\ndef test_scenario(): pytest.skip('unavailable')\n"},
+        {
+            file: (
+                "import pytest\n"
+                f"@pytest.mark.parametrize('profile', [{case!r}])\n"
+                "def test_scenario(profile):\n"
+                "    pytest.skip('unavailable')\n"
+            )
+        },
         tier,
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
     assert ("Required acceptance scenarios skipped" in result.stdout) == bool(exit_code)
+
+
+@pytest.mark.parametrize(
+    ("file", "exit_code"),
+    [("test_ladybug_roundtrip.py", 0), ("test_falkordb_roundtrip.py", 1)],
+)
+def test_only_the_ladybug_module_may_skip_whole_in_general(tmp_path, file, exit_code):
+    result = _run(
+        tmp_path,
+        {
+            f"integration/{file}": (
+                "import pytest\n"
+                "pytest.importorskip('module_that_is_not_installed')\n"
+                "def test_roundtrip(): pass\n"
+            ),
+            "test_general.py": "def test_general(): pass\n",
+        },
+        "general",
+    )
+    assert result.returncode == exit_code, result.stdout + result.stderr
+
+
+def test_a_single_ladybug_roundtrip_skip_still_fails_general(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "integration/test_ladybug_roundtrip.py": (
+                "import pytest\ndef test_roundtrip():\n    pytest.skip('unavailable')\n"
+            ),
+            "test_general.py": "def test_general(): pass\n",
+        },
+        "general",
+    )
+    assert result.returncode == 1, result.stdout + result.stderr

@@ -16,7 +16,6 @@ Profiles (``profile`` property) select the concrete backend:
     ladybug     embedded local default on Windows
     embedded    JSON-persisted local fallback
     falkordb    external FalkorDB profile
-    neo4j       shape-first production target (delegates to existing Neo4j code)
     hosted      managed profile (TODO)
 
 Adding a backend means implementing these six ports behind a new profile —
@@ -78,7 +77,7 @@ class GraphBackend(Protocol):
 
     The bundle composes the six capability ports. Application services depend
     on this — never on a concrete store — so swapping ``in_memory`` for
-    ``neo4j`` is a wiring change, not a service rewrite.
+    ``falkordb`` is a wiring change, not a service rewrite.
     """
 
     @property

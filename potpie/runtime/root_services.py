@@ -73,8 +73,17 @@ class PotResourceService:
     def source_status(self, *, pot_id: str, source_id: str):
         return self._backend.source_status(pot_id=pot_id, source_id=source_id)
 
-    def remove_source(self, *, pot_id: str, source_id: str) -> None:
-        self._backend.remove_source(pot_id=pot_id, source_id=source_id)
+    def remove_source(self, *, pot_id: str, source_id: str) -> bool:
+        return self._backend.remove_source(pot_id=pot_id, source_id=source_id)
+
+    def pot_settings(self, *, pot_id: str) -> dict[str, str]:
+        return self._backend.pot_settings(pot_id=pot_id)
+
+    def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
+        self._backend.set_pot_setting(pot_id=pot_id, key=key, value=value)
+
+    def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
+        return self._backend.unset_pot_setting(pot_id=pot_id, key=key)
 
     def repo_default(self, *, repo: str):
         return self._backend.repo_default(repo=repo)
