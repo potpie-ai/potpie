@@ -132,7 +132,7 @@ def test_offline_follower_resumes_each_provider_from_its_own_journal(
     callbacks, tmp_path
 ):
     from contextlib import closing
-    from potpie.runtime.ledger_follow import journal_cursor, open_journal, publish_page
+    from tests.support.ledger_follow import journal_cursor, open_journal, publish_page
 
     post, records = callbacks
     identifiers = [str(uuid4()) for _ in range(2)]

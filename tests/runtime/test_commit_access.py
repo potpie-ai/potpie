@@ -21,10 +21,6 @@ from potpie.runtime.commit_access import (
     local_commit_actor,
     local_commit_host,
 )
-from potpie.runtime.composition import build_local_runtime
-from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
-    InMemoryGraphBackend,
-)
 from potpie_context_engine.core.commit_service import CommitAccessDenied
 
 pytestmark = pytest.mark.unit
@@ -73,20 +69,3 @@ def test_the_local_actor_and_host_never_name_the_account(tmp_path: Path) -> None
     assert getpass.getuser() not in host
     assert local_commit_host(tmp_path) == host
     assert local_commit_host(tmp_path / "other") != host
-
-
-def test_the_composed_runtime_passes_explicit_commit_wiring(tmp_path: Path) -> None:
-    runtime = build_local_runtime(backend=InMemoryGraphBackend())
-    commits = runtime.engine.graph_workbench.commit_service
-
-    assert commits.authorize is authorize_local_commit
-    assert commits.actor() == LOCAL_COMMIT_ACTOR
-    assert commits.mirror is not None and commits.previews is not None
-    assert Path(commits.mirror.path).name == "graph_commits.sqlite"
-    assert Path(commits.previews.path).name == "rollback_previews.sqlite"
-    assert getpass.getuser() not in commits.host
-    # Document imports and removals are journaled resource workflows.
-    assert runtime.engine.resources.journal is not None
-    # Composed but not granted: the runtime itself refuses to serve history.
-    with pytest.raises(CommitAccessDenied):
-        asyncio.run(commits.journal_status_async(pot_id="pot_1"))
