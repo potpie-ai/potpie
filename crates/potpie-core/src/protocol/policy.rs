@@ -47,6 +47,7 @@ pub struct ProtocolRange {
 }
 
 impl ProtocolRange {
+    /// Accepts positive bounds with the minimum no greater than the maximum.
     pub const fn new(min: i64, max: i64) -> Option<Self> {
         if min >= 1 && min <= max {
             Some(Self { min, max })
@@ -55,18 +56,22 @@ impl ProtocolRange {
         }
     }
 
+    /// Oldest supported version.
     pub const fn min(self) -> i64 {
         self.min
     }
 
+    /// Newest supported version.
     pub const fn max(self) -> i64 {
         self.max
     }
 
+    /// Checks both inclusive bounds.
     pub const fn contains(self, version: i64) -> bool {
         self.min <= version && version <= self.max
     }
 
+    /// Returns whether the peers share at least one version.
     pub const fn overlaps(self, other: Self) -> bool {
         self.min <= other.max && other.min <= self.max
     }

@@ -19,10 +19,15 @@ const MAX_SCANNED: usize = 10_000;
 
 /// The journal and the live records of one pot, inside one transaction.
 pub trait JournalView: GraphView {
+    /// Reads the current journal state in this transaction.
     fn journal(&mut self) -> Result<JournalState, Self::Error>;
+    /// Looks up a commit header by sequence number.
     fn header(&mut self, sequence: u64) -> Result<Option<CommitHeader>, Self::Error>;
+    /// Reads the recorded changes for one commit.
     fn delta(&mut self, sequence: u64) -> Result<Option<Delta>, Self::Error>;
+    /// Finds an existing restore preview by ID.
     fn preview(&mut self, preview_id: &str) -> Result<Option<RestorePreview>, Self::Error>;
+    /// Persists the preview for later validation or replay.
     fn put_preview(&mut self, preview: &RestorePreview) -> Result<(), Self::Error>;
     /// Writes `delta` as the next commit.
     fn commit(
@@ -42,6 +47,7 @@ pub trait JournalView: GraphView {
     }
 }
 
+/// Parses the numeric suffix after the last hyphen.
 pub fn commit_sequence(commit_id: &str) -> Option<u64> {
     commit_id.rsplit('-').next()?.parse().ok()
 }
@@ -49,19 +55,28 @@ pub fn commit_sequence(commit_id: &str) -> Option<u64> {
 /// A request for a restore preview.
 #[derive(Debug, Clone)]
 pub struct RestoreRequest<'a> {
+    /// Identifier to assign to this preview.
     pub preview_id: String,
+    /// Commit to undo or return to.
     pub target_commit_id: &'a str,
+    /// Head the caller expects to be current.
     pub expected_head: &'a str,
+    /// Whether to undo one change or later history.
     pub mode: RestoreMode,
+    /// Principal who may apply this preview.
     pub actor: &'a str,
+    /// Host to which the preview is bound.
     pub host: &'a str,
+    /// Reference time for expiry.
     pub now: UtcMicros,
 }
 
 /// A restore that was applied.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppliedRestore {
+    /// Commit that represents the restore.
     pub commit: CommitHeader,
+    /// Whether a previous application already produced this commit.
     pub replayed: bool,
     /// The claims that it changed. A replay changes none.
     pub claims: Vec<Change<ClaimRow>>,
@@ -240,9 +255,13 @@ pub fn still_holds(sequence: u64, later: &[CommitHeader]) -> bool {
 pub struct CommitFilter<'a> {
     /// Only commits before this sequence.
     pub before: Option<u64>,
+    /// Restrict to changes by this principal.
     pub actor: Option<&'a str>,
+    /// Restrict to changes with this origin.
     pub origin: Option<&'a str>,
+    /// Restrict to changes affecting this entity or claim key.
     pub logical_key: Option<&'a str>,
+    /// Maximum headers to return.
     pub limit: usize,
 }
 
@@ -264,6 +283,7 @@ impl CommitFilter<'_> {
 /// Commits, newest first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CommitPage {
+    /// Matching headers in descending sequence order.
     pub commits: Vec<CommitHeader>,
     /// Where the next page starts, if there may be one (JRN-8).
     pub next_before: Option<u64>,

@@ -47,6 +47,7 @@ impl CodeScope {
         true
     }
 
+    /// Checks whether the scope accepts this kind of selector.
     pub fn takes(kind: &str) -> bool {
         matches!(
             kind,
@@ -134,6 +135,7 @@ impl CodeScope {
         }
     }
 
+    /// Returns true when the caller supplied no scope constraints.
     pub fn is_empty(&self) -> bool {
         !self.names_place()
             && [

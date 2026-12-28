@@ -13,33 +13,51 @@ use serde::{Deserialize, Serialize};
 use crate::claims::UtcMicros;
 use crate::ontology::EvidenceStrength;
 
+/// Minimum multiplier that age can apply to evidence strength.
 pub const RECENCY_STRENGTH_FLOOR: f64 = 0.85;
+/// Multiplier applied to an invalidated result.
 pub const INVALIDATED_SCORE_FACTOR: f64 = 0.5;
+/// Clock skew tolerated for future dates in microseconds.
 pub const FUTURE_SKEW_MICROS: i64 = 300 * UtcMicros::MICROS_PER_SEC;
+/// Default recency half-life in seconds.
 pub const DEFAULT_HALF_LIFE_SECS: f64 = 30.0 * 86_400.0;
+/// Shortest freshness half-life in seconds.
 pub const MIN_FRESH_HALF_LIFE_SECS: f64 = 86_400.0;
+/// Weight for recency in fresh context without a query.
 pub const FRESH_RECENCY_WEIGHT: f64 = 1.0;
+/// Weight for recency in fresh query results.
 pub const FRESH_QUERY_RECENCY_WEIGHT: f64 = 0.3;
+/// Rank offset for reciprocal rank fusion.
 pub const RRF_K: usize = 60;
 
+/// How age influences the requested order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FreshnessPreference {
+    /// Prioritize recent information.
     Fresh,
+    /// Use the ordinary age weighting.
     Balanced,
+    /// Request historical context.
     Historical,
 }
 
+/// How much of the requested evidence was available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageStatus {
+    /// All requested evidence was available.
     Complete,
+    /// Some evidence was available.
     Partial,
+    /// Only a small part was available.
     Sparse,
+    /// No evidence was available.
     Empty,
 }
 
 impl CoverageStatus {
+    /// Converts coverage into a ranking factor.
     pub const fn score(self) -> f64 {
         match self {
             Self::Complete => 1.0,
@@ -50,17 +68,25 @@ impl CoverageStatus {
     }
 }
 
+/// Coefficients for the factors in a candidate's score.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RankingWeights {
+    /// Weight of similarity to the query.
     pub semantic_similarity: f64,
+    /// Weight of evidence strength.
     pub strength: f64,
+    /// Weight of agreement with the requested scope.
     pub scope_overlap: f64,
+    /// Weight of supporting observations.
     pub corroboration: f64,
+    /// Weight of evidence coverage.
     pub coverage_quality: f64,
+    /// Weight of age.
     pub recency: f64,
 }
 
 impl RankingWeights {
+    /// Baseline for context without query text.
     pub const STANDING: Self = Self {
         semantic_similarity: 1.3,
         strength: 1.2,
@@ -70,6 +96,7 @@ impl RankingWeights {
         recency: 0.0,
     };
 
+    /// Baseline for a nonblank query.
     pub const QUERY: Self = Self {
         semantic_similarity: 2.5,
         strength: 0.6,
@@ -79,6 +106,7 @@ impl RankingWeights {
         recency: 0.0,
     };
 
+    /// Selects weights for query presence and freshness preference.
     pub const fn for_context(has_query: bool, freshness: FreshnessPreference) -> Self {
         let mut w = if has_query {
             Self::QUERY
@@ -96,49 +124,78 @@ impl RankingWeights {
     }
 }
 
+/// Inputs shared by one ranking pass.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskContext {
+    /// Pot supplying the candidates.
     pub pot_id: String,
+    /// How to weigh age for this task.
     pub freshness_preference: FreshnessPreference,
+    /// Reference instant for age calculations.
     pub now: UtcMicros,
+    /// Optional search text.
     pub query: Option<String>,
 }
 
 impl TaskContext {
+    /// Returns whether the query contains non-whitespace text.
     pub fn is_querying(&self) -> bool {
         self.query.as_deref().is_some_and(|q| !q.trim().is_empty())
     }
 }
 
+/// One result and its scoring inputs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate<T> {
+    /// Stable identity for ordering equal results.
     pub candidate_key: String,
+    /// Value returned to the caller.
     pub payload: T,
+    /// Evidence tier of the assertion.
     pub strength: Option<EvidenceStrength>,
+    /// Start of the assertion's validity.
     pub valid_at: Option<UtcMicros>,
+    /// Number of supporting observations.
     pub corroboration_count: u32,
+    /// Degree of agreement with the requested scope.
     pub scope_overlap: Option<f64>,
+    /// Similarity to the query, if measured.
     pub semantic_similarity: Option<f64>,
+    /// Availability of supporting material.
     pub coverage_status: Option<CoverageStatus>,
+    /// Certainty of the assertion.
     pub confidence: Option<f64>,
+    /// Time the assertion ceased to hold, if any.
     pub invalid_at: Option<UtcMicros>,
 }
 
+/// Factors used to explain the final score.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
+    /// Evidence adjusted for confidence and age.
     pub strength: f64,
+    /// Age factor at the reference instant.
     pub recency: f64,
+    /// Agreement with the task scope.
     pub scope_overlap: f64,
+    /// Support from repeated observations.
     pub corroboration: f64,
+    /// Similarity factor after handling missing scores.
     pub semantic_similarity: f64,
+    /// Coverage factor used for scoring.
     pub coverage_quality: f64,
+    /// Whether invalidation reduced the score.
     pub invalidated: bool,
 }
 
+/// A candidate with its score and explanation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankedItem<T> {
+    /// Original result and inputs.
     pub candidate: Candidate<T>,
+    /// Combined value used for ordering.
     pub score: f64,
+    /// Factors behind the score.
     pub breakdown: ScoreBreakdown,
 }
 
@@ -301,7 +358,9 @@ pub(crate) fn finalize_score(weighted: f64, weight_sum: f64, invalidated: bool) 
 /// Where one piece of evidence belongs among all others (RET-3, RNK-5).
 #[derive(Debug, Clone, Copy)]
 pub struct Place<K> {
+    /// Whether the text contains every query word.
     pub has_every_word: bool,
+    /// Ranking value compared after word coverage.
     pub score: f64,
     /// Decides between equal scores. No two pieces of evidence share it.
     pub key: K,
@@ -397,16 +456,22 @@ pub fn rank_candidates<T>(
     ranked
 }
 
+/// How to combine results from several context families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FusionPolicy {
+    /// Compare item scores directly.
     Score,
+    /// Combine within-family positions with family weights.
     WeightedRrf,
 }
 
+/// An item tagged for cross-family ranking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FamilyItem<T> {
+    /// Group used for weighting and page limits.
     pub family: String,
+    /// Value to return after merging.
     pub payload: T,
 }
 

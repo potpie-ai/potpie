@@ -19,13 +19,18 @@ type JsonMap = Map<String, Value>;
 /// Who a record is approved by. Writing one is already a deliberate act.
 pub const RECORD_APPROVER: &str = "context_record";
 
+/// Reason a note cannot expand into a mutation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RecordError {
+    /// The details do not match the note kind.
     #[error("{record_type}: {message}")]
     Details {
+        /// Kind of note being validated.
         record_type: &'static str,
+        /// Explanation of the invalid details.
         message: String,
     },
+    /// A supplied source reference is blank.
     #[error("evidence is missing 'source_ref'")]
     BlankSourceRef,
 }
@@ -33,12 +38,19 @@ pub enum RecordError {
 /// One record to translate. The summary is not blank.
 #[derive(Debug, Clone, Copy)]
 pub struct Record<'a> {
+    /// Pot to receive the note.
     pub pot_id: &'a str,
+    /// Kind of note to expand.
     pub record_type: RecordType,
+    /// Short description of the finding.
     pub summary: &'a str,
+    /// Structured content specific to the note kind.
     pub details: &'a JsonMap,
+    /// Entities or places the note applies to.
     pub scope: &'a JsonMap,
+    /// Supporting locations for the note.
     pub source_refs: &'a [String],
+    /// Token for retries of the same submission.
     pub idempotency_key: Option<&'a str>,
 }
 

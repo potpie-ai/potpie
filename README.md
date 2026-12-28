@@ -108,6 +108,8 @@ Potpie signs in to the following project tools and installs skills into the foll
 
 ## Architecture
 
+The [Rust workspace guide](crates/README.md) maps the nine crates, shows how to embed the engine, and explains how to build and test the API reference.
+
 People and coding agents use the same `potpie` commands. The CLI sends graph reads and writes to the local daemon (`potpie-daemon`), which stores each pot in an LMDB database under `~/.potpie`. To share a graph with a team, you save a managed host with `potpie host set <url>`, then select it with `potpie host use managed`.
 
 The documentation source is in [`docs/`](https://github.com/potpie-ai/potpie/tree/main/docs) and is published at [docs.potpie.ai](https://docs.potpie.ai).

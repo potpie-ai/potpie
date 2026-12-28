@@ -10,6 +10,24 @@
 //! **May depend on:** `potpie-core` and `potpie-store`.
 //!
 //! **Must never touch:** a server driver, model inference or access policy.
+//!
+//! # Inspect a new store in a temporary directory
+//!
+//! Use the same root and pot ID for both backends. The graph revision starts
+//! at zero. Reading the document list does not advance it.
+//!
+//! ```
+//! use potpie_store::{GraphMutationDoor, PotId, ResourceStore, Revision};
+//! use potpie_store_local::{LmdbStore, SqliteResourceStore};
+//!
+//! let root = tempfile::tempdir()?;
+//! let graph = LmdbStore::open(root.path(), Default::default())?;
+//! let docs = SqliteResourceStore::open(root.path(), Default::default())?;
+//! let pot = PotId("demo".into());
+//! assert!(docs.documents(&pot)?.is_empty());
+//! assert_eq!(graph.current_version(&pot)?, Revision(0));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 pub mod adopt;
 pub mod db;
@@ -66,6 +84,7 @@ pub struct LmdbStore {
 }
 
 impl LmdbStore {
+    /// Creates a local store rooted at the supplied directory. Pot environments open on demand.
     pub fn open(root: impl Into<PathBuf>, options: LocalStoreOptions) -> Result<Self, StoreError> {
         let root = root.into();
         let vectors = VectorFiles::new(root.clone(), options);

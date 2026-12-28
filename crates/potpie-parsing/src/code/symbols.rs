@@ -20,11 +20,17 @@ const MAX_FILE_BYTES: u64 = 1_048_576;
     pyo3::pyclass(frozen, get_all, skip_from_py_object, module = "parsing.parsing_rs")
 )]
 pub struct Symbol {
+    /// One-based line where the symbol starts.
     pub line: u32,
+    /// One-based line where the symbol ends.
     pub end_line: u32,
+    /// Syntactic category of the declaration.
     pub kind: String,
+    /// Declared identifier.
     pub name: String,
+    /// File containing the declaration.
     pub path: String,
+    /// Language used to extract the symbol.
     pub language: &'static str,
 }
 

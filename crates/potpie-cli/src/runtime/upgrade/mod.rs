@@ -1,7 +1,7 @@
 //! The upgrade of a home that a Python release wrote (`UPG-1` to `UPG-12` in
 //! `spec/rust-port/core-invariants.md`).
 //!
-//! `HomeUpgrade.tla` models the steps of [`Attempt`]: read and convert, check
+//! `HomeUpgrade.tla` models the steps of `Attempt`: read and convert, check
 //! again, switch, move the old stores away, and tell what came too late.
 
 mod alive;
@@ -83,8 +83,11 @@ const FENCE_FILE: &str = "UPGRADED.txt";
 /// Why a home cannot be opened or upgraded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpgradeError {
+    /// Stable error identifier for recovery tooling.
     pub code: &'static str,
+    /// Explanation suitable for the operator.
     pub message: String,
+    /// Suggested recovery step, when known.
     pub next_action: Option<String>,
 }
 
@@ -454,22 +457,32 @@ fn alone(home: &Path) -> Result<Vec<File>, UpgradeError> {
 /// What an upgrade did.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Report {
+    /// Home format before conversion.
     pub from_format: u64,
+    /// Number of pots converted.
     pub pots: usize,
+    /// Number of entity rows copied.
     pub entities: usize,
+    /// Number of claim rows copied.
     pub claims: usize,
+    /// Number of mutation plans copied.
     pub plans: usize,
+    /// Number of queued work items copied.
     pub inbox_items: usize,
+    /// Number of documents migrated.
     pub documents: usize,
     /// Plans that were open and need a new proposal (`UPG-7`).
     pub to_propose_again: usize,
+    /// Directory containing the original files.
     pub backup: PathBuf,
     /// Old files with a write during the upgrade, which it converted again (`UPG-5`).
     pub late_writes: Vec<String>,
+    /// Conversion details that may require operator attention.
     pub notes: Vec<String>,
 }
 
 impl Report {
+    /// Formats the conversion counts and follow-up actions for setup.
     pub fn summary(&self) -> String {
         let mut text = format!(
             "upgraded from format {} to {FORMAT}: {} pots, {} entities, {} claims, {} plans, \
@@ -1005,6 +1018,7 @@ fn settings(home: &Path) -> Result<(), UpgradeError> {
 /// What a restore did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Restored {
+    /// Home format put back by the restore.
     pub format: u64,
     /// The settings and pots of the new home, if they are not the old ones.
     pub set_aside: Vec<PathBuf>,

@@ -41,27 +41,50 @@ const TARGET_CHARS: usize = 4_000;
 const MAX_CHARS: usize = 8_000;
 const LABEL_CHARS: usize = 200;
 
+/// Failure to extract a document or publish its import files.
 #[derive(Debug)]
 pub enum ParseError {
+    /// No supported parser matches the input.
     UnsupportedFormat,
+    /// The text is not valid UTF-8.
     InvalidText,
+    /// The source does not satisfy the format rules.
     Malformed,
+    /// The file name and detected content disagree.
     ConflictingFormat,
+    /// The parser needs an unlocked copy.
     Encrypted,
+    /// A format-specific bound was exceeded.
     LimitExceeded(&'static str),
+    /// The input needs optical character recognition.
     NeedsOcr(Vec<u32>),
+    /// Extraction would omit the listed pages.
     Degraded(Vec<u32>),
-    MissingFormulaCache { sheet: String, cell: String },
+    /// A formula has no saved result. Recalculate and save the workbook.
+    MissingFormulaCache {
+        /// Worksheet containing the formula.
+        sheet: String,
+        /// Address of the affected cell.
+        cell: String,
+    },
+    /// Extraction found no usable text.
     EmptyDocument,
+    /// The source exceeds the input byte limit.
     SourceTooLarge,
+    /// The generated files exceed the staging budget.
     StagingTooLarge,
+    /// The destination already exists.
     OutputExists,
+    /// Opening or reading the input failed.
     Read(std::io::Error),
+    /// Creating or publishing the output failed.
     Write(std::io::Error),
+    /// Manifest encoding or decoding failed.
     Manifest(serde_json::Error),
 }
 
 impl ParseError {
+    /// Returns the stable resource error code.
     pub fn code(&self) -> &'static str {
         match self {
             Self::UnsupportedFormat => "resource_format_unsupported",
@@ -136,6 +159,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 impl ParseError {
+    /// Returns affected page numbers for OCR or partial extraction errors.
     pub fn skipped_pages(&self) -> &[u32] {
         match self {
             Self::NeedsOcr(pages) | Self::Degraded(pages) => pages,
@@ -144,17 +168,26 @@ impl ParseError {
     }
 }
 
+/// Controls whether extraction may omit unreadable pages.
 #[derive(Clone, Copy, Default)]
 pub struct ParseOptions {
+    /// Accept partial extraction and report skipped pages.
     pub allow_degraded: bool,
 }
 
+/// Summary of a published import directory.
 pub struct ParseReceipt {
+    /// Detected format.
     pub source_kind: String,
+    /// Number of sections written.
     pub sections: usize,
+    /// Number of passages written.
     pub chunks: usize,
+    /// Pages omitted during extraction.
     pub skipped_pages: Vec<u32>,
+    /// Hex digest of the original bytes, if recorded.
     pub source_sha256: Option<String>,
+    /// Caller-supplied origin, when present.
     pub source_ref: Option<String>,
 }
 
@@ -168,10 +201,12 @@ pub struct PreparedDocument {
 }
 
 impl PreparedDocument {
+    /// Borrows the digest before publication.
     pub fn source_sha256(&self) -> &str {
         &self.source_sha256
     }
 
+    /// Publishes the staged files with an optional origin and returns the import counts.
     pub fn publish(self, source_ref: Option<String>) -> Result<ParseReceipt, ParseError> {
         let mut receipt = self.staging.publish(self.skipped_pages, source_ref)?;
         receipt.source_sha256 = Some(self.source_sha256);
@@ -184,6 +219,7 @@ pub fn parse_to_directory(source: &Path, output: &Path) -> Result<ParseReceipt, 
     parse_to_directory_with_options(source, output, ParseOptions::default())
 }
 
+/// Parses a local file into a new output directory under the supplied policy.
 pub fn parse_to_directory_with_options(
     source: &Path,
     output: &Path,
@@ -192,6 +228,7 @@ pub fn parse_to_directory_with_options(
     prepare_to_directory(source, output, options)?.publish(None)
 }
 
+/// Stages a local file for inspection before publication.
 pub fn prepare_to_directory(
     source: &Path,
     output: &Path,
@@ -211,6 +248,7 @@ pub fn parse_bytes_to_directory(
     prepare_bytes_to_directory(filename, bytes, output, options)?.publish(None)
 }
 
+/// Stages supplied bytes without publishing the final directory.
 pub fn prepare_bytes_to_directory(
     filename: &Path,
     bytes: &[u8],
@@ -327,6 +365,7 @@ fn source_text(bytes: &[u8]) -> Result<Cow<'_, str>, ParseError> {
     Ok(Cow::Borrowed(text))
 }
 
+/// Reads a local source subject to the input size bound.
 pub fn read_local_file(path: &Path) -> Result<Vec<u8>, ParseError> {
     let invalid_file = || {
         ParseError::Read(std::io::Error::new(
