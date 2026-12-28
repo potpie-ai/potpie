@@ -35,6 +35,8 @@ written = client.record(
 )
 if not written.ok:
 	raise RuntimeError(written.error.message)
+if not written.value["accepted"]:
+	raise RuntimeError(written.value["detail"])
 print(written.value["status"], written.value["record_id"])
 
 found = client.search("webhooks", include=["decisions"], max_items=3)
@@ -92,7 +94,7 @@ Invalid combinations such as `home` with `url`, or `token` without `url`, raise 
 
 Each method returns an `Outcome`. A `Success` has `ok=True` and a `value` dictionary. A `Failure` has `ok=False` and an `error` with `code`, `message`, `category`, `details`, `recommended_next_action`, and `retry_posture`.
 
-If `retry_posture` is `"unknown"`, the host may have applied the write before the connection failed. Check the graph before retrying. For `record`, reuse the original `idempotency_key` and identical arguments. Use a new key for a different write.
+If `retry_posture` is `"unknown"`, the host may have applied the write before the connection failed. Check the graph before retrying. For `record`, reuse the original `idempotency_key` and identical arguments. Reusing that key with different content returns `ok=True` but `accepted=False` and `status="rejected"`. Use a new key for a different write.
 
 ## Moving from the Python engine
 

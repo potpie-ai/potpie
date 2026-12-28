@@ -28,7 +28,7 @@ potpie-daemon --version
 
 Both programs should print the same version. Keep the `ui` folder beside `potpie-daemon`. Add the absolute path of `target/release` to your shell profile to keep using this build in new terminals.
 
-For a new installation, open your project and [run setup](/products/potpie/quickstart/). If you have a Python installation, [convert its data first](#move-from-a-python-release).
+For a new installation, open your project and [run setup](./quickstart.md). If you have a Python installation, [convert its data first](#move-from-a-python-release).
 
 ## Install a native release
 
@@ -73,7 +73,7 @@ These package commands are pending publication:
 | Package | Planned command | What you get |
 | --- | --- | --- |
 | `potpie` on crates.io | `cargo install potpie --locked` | The Rust CLI and daemon. The planned 2.2.0 crate omits the explorer pages. For `potpie ui`, use the GitHub archive or `make programs`. |
-| `potpie-sdk` on PyPI | `python -m pip install potpie-sdk` | The [Python client](/products/potpie/reference/python-sdk/) only. It connects to an installed daemon or a managed host. |
+| `potpie-sdk` on PyPI | `python -m pip install potpie-sdk` | The [Python client](./reference/python-sdk.md) only. It connects to an installed daemon or a managed host. |
 
 ## Embedding model
 
@@ -157,7 +157,7 @@ To go back before any native graph writes, run `potpie daemon stop` and `potpie 
 - Replace wizard input with `setup --repo . --agent codex`, substituting your agent. `--yes` and `--scan` have no effect. Setup never reads the repository contents.
 - Use `potpie auth status --verify` instead of `potpie status --verify`. `potpie linear logout` succeeds even without an account.
 - Handle a cancelled prompt as exit `1` instead of `130`.
-- Remove calls to the `cloud` placeholders. Use [managed hosts](/products/potpie/guides/managed-hosts/) for a shared graph. The only local backend is `lmdb`.
+- Remove calls to the `cloud` placeholders. Use [managed hosts](./guides/managed-hosts.md) for a shared graph. The only local backend is `lmdb`.
 
 ## Uninstall
 
@@ -171,7 +171,8 @@ This command removes the global skills. It keeps files that you wrote or changed
 
 Run `potpie daemon stop`. Remove the programs according to your installation method:
 
-- For a source build or extracted archive, remove its directory from `PATH`.
+- For a source build, remove `target/release` from `PATH`. Delete `potpie`, `potpie-daemon`, and the `ui` directory from `target/release`.
+- For an extracted archive, remove its directory from `PATH`. Delete the two programs and the bundled `ui` directory. Delete the directory itself only if it contains nothing else.
 - For the default macOS or Linux installer, remove only the links in `~/.local/bin` that point into `~/.local/share/potpie`. Then remove `~/.local/share/potpie`.
 - For the Windows installer, delete `%LOCALAPPDATA%\Programs\potpie` and remove its `bin` folder from your `Path`.
 - For a Cargo installation, run `cargo uninstall potpie`.
@@ -183,4 +184,4 @@ Uninstalling keeps your data. To delete the data, remove two directories:
 
 ## Next step
 
-To set up your first repository step by step, follow the [quickstart](/products/potpie/quickstart/).
+To set up your first repository step by step, follow the [quickstart](./quickstart.md).

@@ -70,4 +70,5 @@ Each chunk commits separately. If a later chunk fails, earlier commits remain. C
 1. Run `potpie --json graph commits --pot default`. Copy the current head from `result.coverage.head` and the target `commit_id` from `result.headers`.
 2. Inspect the target with `potpie graph commit-show <commit-id> --pot default`.
 3. To undo just that commit, run `potpie --json graph revert <commit-id> --expected-head <head> --preview --pot default`. To undo everything **after** the target instead, run `potpie --json graph rollback --to <commit-id> --expected-head <head> --preview --pot default`.
-4. Review `result.changes` and `result.preview.conflicts`. If the preview matches your intent, pass `result.preview.preview_id` to `potpie graph apply-preview <preview-id> --pot default` and confirm the change. If the head changes, review a new preview.
+4. If `result.changes_truncated` is `true`, stop. The preview shows at most 100 changes, but applying it writes the entire undo. Review the full inverse changes independently before proceeding. The original commits alone do not show those changes.
+5. Review `result.changes` and `result.preview.conflicts`. If there are no conflicts and the changes match your intent, pass `result.preview.preview_id` to `potpie graph apply-preview <preview-id> --pot default` and confirm. If the head changes, review a new preview.

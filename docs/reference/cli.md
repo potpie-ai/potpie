@@ -273,7 +273,7 @@ Every `potpie` command exits with one of these codes:
 | Code | Meaning |
 | --- | --- |
 | `0` | Success. |
-| `1` | Validation error, such as a bad argument, an unknown pot, or malformed input. |
+| `1` | Invalid input, cancellation, or failed verification. `graph commit --verify` can exit `1` after writing the change. |
 | `2` | Unavailable. The daemon, backend, or host cannot serve the request, or the host does not implement the capability. |
 | `3` | Degraded. The command finished, but some steps failed, for example a step of `potpie setup`. |
 | `4` | Authentication is required or the host rejected the credentials. |
@@ -283,7 +283,11 @@ message and exits `1`.
 
 ## JSON errors
 
-With `--json`, graph commands return `ok`, `command`, `pot_id`, `result`, `warnings`, `unsupported`, and `recommended_next_action` alongside version information. On failure, read `error.code` and `error.message`. The next action stays at the top level and can be `null`.
+With `--json`, argument errors return a top-level `code` of `usage_error` even for graph commands. For example, `potpie --json graph read` omits the required `--view` and exits `1` before the graph command runs.
+
+Once a graph command runs, it returns `ok`, `command`, `pot_id`, `result`, `warnings`, `unsupported`, and `recommended_next_action` alongside version information. When `ok` is `false`, read `error.code` and `error.message`. The next action stays at the top level and can be `null`.
+
+`graph commit --verify` checks the write after it commits. Exit `1` with `ok: true` and no `error` can mean the write succeeded but verification failed. Check `result.status` before retrying. Inspect `result.verification_state` and `result.verification` for the check's `status`, `detail`, `missing_claim_keys`, and `content_readback.mismatches`. If the check could not run, `result.verification_state` is `deferred` and `result.detail` explains why. Do not repeat a committed write.
 
 Other commands report errors at the top level. For example, `potpie --json search queue --pot nosuchpot` returns:
 

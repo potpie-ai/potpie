@@ -21,11 +21,13 @@ For a first run without a model download or agent skills, use:
 potpie setup --repo . --agent default --embeddings local
 ```
 
-To install skills and download the model instead, choose `claude`, `codex`, `cursor`, or `opencode`:
+To install skills and download the model on a build with ONNX support, choose `claude`, `codex`, `cursor`, or `opencode`:
 
 ```bash
-potpie setup --agent claude
+potpie setup --agent claude --embeddings onnx
 ```
+
+If you already ran setup with `--embeddings local`, run `potpie daemon restart` after switching to ONNX. Changing the agent alone keeps the saved embedding mode.
 
 Setup asks no questions. It prints one line for each step, with `done`, `skipped`, or `failed`:
 

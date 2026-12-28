@@ -27,6 +27,8 @@ written = client.record(
 )
 if not written.ok:
     raise RuntimeError(written.error.message)
+if not written.value["accepted"]:
+    raise RuntimeError(written.value["detail"])
 found = client.search("webhooks", include=["decisions"])
 
 if found.ok:

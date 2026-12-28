@@ -88,7 +88,7 @@ potpie resource index status
 
 ## Read an error
 
-With `--json`, check `error.code` for graph errors and `code` for other errors. Follow `recommended_next_action` when present. See [Exit codes](/products/potpie/reference/cli/#exit-codes) for the meaning of each status.
+With `--json`, check `code` for argument errors and `error.code` for failed graph operations. Follow `recommended_next_action` when present. If `graph commit --verify` exits `1`, [check the commit and verification results](/products/potpie/reference/cli/#json-errors) before retrying.
 
 ## Get help
 
