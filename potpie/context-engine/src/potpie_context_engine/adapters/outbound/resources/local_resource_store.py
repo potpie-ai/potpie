@@ -27,7 +27,7 @@ import stat
 import tempfile
 import time
 import uuid
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -60,6 +60,7 @@ from potpie_context_engine.core.ports.resource_store import (
     ResourceStoreError,
     ResourceStoreStatus,
     SectionManifest,
+    document_fingerprint,
     format_resource_id,
     parse_resource_id,
     require_resource_slug,
@@ -533,8 +534,8 @@ class LocalResourceStore:
             and manifest.revision == prior.revision
             and (
                 skipped_pages != prior_skipped
-                or _document_fingerprint(manifest, source.texts)
-                != _document_fingerprint(prior, _read_document_texts(final, prior))
+                or document_fingerprint(manifest, source.texts)
+                != document_fingerprint(prior, _read_document_texts(final, prior))
             )
         ):
             # The extractor's content_hash is advisory.  When the actual bytes
@@ -551,18 +552,13 @@ class LocalResourceStore:
         ):
             manifest = replace(manifest, revision=counter + 1)
         manifest = _with_pending_review(prior, manifest)
-        manifest = replace(
-            manifest, fingerprint=_document_fingerprint(manifest, source.texts)
-        )
         if (
             prior is not None
             and manifest.revision == prior.revision
-            and _manifest_to_json(replace(manifest, fingerprint=prior.fingerprint))
-            == _manifest_to_json(prior)
+            and _manifest_to_json(manifest) == _manifest_to_json(prior)
         ):
             # Unchanged text keeps its stored bytes, so a manifest written
             # before fingerprints existed still matches snapshots taken of it.
-            manifest = replace(manifest, fingerprint=prior.fingerprint)
             # Older imports could publish before persisting the counter. Repair
             # that state so the facade can index the already published revision.
             if counter < manifest.revision:
@@ -574,7 +570,11 @@ class LocalResourceStore:
         staging = Path(tempfile.mkdtemp(dir=pot_root, prefix=f".{doc}.staging."))
         try:
             _write_document(
-                staging, manifest, source.texts, skipped_pages=skipped_pages
+                staging,
+                manifest,
+                source.texts,
+                skipped_pages=skipped_pages,
+                fingerprint=document_fingerprint(manifest, source.texts),
             )
             if final.exists():
                 _carry_revision_history(
@@ -748,6 +748,24 @@ class LocalResourceStore:
         if manifest is None:
             raise document_not_found(doc)
         return manifest
+
+    def current_version(
+        self, *, pot_id: str, slug: str
+    ) -> tuple[DocumentManifest, str | None]:
+        """The current manifest and the content fingerprint stored with it.
+
+        Read together under the document lock, so both describe one revision.
+        The fingerprint is ``None`` for a document stored before it existed.
+        """
+        doc = require_resource_slug(slug, kind="document")
+        pot_root = self._pot_root(pot_id)
+        with _pot_lock(pot_root, exclusive=False):
+            with _document_lock(pot_root, doc):
+                manifest = _load_manifest(pot_root / doc, pot_id=pot_id, doc=doc)
+                fingerprint = _read_fingerprint(pot_root / doc)
+        if manifest is None:
+            raise document_not_found(doc)
+        return manifest, fingerprint
 
     def set_pending_review(
         self,
@@ -1137,8 +1155,18 @@ def _load_manifest(doc_dir: Path, *, pot_id: str, doc: str) -> DocumentManifest 
         pending_review_refs=tuple(data.get("pending_review_refs") or ()),
         pending_review_sections=tuple(data.get("pending_review_sections") or ()),
         pending_review_reason=data.get("pending_review_reason"),
-        fingerprint=data.get("fingerprint"),
     )
+
+
+def _read_fingerprint(root: Path) -> str | None:
+    """The content fingerprint recorded in ``root``'s manifest, if any."""
+    try:
+        value = json.loads((root / META_FILENAME).read_text(encoding="utf-8")).get(
+            "fingerprint"
+        )
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) else None
 
 
 def _manifest_to_json(manifest: DocumentManifest) -> dict[str, Any]:
@@ -1147,7 +1175,6 @@ def _manifest_to_json(manifest: DocumentManifest) -> dict[str, Any]:
         "revision": manifest.revision,
         "source_ref": manifest.source_ref,
         "source_kind": manifest.source_kind,
-        "fingerprint": manifest.fingerprint,
         "sections": [
             {
                 "slug": section.slug,
@@ -1210,6 +1237,7 @@ def _write_document(
     texts: Mapping[tuple[str, int], str],
     *,
     skipped_pages: tuple[int, ...] = (),
+    fingerprint: str | None = None,
 ) -> None:
     for section in manifest.sections:
         section_dir = staging / section.slug
@@ -1222,6 +1250,8 @@ def _write_document(
     payload = _manifest_to_json(manifest)
     if skipped_pages:
         payload["skipped_pages"] = list(skipped_pages)
+    if fingerprint is not None:
+        payload["fingerprint"] = fingerprint
     _write_text(
         staging / META_FILENAME,
         json.dumps(payload, indent=2, sort_keys=True),
@@ -1235,6 +1265,9 @@ def _write_manifest_atomic(path: Path, manifest: DocumentManifest) -> None:
         payload = _manifest_to_json(manifest)
         if pages := _read_skipped_pages(path):
             payload["skipped_pages"] = list(pages)
+        # The text is unchanged, so its recorded fingerprint still holds.
+        if (fingerprint := _read_fingerprint(path.parent)) is not None:
+            payload["fingerprint"] = fingerprint
         _write_text(
             scratch,
             json.dumps(payload, indent=2, sort_keys=True),
@@ -1327,22 +1360,6 @@ def _read_document_texts(
         for section in manifest.sections
         for ref in section.chunks
     }
-
-
-def _document_fingerprint(
-    manifest: DocumentManifest, texts: Mapping[tuple[str, int], str]
-) -> str:
-    """Digest every byte and citation-visible metadata field in a revision."""
-    payload = {
-        "source_ref": manifest.source_ref,
-        "source_kind": manifest.source_kind,
-        "sections": [asdict(section) for section in manifest.sections],
-        "texts": [
-            [section, seq, text] for (section, seq), text in sorted(texts.items())
-        ],
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _carry_revision_history(

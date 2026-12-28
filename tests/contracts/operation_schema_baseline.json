@@ -1996,21 +1996,6 @@
        }
       ]
      }
-    },
-    {
-     "default": null,
-     "name": "fingerprint",
-     "schema": {
-      "kind": "union",
-      "options": [
-       {
-        "kind": "string"
-       },
-       {
-        "kind": "null"
-       }
-      ]
-     }
     }
    ],
    "kind": "object",
@@ -8190,13 +8175,6 @@
         "kind": "null"
        }
       ]
-     }
-    },
-    {
-     "default": 0,
-     "name": "stale_documents",
-     "schema": {
-      "kind": "integer"
      }
     }
    ],

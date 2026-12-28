@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sqlite3
 from dataclasses import replace
 
@@ -37,6 +38,13 @@ from potpie_context_engine.testing.conformance import (
 )
 
 RUNNABLE_PROFILES = ["qdrant_hybrid", "sqlite_fts", "none"]
+
+
+def _stale_documents(facade, pot_id="p"):
+    """How many indexed documents ``resource index status`` reports as stale."""
+    detail = facade.index_status(pot_id=pot_id).detail or ""
+    found = re.search(r"(\d+) indexed document\(s\) were deleted or changed", detail)
+    return int(found.group(1)) if found else 0
 
 
 @pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
@@ -318,12 +326,12 @@ def test_search_status_and_rebuild_catch_index_drift(tmp_path, monkeypatch):
         assert found() == ["kept"]
         response = reader.read(ReadRequest(pot_id="p", query="driftmarker"))
         assert response.meta["stale_hits_dropped"] == 2
-        assert facade.index_status(pot_id="p").stale_documents == 2
+        assert _stale_documents(facade) == 2
 
         reports = facade.index_rebuild(pot_id="p")
         assert {r.doc for r in reports} == {"deleted", "changed", "kept"}
         assert index.documents(pot_id="p") == ("changed", "kept")
-        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert _stale_documents(facade) == 0
         assert found() == ["changed", "kept"]
     finally:
         index.close()
@@ -352,11 +360,16 @@ def test_unreadable_store_does_not_hide_drift_or_empty_the_index(tmp_path, monke
         "body/0000.txt": "unreadablemarker",
     }
     current_manifest = LocalResourceStore.current_manifest
+    current_version = LocalResourceStore.current_version
 
     def unreadable_b(self, *, pot_id, slug):
         if slug == "b-unreadable":
             raise ResourceStoreError("resource_manifest_invalid", "corrupt")
         return current_manifest(self, pot_id=pot_id, slug=slug)
+
+    def unreadable_b_version(self, *, pot_id, slug):
+        unreadable_b(self, pot_id=pot_id, slug=slug)
+        return current_version(self, pot_id=pot_id, slug=slug)
 
     try:
         for doc in ("a-deleted", "b-unreadable", "c-kept"):
@@ -367,6 +380,7 @@ def test_unreadable_store_does_not_hide_drift_or_empty_the_index(tmp_path, monke
             )
             facade.delete(pot_id="p", slug="a-deleted")
         monkeypatch.setattr(LocalResourceStore, "current_manifest", unreadable_b)
+        monkeypatch.setattr(LocalResourceStore, "current_version", unreadable_b_version)
 
         response = reader.read(ReadRequest(pot_id="p", query="unreadablemarker"))
         docs = sorted(item.candidate.payload["doc"] for item in response.items)
@@ -374,7 +388,7 @@ def test_unreadable_store_does_not_hide_drift_or_empty_the_index(tmp_path, monke
         assert response.meta["stale_hits_dropped"] == 1
         assert "Rebuild this pot's resource index" in response.meta["warnings"][-1]
         status = facade.index_status(pot_id="p")
-        assert status.stale_documents == 1
+        assert "1 indexed document(s) were deleted or changed" in status.detail
         assert "could not be checked" in status.detail
 
         # A listing that fails returns nothing; only confirmed absence removes.
@@ -578,7 +592,7 @@ def test_restored_text_at_the_same_revision_is_stale(tmp_path, monkeypatch):
         response = reader.read(ReadRequest(pot_id="p", query="oldtext"))
         assert response.items == ()
         assert response.meta["stale_hits_dropped"] == 1
-        assert facade.index_status(pot_id="p").stale_documents == 1
+        assert _stale_documents(facade) == 1
 
         # A rebuild that lands between the search and the store check must not
         # vouch for the old hit with the new text's fingerprint.
@@ -594,7 +608,7 @@ def test_restored_text_at_the_same_revision_is_stale(tmp_path, monkeypatch):
             response = reader.read(ReadRequest(pot_id="p", query="oldtext"))
         assert response.items == ()
         assert response.meta["stale_hits_dropped"] == 1
-        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert _stale_documents(facade) == 0
         assert not index.search(pot_id="p", query="oldtext").hits
         response = reader.read(ReadRequest(pot_id="p", query="newtext"))
         assert len(response.items) == 1
@@ -638,7 +652,8 @@ def test_reimporting_unchanged_text_keeps_a_manifest_without_fingerprint(tmp_pat
     written = meta.read_bytes()
 
     manifest = store.import_dir(pot_id="p", slug="guide", files=files)
-    assert manifest.revision == 1 and manifest.fingerprint is None
+    assert manifest.revision == 1
+    assert store.current_version(pot_id="p", slug="guide")[1] is None
     assert meta.read_bytes() == written
 
 
@@ -691,7 +706,7 @@ def test_pre_fingerprint_index_and_snapshot_are_checked_by_text(tmp_path, monkey
         response = reader.read(ReadRequest(pot_id="p", query="keptext"))
         assert len(response.items) == 1
         assert response.meta["stale_hits_dropped"] == 0
-        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert _stale_documents(facade) == 0
 
         with monkeypatch.context() as patch:
             patch.setattr(
@@ -700,16 +715,16 @@ def test_pre_fingerprint_index_and_snapshot_are_checked_by_text(tmp_path, monkey
             facade.delete(pot_id="p", slug="guide")
         with store.restore_snapshot(pot_id="p", payload=snapshot):
             pass
-        current = store.current_manifest(pot_id="p", slug="guide")
-        assert (current.revision, current.fingerprint) == (1, None)
+        current, fingerprint = store.current_version(pot_id="p", slug="guide")
+        assert (current.revision, fingerprint) == (1, None)
 
         response = reader.read(ReadRequest(pot_id="p", query="oldtext"))
         assert response.items == ()
         assert response.meta["stale_hits_dropped"] == 1
-        assert facade.index_status(pot_id="p").stale_documents == 1
+        assert _stale_documents(facade) == 1
 
         facade.index_rebuild(pot_id="p")
-        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert _stale_documents(facade) == 0
         assert len(reader.read(ReadRequest(pot_id="p", query="newtext")).items) == 1
     finally:
         index.close()

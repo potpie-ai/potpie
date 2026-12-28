@@ -206,7 +206,7 @@ def _current_hits(
     stale: set[str] = set()
     for doc in dict.fromkeys(hit.doc for hit in result.hits):
         try:
-            current = store.current_manifest(pot_id=pot_id, slug=doc)
+            current, fingerprint = _current_version(store, pot_id=pot_id, doc=doc)
         except ResourceStoreError as exc:
             if exc.code == RESOURCE_NOT_FOUND:
                 stale.add(doc)
@@ -216,15 +216,23 @@ def _current_hits(
         found = [hit for hit in result.hits if hit.doc == doc]
         if any(hit.revision != current.revision for hit in found):
             stale.add(doc)
-        elif current.fingerprint is not None and all(
+        elif fingerprint is not None and all(
             hit.fingerprint is not None for hit in found
         ):
-            if any(hit.fingerprint != current.fingerprint for hit in found):
+            if any(hit.fingerprint != fingerprint for hit in found):
                 stale.add(doc)
         elif not _same_text(found, store, pot_id=pot_id):
             stale.add(doc)
     hits = tuple(hit for hit in result.hits if hit.doc not in stale)
     return replace(result, hits=hits), len(result.hits) - len(hits)
+
+
+def _current_version(store: Any, *, pot_id: str, doc: str) -> tuple[Any, str | None]:
+    """The stored manifest and its content fingerprint, if the store keeps one."""
+    version = getattr(store, "current_version", None)
+    if callable(version):
+        return version(pot_id=pot_id, slug=doc)
+    return store.current_manifest(pot_id=pot_id, slug=doc), None
 
 
 def _same_text(hits: Sequence[ChunkHit], store: Any, *, pot_id: str) -> bool:

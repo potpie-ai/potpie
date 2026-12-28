@@ -43,6 +43,7 @@ from potpie_context_engine.core.ports.resource_store import (
     ResourceStorePort,
     ResourceStoreStatus,
     SectionManifest,
+    document_fingerprint,
     format_resource_id,
     import_source,
     parse_resource_id,
@@ -308,6 +309,20 @@ class ResourceFacade:
                 return None
             raise
 
+    def _current_version(
+        self, *, pot_id: str, slug: str
+    ) -> tuple[DocumentManifest, str | None] | None:
+        """The current manifest and its stored content fingerprint, if any."""
+        version = getattr(self.store, "current_version", None)
+        try:
+            if callable(version):
+                return version(pot_id=pot_id, slug=slug)
+            return self.store.current_manifest(pot_id=pot_id, slug=slug), None
+        except ResourceStoreError as exc:
+            if exc.code == RESOURCE_NOT_FOUND:
+                return None
+            raise
+
     def _index_document(
         self, *, pot_id: str, manifest: DocumentManifest
     ) -> IndexReport | None:
@@ -365,14 +380,18 @@ class ResourceFacade:
         projected = tuple(project_chunk(chunk) for chunk in chunks)
         sync = getattr(self.index, "sync_document", None)
         if callable(sync):
+            # The store's digest of exactly these chunks, as it recorded it.
+            fingerprint = document_fingerprint(
+                manifest, {(chunk.section, chunk.seq): chunk.text for chunk in chunks}
+            )
 
             def current_revision() -> int | None:
                 # Other text under the same revision is another version, so a
                 # delayed write of this one must not replace its projection.
-                current = self._current_manifest(pot_id=pot_id, slug=manifest.doc)
-                if current is None or current.fingerprint != manifest.fingerprint:
+                current = self._current_version(pot_id=pot_id, slug=manifest.doc)
+                if current is None or current[1] not in (None, fingerprint):
                     return None
-                return current.revision
+                return current[0].revision
 
             return sync(
                 pot_id=pot_id,
@@ -380,6 +399,7 @@ class ResourceFacade:
                 chunks=projected,
                 current_revision=current_revision,
                 rebuild=rebuild,
+                fingerprint=fingerprint,
             )
         index = self.index.index_document
         if not rebuild:
@@ -716,7 +736,6 @@ class ResourceFacade:
             return status
         return replace(
             status,
-            stale_documents=len(stale),
             detail="; ".join(part for part in (*notes, status.detail) if part),
         )
 
@@ -741,15 +760,16 @@ class ResourceFacade:
         unchecked = 0
         for doc, version in indexed:
             try:
-                current = self._current_manifest(pot_id=pot_id, slug=doc)
+                found = self._current_version(pot_id=pot_id, slug=doc)
             except Exception as exc:  # noqa: BLE001 - see the docstring
                 logger.warning("resource index drift check failed for %s: %s", doc, exc)
                 unchecked += 1
                 continue
+            current, fingerprint = found if found is not None else (None, None)
             if current is None or current.revision != version[0]:
                 stale.append(doc)
-            elif current.fingerprint is not None and version[1] is not None:
-                if current.fingerprint != version[1]:
+            elif fingerprint is not None and version[1] is not None:
+                if fingerprint != version[1]:
                     stale.append(doc)
             else:
                 # Indexed or stored before fingerprints existed: compare text.

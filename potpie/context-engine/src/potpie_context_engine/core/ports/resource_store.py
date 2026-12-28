@@ -14,11 +14,13 @@ so every field here must survive a ``cls(**decoded_fields)`` round trip: no
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol
 
@@ -195,12 +197,27 @@ class DocumentManifest:
     pending_review_refs: tuple[str, ...] = ()
     pending_review_sections: tuple[str, ...] = ()
     pending_review_reason: str | None = None
-    fingerprint: str | None = None
-    """Digest of the stored text and citation metadata, recorded at import.
+
+
+def document_fingerprint(
+    manifest: DocumentManifest, texts: Mapping[tuple[str, int], str]
+) -> str:
+    """Digest every byte and citation-visible metadata field in a revision.
 
     A revision number alone can repeat with different text, for example when
-    a snapshot is restored. ``None`` for documents stored before it was
-    recorded."""
+    a snapshot is restored, so the store and its index record this beside it.
+    ``texts`` maps ``(section, seq)`` to the stored chunk text.
+    """
+    payload = {
+        "source_ref": manifest.source_ref,
+        "source_kind": manifest.source_kind,
+        "sections": [asdict(section) for section in manifest.sections],
+        "texts": [
+            [section, seq, text] for (section, seq), text in sorted(texts.items())
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

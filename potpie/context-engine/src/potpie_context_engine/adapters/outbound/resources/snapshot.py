@@ -12,12 +12,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from potpie_context_engine.core.ports.resource_store import document_fingerprint
 from potpie_context_engine.core.resource_snapshot import normalize_resource_snapshot
 from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
     META_FILENAME,
     VERSIONS_DIRNAME,
     LocalResourceStore,
-    _document_fingerprint,
     _load_manifest,
     _pot_lock,
     _read_document_texts,
@@ -87,9 +87,7 @@ def _validate_documents(root: Path, files: Mapping[str, str], *, pot_id: str) ->
             VERSIONS_DIRNAME not in parts
             and fingerprint is not None
             and fingerprint
-            != _document_fingerprint(
-                manifest, _read_document_texts(directory, manifest)
-            )
+            != document_fingerprint(manifest, _read_document_texts(directory, manifest))
         ):
             raise ValueError(f"resource fingerprint disagrees with {name}")
         if VERSIONS_DIRNAME in parts and int(parts[2]) != manifest.revision:

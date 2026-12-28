@@ -799,6 +799,7 @@ class SqliteFtsResourceIndex:
         chunks: tuple[Chunk, ...],
         current_revision: Callable[[], int | None],
         rebuild: bool = False,
+        fingerprint: str | None = None,
     ) -> IndexReport:
         """Project a store-owned revision, allowing an explicit rebuild to repair drift."""
         return self.index_document(
@@ -807,6 +808,7 @@ class SqliteFtsResourceIndex:
             chunks=chunks,
             force=rebuild,
             current_revision=current_revision,
+            fingerprint=fingerprint,
         )
 
     def index_document(
@@ -817,8 +819,13 @@ class SqliteFtsResourceIndex:
         chunks: tuple[Chunk, ...],
         force: bool = True,
         current_revision: Callable[[], int | None] | None = None,
+        fingerprint: str | None = None,
     ) -> IndexReport:
         """Replace one document's rows with this revision's.
+
+        ``fingerprint`` is the store's content fingerprint of this revision,
+        recorded beside it so a reader can tell other text under the same
+        revision number apart. Without one, revisions alone decide.
 
         Replace rather than merge: a revision can drop a section, renumber a
         chunk, or rewrite a body under an unchanged id, and a merge would leave
@@ -868,7 +875,7 @@ class SqliteFtsResourceIndex:
                     if (
                         not force
                         and indexed_revision == manifest.revision
-                        and current["fingerprint"] == manifest.fingerprint
+                        and fingerprint in (None, current["fingerprint"])
                     ):
                         pending = self._pending_document_windows(conn, pot_id, doc)
                         conn.commit()
@@ -992,7 +999,7 @@ class SqliteFtsResourceIndex:
                         manifest.source_kind,
                         len(manifest.sections),
                         time.time(),
-                        manifest.fingerprint,
+                        fingerprint,
                     ),
                 )
                 conn.commit()
