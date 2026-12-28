@@ -94,7 +94,9 @@ Invalid combinations such as `home` with `url`, or `token` without `url`, raise 
 
 Each method returns an `Outcome`. A `Success` has `ok=True` and a `value` dictionary. A `Failure` has `ok=False` and an `error` with `code`, `message`, `category`, `details`, `recommended_next_action`, and `retry_posture`.
 
-If `retry_posture` is `"unknown"`, the host may have applied the write before the connection failed. Check the graph before retrying. For `record`, reuse the original `idempotency_key` and identical arguments. Reusing that key with different content returns `ok=True` but `accepted=False` and `status="rejected"`. Use a new key for a different write.
+If `retry_posture` is `"unknown"`, the host may have applied the write before the connection failed. Check the graph before retrying. For `record`, reuse the original `idempotency_key` and identical arguments.
+
+The host compares the generated mutation. If it changes under the same key, the response has `ok=True`, `accepted=False`, and `status="rejected"`. Some edits leave the mutation unchanged. For example, changing only `details` on a `service_note` can return `status="duplicate"`. Use a new key for a different write.
 
 ## Moving from the Python engine
 

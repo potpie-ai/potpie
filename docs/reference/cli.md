@@ -287,7 +287,9 @@ With `--json`, argument errors return a top-level `code` of `usage_error` even f
 
 Once a graph command runs, it returns `ok`, `command`, `pot_id`, `result`, `warnings`, `unsupported`, and `recommended_next_action` alongside version information. When `ok` is `false`, read `error.code` and `error.message`. The next action stays at the top level and can be `null`.
 
-`graph commit --verify` checks the write after it commits. Exit `1` with `ok: true` and no `error` can mean the write succeeded but verification failed. Check `result.status` before retrying. Inspect `result.verification_state` and `result.verification` for the check's `status`, `detail`, `missing_claim_keys`, and `content_readback.mismatches`. If the check could not run, `result.verification_state` is `deferred` and `result.detail` explains why. Do not repeat a committed write.
+`graph commit --verify` checks the write after it commits. Exit `1` with `ok: true` and no `error` can mean the write succeeded but verification failed. Check `result.status` before retrying. Do not repeat a committed write.
+
+If `result.verification_state` is `completed`, read `result.verification.outcome`. Check `result.verification.missing_claim_keys` for absent claims and `result.verification.content_readback.differing` for content differences. If the state is `deferred`, check `result.verification.detail` for the verifier's explanation or `result.detail` if the request failed.
 
 Other commands report errors at the top level. For example, `potpie --json search queue --pot nosuchpot` returns:
 
