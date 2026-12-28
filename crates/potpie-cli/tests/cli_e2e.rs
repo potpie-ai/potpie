@@ -379,6 +379,19 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{got}");
     assert_eq!(got["chunks"][0]["text"], "Timeouts emit ERR_PAY_TIMEOUT.");
 
+    // 11d. So does a folder in the layout that Potpie 2.1 exported.
+    let folder = home.join("snapshot-2.1");
+    python_snapshot_folder(&folder, Path::new(snapshot));
+    let (code, reset) = run_cli(home, &["pot", "reset", pot, "--confirm"]);
+    assert_eq!(code, 0, "{reset}");
+    let folder = folder.to_str().unwrap();
+    let (code, merged) = run_cli(home, &["graph", "import", folder, "--yes"]);
+    assert_eq!(code, 0, "{merged}");
+    assert_eq!(merged["claims"], exported["claims"]);
+    let (code, got) = run_cli(home, &["resource", "get", id]);
+    assert_eq!(code, 0, "{got}");
+    assert_eq!(got["chunks"][0]["text"], "Timeouts emit ERR_PAY_TIMEOUT.");
+
     // 12. Graceful shutdown via `daemon stop`
     let (code, stop_val) = run_cli(home, &["daemon", "stop"]);
     assert_eq!(code, 0, "{stop_val}");
@@ -386,6 +399,39 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
 
     daemon.wait_and_shutdown().await;
     assert!(!home.join("discovery.json").exists());
+}
+
+/// Writes the snapshot of `file` as `_write_folder_atomic` of Potpie 2.1.0 did.
+fn python_snapshot_folder(folder: &Path, file: &Path) {
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let resources = payload["resources"]["files"].as_object().unwrap();
+    for (name, text) in resources {
+        let at = folder.join("resources").join(name);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text.as_str().unwrap()).unwrap();
+    }
+    let manifest = serde_json::json!({
+        "format_version": "2",
+        "pot_id": payload["pot_id"],
+        "entities": "entities.json",
+        "claims": "claims.json",
+        "entity_count": payload["entities"].as_array().unwrap().len(),
+        "claim_count": payload["claims"].as_array().unwrap().len(),
+        "resources": { "format_version": "1", "files": resources.keys().collect::<Vec<_>>() },
+    });
+    for (name, value) in [
+        ("manifest.json", manifest),
+        ("entities.json", payload["entities"].clone()),
+        ("claims.json", payload["claims"].clone()),
+    ] {
+        std::fs::write(
+            folder.join(name),
+            serde_json::to_string_pretty(&value).unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::write(folder.join("README.md"), "# Potpie graph snapshot\n").unwrap();
 }
 
 /// As in `potpie config list | head -1`.

@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::identity::{
     canonical_entity_key, entity_key_matches_label, entity_key_prefix, normalize_entity_key,
-    MAX_NAME_BYTES,
+    short_entity_key, short_name, MAX_NAME_BYTES,
 };
 use crate::mutations::{op_risk, GraphEntityRef, MutationRisk, SemanticMutation};
 use crate::ontology::{EdgeType, EntityLabel, SemanticMutationOp, TruthClass};
@@ -130,7 +130,10 @@ pub fn parse_operations(payload: &Map<String, Value>) -> Result<Vec<SemanticMuta
     let mut issues = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
         match parse_operation(operation) {
-            Ok(operation) => parsed.push(operation),
+            Ok(mut operation) => {
+                fit_names(&mut operation);
+                parsed.push(operation)
+            }
             Err(message) => issues.push(Issue::error(
                 "invalid_mutation_payload",
                 format!("operation {index}: {message}"),
@@ -142,6 +145,33 @@ pub fn parse_operations(payload: &Map<String, Value>) -> Result<Vec<SemanticMuta
         Ok(parsed)
     } else {
         Err(issues)
+    }
+}
+
+/// `MUT-9`: A name that is too long gets the form that an upgrade gives it
+/// (`UPG-13`), so a caller that kept the full name of an older release writes
+/// to the same record.
+fn fit_names(op: &mut SemanticMutation) {
+    let ends = [
+        &mut op.subject,
+        &mut op.object,
+        &mut op.superseded_by,
+        &mut op.actor,
+    ];
+    let ends = ends.into_iter().flatten();
+    for one in ends.chain(&mut op.targets).chain(&mut op.mentions) {
+        let key = canonical_entity_key(normalize_entity_key(&one.key));
+        if key.len() > MAX_NAME_BYTES {
+            one.key = short_entity_key(&key);
+        }
+    }
+    for name in [&mut op.environment, &mut op.subgraph]
+        .into_iter()
+        .flatten()
+    {
+        if name.len() > MAX_NAME_BYTES {
+            *name = short_name(name);
+        }
     }
 }
 

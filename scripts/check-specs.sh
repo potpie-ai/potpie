@@ -155,7 +155,7 @@ echo "== Rust-port HomeUpgrade contract (old or new home, late writes, going bac
 run_tlc HomeUpgrade HomeUpgrade.cfg
 
 echo
-echo "== Rust-port HomeUpgrade without each of its seven guards (must fail) =="
+echo "== Rust-port HomeUpgrade without each of its eight guards (must fail) =="
 expect_violation HomeUpgrade HomeUpgradeSync.cfg CompleteHome
 expect_violation HomeUpgrade HomeUpgradeRecheck.cfg NothingLostInSilence
 expect_violation HomeUpgrade HomeUpgradeFence.cfg CompleteHome
@@ -163,6 +163,7 @@ expect_violation HomeUpgrade HomeUpgradeRestore.cfg NewWritesStay
 expect_violation HomeUpgrade HomeUpgradeUsed.cfg NewWritesStay
 expect_violation HomeUpgrade HomeUpgradeBackup.cfg CompleteHome
 expect_violation HomeUpgrade HomeUpgradeCatalog.cfg NewWritesStay
+expect_violation HomeUpgrade HomeUpgradeLate.cfg NothingOnlyInBackup
 
 echo
 echo "All Rust-port TLA+ specifications passed."

@@ -33,9 +33,13 @@ pub const FORMAT: u64 = 4;
 const FORMAT_FILE: &str = "format.json";
 const STORES: &str = "stores";
 const PARTIAL: &str = "stores.partial";
+/// The stores that a late write made old, while their successor takes their place.
+const STALE: &str = "stores.stale";
 /// A file in the new stores while nobody has opened them for work. Stores
 /// without it are never removed for another upgrade (`UPG-10`).
 const UNUSED: &str = "unused";
+/// The pot that keeps the records of an old graph that belonged to no pot (`UPG-14`).
+const NO_POT: &str = "records-of-no-pot";
 const LOCK_WAIT: Duration = Duration::from_secs(120);
 /// What the backup and the new stores need beside the old files.
 const SPARE_BYTES: u64 = 50_000_000;
@@ -178,6 +182,11 @@ struct Switched {
     /// Someone goes back to the old home.
     #[serde(default)]
     restoring: bool,
+    /// The variables that said where the old graph is, so that a conversion
+    /// after the switch reads the same one (`UPG-5`). An address, which can
+    /// hold a password, is read again instead.
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 /// The state of a home.
@@ -271,6 +280,12 @@ pub(crate) fn refuse_old(home: &Path) -> Result<(), LocalStateError> {
 /// Makes sure that the stores of `home` can be opened (`UPG-1`), and returns
 /// their folder.
 pub fn stores_folder(home: &Path) -> Result<PathBuf, UpgradeError> {
+    settle(home, None, &|name| std::env::var(name).ok())
+}
+
+/// `stores_folder`, with what an upgrade that has to read an old graph again
+/// needs (`UPG-5`).
+fn settle(home: &Path, reader: Option<&Path>, env: Env<'_>) -> Result<PathBuf, UpgradeError> {
     fs::create_dir_all(home).map_err(|error| io(home, error))?;
     match find(home)? {
         Found::Current(marker) if marker.is_settled() => {}
@@ -282,7 +297,7 @@ pub fn stores_folder(home: &Path) -> Result<PathBuf, UpgradeError> {
                 Found::Old(_) => return Err(upgrade_first(home)),
                 Found::Fresh => Marker::new().write(home)?,
                 Found::Current(marker) if marker.is_restoring() => return Err(restore_first()),
-                Found::Current(marker) => drop(finish(home, *marker)?),
+                Found::Current(marker) => drop(finish(home, *marker, reader, env)?),
             }
         }
     }
@@ -449,7 +464,7 @@ pub struct Report {
     /// Plans that were open and need a new proposal (`UPG-7`).
     pub to_propose_again: usize,
     pub backup: PathBuf,
-    /// Old files with a write that is only in the backup (`UPG-5`).
+    /// Old files with a write during the upgrade, which it converted again (`UPG-5`).
     pub late_writes: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -474,7 +489,7 @@ impl Report {
         }
         if !self.late_writes.is_empty() {
             let late = self.late_writes.join(", ");
-            text += &format!(". A write during the upgrade is only in the backup: {late}");
+            text += &format!(". A write during the upgrade was converted too: {late}");
         }
         for note in &self.notes {
             text += &format!(". {note}");
@@ -493,20 +508,20 @@ pub fn upgrade(
 ) -> Result<Option<Report>, UpgradeError> {
     fs::create_dir_all(home).map_err(|error| io(home, error))?;
     if !matches!(find(home)?, Found::Old(_)) {
-        return stores_folder(home).map(|_| None);
+        return settle(home, reader, env).map(|_| None);
     }
     let home = &fs::canonicalize(home).map_err(|error| io(home, error))?;
     let _alone = alone(home)?;
     let Found::Old(from) = find(home)? else {
         return Ok(None);
     };
-    let ready = Attempt::convert(home, from, reader, env)
+    let ready = Attempt::convert(home, home, from, reader, env)
         .and_then(|attempt| attempt.check().map(|()| attempt));
     if ready.is_err() {
         // It can be as large as the old home. The next attempt removes it too.
         let _ = remove(&home.join(PARTIAL));
     }
-    ready?.switch().map(Some)
+    ready?.switch(reader, env).map(Some)
 }
 
 /// New stores beside an old home that is still the current one.
@@ -518,16 +533,31 @@ struct Attempt<'a> {
 }
 
 impl<'a> Attempt<'a> {
+    /// Reads the old stores in `source`, which is the home, or its backup when
+    /// a late write came (`UPG-5`), and builds new stores beside the current ones.
     fn convert(
         home: &'a Path,
+        source: &Path,
         from: u64,
         reader: Option<&Path>,
         env: Env<'_>,
     ) -> Result<Self, UpgradeError> {
-        // The home does not use what an earlier attempt left.
-        remove_stores(home)?;
-        let graph = Graph::of(home, env)?;
-        let others = other_graphs(home, &graph);
+        match source == home {
+            // The home does not use what an earlier attempt left.
+            true => remove_stores(home)?,
+            // The current stores stay until their successor is complete.
+            false => remove(&home.join(PARTIAL))?,
+        }
+        let seen = std::cell::RefCell::new(BTreeMap::new());
+        let recorded = |name: &str| {
+            let value = env(name);
+            if let Some(value) = value.as_ref().filter(|_| !name.ends_with("_URL")) {
+                seen.borrow_mut().insert(name.to_owned(), value.clone());
+            }
+            value
+        };
+        let graph = Graph::of(source, &recorded)?;
+        let others = other_graphs(source, &graph);
         if !graph.exists() && graph != Graph::Nothing && !others.is_empty() {
             let message = format!(
                 "the settings name a graph that is not there, but {}",
@@ -542,7 +572,7 @@ impl<'a> Attempt<'a> {
         if let Graph::FalkorLite { file, .. } = &graph {
             alive::stop_graph_server(file)?;
         }
-        let old = OLD.iter().map(|(name, ..)| home.join(name));
+        let old = OLD.iter().map(|(name, ..)| source.join(name));
         let needed: u64 = old
             .chain(graph.files())
             .map(|path| sources::size(&path))
@@ -554,14 +584,14 @@ impl<'a> Attempt<'a> {
             read,
             absent,
             outside,
-        } = hashes(home, &graph)?;
+        } = hashes(source, &graph)?;
         let staging = home.join(PARTIAL);
         let scratch = staging.join("scratch");
         fs::create_dir_all(&scratch).map_err(|error| io(&scratch, error))?;
         restrict(&staging)?;
-        let document = graph.read(&scratch, reader)?;
-        let strays = document.strays;
-        let records = sources::records(home, document, &scratch)?;
+        let mut document = graph.read(&scratch, reader)?;
+        let strays = std::mem::take(&mut document.strays);
+        let records = sources::records(source, document, &scratch)?;
         remove(&scratch)?;
         let refuse = |message| UpgradeError::new("old_home_unreadable", message);
         let convert::Converted {
@@ -572,6 +602,42 @@ impl<'a> Attempt<'a> {
         let catalog = LocalPotCatalog::new(home).load()?;
         for id in catalog.pots.keys() {
             pots.entry(id.clone()).or_default();
+        }
+        // Where each pot's documents are. A folder of documents that no pot
+        // names becomes a pot of that name, because the old folder name is all
+        // that is left of its pot's ID.
+        let mut folders: BTreeMap<String, String> = pots
+            .keys()
+            .map(|id| (id.clone(), pot_dir_name(id)))
+            .collect();
+        let mut notes = Vec::new();
+        let mut new_pot = |id: &str, folder: String, what: String| match folders.contains_key(id) {
+            true => Err(UpgradeError::new(
+                "old_home_unreadable",
+                format!("{what}, and a pot named {id} is there already"),
+            )),
+            false => {
+                folders.insert(id.to_owned(), folder);
+                notes.push(format!("{what}, and is in the pot {id} now"));
+                Ok(())
+            }
+        };
+        for name in sources::unknown_documents(source, pots.keys())? {
+            new_pot(
+                &name,
+                name.clone(),
+                format!("resources/{name} belongs to no pot"),
+            )?;
+            pots.entry(name).or_default();
+        }
+        if !strays.is_empty() {
+            let count = strays.len();
+            let what = format!("{count} records of the graph belonged to no pot");
+            new_pot(NO_POT, pot_dir_name(NO_POT), what)?;
+            let pot = pots.entry(NO_POT.to_owned()).or_default();
+            for (at, record) in strays.into_iter().enumerate() {
+                pot.legacy.insert(format!("stray/{at:09}"), record);
+            }
         }
 
         let mut report = Report {
@@ -585,7 +651,7 @@ impl<'a> Attempt<'a> {
             let graphs = LmdbStore::open(staging.join("graphs"), options)?;
             let texts = SqliteResourceStore::open(staging.join("documents"), options)?;
             for (id, pot) in &pots {
-                let old = sources::documents(home, id)?;
+                let old = sources::documents(source, &folders[id])?;
                 let pot_id = PotId(id.clone());
                 if !pot.is_empty() {
                     graphs.adopt(&pot_id, pot)?;
@@ -613,14 +679,7 @@ impl<'a> Attempt<'a> {
             );
             report.notes.push(note);
         }
-        if strays > 0 {
-            let note = format!("{strays} records belonged to no pot and are only in the backup");
-            report.notes.push(note);
-        }
-        for name in sources::unknown_documents(home, pots.keys())? {
-            let note = format!("resources/{name} belongs to no pot and is only in the backup");
-            report.notes.push(note);
-        }
+        report.notes.extend(notes);
         report.notes.extend(
             others
                 .iter()
@@ -645,6 +704,7 @@ impl<'a> Attempt<'a> {
                 late: None,
                 kept: None,
                 restoring: false,
+                env: seen.into_inner(),
             },
             report,
         })
@@ -661,7 +721,7 @@ impl<'a> Attempt<'a> {
     }
 
     /// Makes the new stores the current ones (`UPG-4`).
-    fn switch(self) -> Result<Report, UpgradeError> {
+    fn switch(self, reader: Option<&Path>, env: Env<'_>) -> Result<Report, UpgradeError> {
         let Self {
             home,
             switched,
@@ -688,21 +748,41 @@ impl<'a> Attempt<'a> {
             ..Marker::new()
         };
         marker.write(home)?;
-        report.late_writes = finish(home, marker)?;
+        let (late, carried) = finish(home, marker, reader, env)?;
+        if let Some(carried) = carried {
+            report = Report {
+                notes: report.notes,
+                ..carried
+            };
+        }
+        report.late_writes = late;
         report.backup = backup;
         Ok(report)
     }
 }
 
-/// Ends an upgrade after its switch. It can start again at any step, and
-/// returns the old files that a late write changed.
-fn finish(home: &Path, mut marker: Marker) -> Result<Vec<String>, UpgradeError> {
+/// Ends an upgrade after its switch. It can start again at any step. It returns
+/// the old files that got a write after the upgrade read them, which the new
+/// stores then have too, and the report of the conversion that put it there.
+fn finish(
+    home: &Path,
+    mut marker: Marker,
+    reader: Option<&Path>,
+    env: Env<'_>,
+) -> Result<(Vec<String>, Option<Report>), UpgradeError> {
     let Some(switched) = &mut marker.upgrade else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     if let Some(late) = &switched.late {
-        return Ok(late.clone());
+        return Ok((late.clone(), None));
     }
+    let (stores, partial) = (home.join(STORES), home.join(PARTIAL));
+    // A conversion of a late write stopped between its two renames.
+    if !is_there(&stores)? && partial.join(UNUSED).exists() {
+        fs::rename(&partial, &stores).map_err(|error| io(&stores, error))?;
+        sync_folder(home)?;
+    }
+    remove(&home.join(STALE))?;
     let backup = home.join("backups").join(&switched.backup);
     for (name, _, fence) in OLD {
         let (here, there) = (home.join(name), backup.join(name));
@@ -726,6 +806,42 @@ fn finish(home: &Path, mut marker: Marker) -> Result<Vec<String>, UpgradeError> 
     }
     sync_folder(&backup)?;
     sync_folder(home)?;
+    let (mut kept, late) = late_files(&backup, switched)?;
+    // Nothing reaches the old files any more, except a process that still has
+    // one open. Each round reads what it wrote.
+    let mut carried = None;
+    let mut still = late.clone();
+    for _ in 0..3 {
+        if still.is_empty() {
+            break;
+        }
+        carried = Some(carry(home, &backup, switched, reader, env)?);
+        (kept, still) = late_files(&backup, switched)?;
+    }
+    if !still.is_empty() {
+        let message = format!(
+            "an old release still writes to {} in {}",
+            still.join(", "),
+            backup.display()
+        );
+        return Err(UpgradeError::new("home_in_use", message)
+            .next("stop every older Potpie, and run 'potpie setup' again"));
+    }
+    settings(home)?;
+    remove(&stores.join(UNUSED))?;
+    sync_folder(&stores)?;
+    switched.kept = Some(kept);
+    switched.late = Some(late.clone());
+    marker.write(home)?;
+    Ok((late, carried))
+}
+
+/// The hash of each file of the backup, and the old files that changed or
+/// came after the upgrade read them.
+fn late_files(
+    backup: &Path,
+    switched: &Switched,
+) -> Result<(BTreeMap<String, String>, Vec<String>), UpgradeError> {
     let mut kept = BTreeMap::new();
     for name in OLD.map(|(name, ..)| name).into_iter().chain(SETTINGS) {
         sources::hash(&backup.join(name), name, &mut kept)?;
@@ -767,14 +883,60 @@ fn finish(home: &Path, mut marker: Marker) -> Result<Vec<String>, UpgradeError> 
             .cloned(),
     );
     late.sort();
-    settings(home)?;
-    let stores = home.join(STORES);
-    remove(&stores.join(UNUSED))?;
-    sync_folder(&stores)?;
-    switched.kept = Some(kept);
-    switched.late = Some(late.clone());
-    marker.write(home)?;
-    Ok(late)
+    Ok((kept, late))
+}
+
+/// UPG-5: An old release wrote after the upgrade read its files. Nobody has
+/// opened the new stores yet, so they are made again from the backup, which
+/// has that write, and take the place of the first ones.
+fn carry(
+    home: &Path,
+    backup: &Path,
+    switched: &mut Switched,
+    reader: Option<&Path>,
+    env: Env<'_>,
+) -> Result<Report, UpgradeError> {
+    let made_again = OLD.iter().map(|(name, ..)| *name);
+    if let Some(name) = made_again
+        .into_iter()
+        .find(|name| backup.join(format!("{name}.late")).exists())
+    {
+        let message = format!(
+            "an old release made {name} again after the upgrade moved it, so {name} and \
+             {name}.late in {} both have writes",
+            backup.display()
+        );
+        return Err(UpgradeError::new("home_in_use", message).next(
+            "stop every older Potpie, put the writes of the second file into the first, \
+             delete the second, and run 'potpie setup' again",
+        ));
+    }
+    let recorded = &switched.env;
+    let same = |name: &str| match name.ends_with("_URL") {
+        true => env(name),
+        false => recorded.get(name).cloned(),
+    };
+    let attempt = Attempt::convert(home, backup, switched.from, reader, &same)?;
+    let (stores, stale) = (home.join(STORES), home.join(STALE));
+    fs::rename(&stores, &stale).map_err(|error| io(&stores, error))?;
+    sync_folder(home)?;
+    fs::rename(home.join(PARTIAL), &stores).map_err(|error| io(&stores, error))?;
+    sync_folder(home)?;
+    remove(&stale)?;
+    let Switched {
+        read,
+        absent,
+        outside,
+        start,
+        env,
+        ..
+    } = attempt.switched;
+    switched.env = env;
+    switched.read = read;
+    switched.absent = absent;
+    switched.outside = outside;
+    switched.start = start;
+    Ok(attempt.report)
 }
 
 fn is_fence(path: &Path) -> bool {
@@ -863,7 +1025,7 @@ pub fn restore(home: &Path) -> Result<Restored, UpgradeError> {
         return Err(nothing());
     };
     if !marker.is_settled() && !marker.is_restoring() {
-        finish(home, *marker)?;
+        finish(home, *marker, None, &|name| std::env::var(name).ok())?;
         let Found::Current(finished) = find(home)? else {
             return Err(nothing());
         };

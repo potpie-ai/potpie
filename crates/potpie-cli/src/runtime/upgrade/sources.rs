@@ -403,9 +403,12 @@ pub struct PotDocuments {
     pub highest: Vec<(String, u32)>,
 }
 
-pub fn documents(home: &Path, pot_id: &str) -> Result<PotDocuments, UpgradeError> {
+/// The documents under `resources/<folder>`, which is the folder of a pot as
+/// [`pot_dir_name`] names it.
+pub fn documents(home: &Path, folder: &str) -> Result<PotDocuments, UpgradeError> {
     let root = home.join("resources");
-    let folder = root.join(pot_dir_name(pot_id));
+    let counters = root.join(".revision-counters").join(folder);
+    let folder = root.join(folder);
     let mut documents = Documents::new();
     for (slug, current) in live_documents(&folder)? {
         let mut revisions = BTreeMap::new();
@@ -417,7 +420,6 @@ pub fn documents(home: &Path, pot_id: &str) -> Result<PotDocuments, UpgradeError
         revisions.insert(last.manifest.revision, last);
         documents.insert(slug, revisions.into_values().collect());
     }
-    let counters = root.join(".revision-counters").join(pot_dir_name(pot_id));
     let mut highest = Vec::new();
     for name in names(&counters)? {
         let path = counters.join(&name);
@@ -463,13 +465,18 @@ fn live_documents(folder: &Path) -> Result<Vec<(String, PathBuf)>, UpgradeError>
     Ok(live.into_iter().collect())
 }
 
-/// The folders under `resources` that belong to none of `pots`.
+/// The folders under `resources`, and of its revision counters, that belong
+/// to none of `pots`.
 pub fn unknown_documents<'a>(
     home: &Path,
     pots: impl Iterator<Item = &'a String>,
 ) -> Result<Vec<String>, UpgradeError> {
     let known: Vec<_> = pots.map(|pot| pot_dir_name(pot)).collect();
-    let mut found = names(&home.join("resources"))?;
+    let root = home.join("resources");
+    let mut found = names(&root)?;
+    found.extend(names(&root.join(".revision-counters"))?);
+    found.sort();
+    found.dedup();
     found.retain(|name| !name.starts_with('.') && !known.contains(name));
     Ok(found)
 }
