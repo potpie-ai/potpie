@@ -9,6 +9,7 @@ activity shape the UI consumes.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -177,6 +178,36 @@ def test_timeline_verb_class_filter_applies_before_limit(service: str | None) ->
     assert [item["title"] for item in resp.json()["items"]] == [
         "PR #1 idempotency merged"
     ]
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_timeline_limits_and_returns_events_newest_first(limit: int) -> None:
+    client = _client(
+        replace(
+            _touched(
+                "activity:older",
+                "service:web",
+                verb_class="code_change",
+                fact="Older high-strength event",
+                age_days=1.5,
+            ),
+            evidence_strength="deterministic",
+        ),
+        _touched(
+            "activity:newest",
+            "service:web",
+            verb_class="code_change",
+            fact="Newest event",
+            age_days=1,
+        ),
+    )
+    resp = client.get(
+        f"{API}/pots/pot-1/timeline",
+        params={"verb_class": "code_change", "limit": limit},
+    )
+    assert resp.status_code == 200, resp.text
+    expected = ["Newest event", "Older high-strength event", "PR #1 idempotency merged"]
+    assert [item["title"] for item in resp.json()["items"]] == expected[:limit]
 
 
 @pytest.mark.parametrize("naive", [False, True])

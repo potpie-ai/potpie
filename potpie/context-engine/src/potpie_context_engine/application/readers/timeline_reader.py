@@ -46,7 +46,7 @@ from potpie_context_engine.core.ports.claim_query import (
     ClaimRow,
     entity_properties_many,
 )
-from potpie_context_engine.domain.ranking import Candidate, RankingService
+from potpie_context_engine.domain.ranking import Candidate, RankingService, truncate
 from potpie_context_engine.application.search_identity import (
     canonical_identity_conflicts,
     exact_identity,
@@ -119,9 +119,19 @@ class TimelineReader:
         # Time-skewed: timeline reads prefer 'fresh' by default if no
         # override is set, so the ranker's recency factor dominates.
         if req.freshness_preference == "balanced" and not req.query:
-            req = _with_freshness(req, "fresh")
+            req = dataclasses.replace(req, freshness_preference="fresh")
 
-        ranked = rank_candidates(service=self.ranker, candidates=candidates, req=req)
+        newest_first = req.timeline_verb_classes is not None and not req.query
+        ranking_request = dataclasses.replace(req, max_items=0) if newest_first else req
+        ranked = rank_candidates(
+            service=self.ranker, candidates=candidates, req=ranking_request
+        )
+        if newest_first:
+            undated = datetime.min.replace(tzinfo=timezone.utc)
+            ranked.sort(
+                key=lambda item: item.candidate.valid_at or undated, reverse=True
+            )
+            ranked = truncate(ranked, max_items=req.max_items)
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
@@ -154,7 +164,9 @@ class TimelineReader:
         # A seed cap would let unrelated edges hide matches before those checks.
         query_limit = (
             None
-            if identity or req.timeline_verb_classes or req.scan_all_timeline_candidates
+            if identity
+            or req.timeline_verb_classes
+            or (req.timeline_verb_classes is not None and req.until is not None)
             else max(req.max_items * 20, 200)
         )
         # An identifier is a lookup key, not prose for the ANN.
@@ -462,23 +474,6 @@ def _payload_from_row(row: ClaimRow) -> dict[str, Any]:
             "properties": extras,
             "verb_class": extras.get("verb_class"),
         },
-    )
-
-
-def _with_freshness(req: ReadRequest, preference: str) -> ReadRequest:
-    return ReadRequest(
-        pot_id=req.pot_id,
-        scope=req.scope,
-        query=req.query,
-        intent=req.intent,
-        as_of=req.as_of,
-        since=req.since,
-        until=req.until,
-        max_items=req.max_items,
-        freshness_preference=preference,
-        include_invalidated=req.include_invalidated,
-        source_refs=req.source_refs,
-        query_threshold=req.query_threshold,
     )
 
 

@@ -87,6 +87,7 @@ from potpie_context_engine.core.ports.graph_service import (
     GraphReadRequest,
     bound_graph_read_result,
     GraphReadResult,
+    TimelineResolveRequest,
     normalize_read_detail,
     normalize_read_relations,
 )
@@ -218,8 +219,11 @@ class DefaultGraphService:
             freshness_preference=request.freshness_preference,
             include_invalidated=request.include_invalidated,
             code_roots=tuple(request.code_roots),
-            timeline_verb_classes=request.timeline_verb_classes,
-            scan_all_timeline_candidates=request.scan_all_timeline_candidates,
+            timeline_verb_classes=(
+                request.verb_classes
+                if isinstance(request, TimelineResolveRequest)
+                else None
+            ),
             metadata={
                 "mode": request.mode,
                 "source_policy": request.source_policy,

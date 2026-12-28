@@ -158,8 +158,7 @@ class ReadOrchestrator:
         direction: str | None = None,
         code_roots: tuple[str, ...] = (),
         metadata: Mapping[str, Any] | None = None,
-        timeline_verb_classes: frozenset[str] = frozenset(),
-        scan_all_timeline_candidates: bool = False,
+        timeline_verb_classes: frozenset[str] | None = None,
     ) -> AgentEnvelope:
         intent = normalize_context_intent(intent)
         resolved = includes_for_request(intent, include or [], exclude or [])
@@ -181,7 +180,6 @@ class ReadOrchestrator:
             direction=direction,
             code_roots=tuple(code_roots),
             timeline_verb_classes=timeline_verb_classes,
-            scan_all_timeline_candidates=scan_all_timeline_candidates,
         )
         results: list[IncludeResult] = []
         extra_unsupported: list[UnsupportedInclude] = []

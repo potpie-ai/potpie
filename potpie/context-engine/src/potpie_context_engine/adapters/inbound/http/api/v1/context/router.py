@@ -56,7 +56,7 @@ from potpie_context_engine.domain.ports.policy import (
     REASON_UNKNOWN_POT,
     PolicyDecision,
 )
-from potpie_context_engine.core.ports.agent_context import ResolveRequest
+from potpie_context_engine.core.ports.graph_service import TimelineResolveRequest
 
 # Surfaces a client may self-declare via the untrusted ``X-Potpie-Client``
 # header. ``system``/``webhook`` are deliberately excluded — those are
@@ -1012,7 +1012,7 @@ def create_context_router(
                     status_code=422, detail="window is out of range"
                 ) from exc
         envelope = container.graph.resolve(
-            ResolveRequest(
+            TimelineResolveRequest(
                 pot_id=pot_id,
                 include=("timeline",),
                 scope={
@@ -1023,18 +1023,22 @@ def create_context_router(
                 include_invalidated=include_invalidated,
                 max_items=limit,
                 metadata={"http_timeline": True},
-                timeline_verb_classes=frozenset(
+                verb_classes=frozenset(
                     value.strip().lower()
                     for value in (verb_class or [])
                     if value.strip()
                 ),
-                scan_all_timeline_candidates=until is not None,
             )
         )
         envelope_payload = envelope.to_dict()
 
         items: list[dict[str, Any]] = []
-        for entry in envelope_payload.get("items", []):
+        # The shared evidence envelope puts the strongest evidence first.
+        for entry in sorted(
+            envelope_payload.get("items", []),
+            key=lambda entry: (entry.get("payload") or {}).get("occurred_at") or "",
+            reverse=True,
+        ):
             payload = entry.get("payload") or {}
             items.append(
                 {

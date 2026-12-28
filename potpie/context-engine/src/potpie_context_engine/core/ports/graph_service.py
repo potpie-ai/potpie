@@ -60,6 +60,13 @@ class DataPlaneStatus:
     detail: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class TimelineResolveRequest(ResolveRequest):
+    """Timeline endpoint options, local to the data-plane service."""
+
+    verb_classes: frozenset[str] = frozenset()
+
+
 # --- Graph Surface Lite DTOs ------------------------------------------------
 
 
@@ -596,6 +603,7 @@ __all__ = [
     "GraphReadRequest",
     "GraphReadResult",
     "GraphService",
+    "TimelineResolveRequest",
     "normalize_read_detail",
     "normalize_read_relations",
     "read_item_for_detail",
