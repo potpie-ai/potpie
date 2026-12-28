@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
 use potpie_core::claims::{newest_first, ClaimRow, UtcMicros};
-use potpie_core::identity::{short_entity_key, short_name};
+use potpie_core::identity::{short_entity_key, short_name, MAX_NAME_BYTES};
 use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::ONTOLOGY_VERSION;
 use potpie_core::protocol::requests::HistoryRequest;
@@ -23,7 +23,7 @@ use crate::read::fields;
 /// What a request asks for, with blank names left out.
 struct Filter<'a> {
     entity: Option<String>,
-    claim: Option<&'a str>,
+    claim: Option<String>,
     subgraph: Option<String>,
     plan: Option<&'a str>,
     mutation: Option<&'a str>,
@@ -36,7 +36,7 @@ impl<'a> Filter<'a> {
         let micros = |time: Option<Timestamp>| time.map(|time| UtcMicros(time.utc_micros()));
         Self {
             entity: name(&request.entity_key).map(short_entity_key),
-            claim: name(&request.claim_key),
+            claim: name(&request.claim_key).map(str::to_owned),
             subgraph: name(&request.subgraph).map(short_name),
             plan: name(&request.plan_id),
             mutation: name(&request.mutation_id),
@@ -78,8 +78,41 @@ impl<'a> Filter<'a> {
                 leaving
             }
         };
-        claims.retain(|claim| self.claim.is_none_or(|key| claim.claim_key == key));
+        claims.retain(|claim| {
+            self.claim
+                .as_deref()
+                .is_none_or(|key| claim.claim_key == key)
+        });
         Ok(claims)
+    }
+
+    /// UPG-13: A claim key that is too long for the stores is the one that a
+    /// claim had before an upgrade shortened its names. It means the claim's key
+    /// of today, which the claim keeps beside it.
+    fn find_claim_key(&mut self, graph: &ScopedGraph<'_>) -> Result<(), BoundaryError> {
+        let Some(asked) = self
+            .claim
+            .as_deref()
+            .filter(|key| key.len() > MAX_NAME_BYTES)
+        else {
+            return Ok(());
+        };
+        let all = ClaimQueryFilter {
+            include_invalidated: true,
+            ..Default::default()
+        };
+        let claims = graph.find_claims(&all)?;
+        let found = claims.into_iter().find(|claim| {
+            claim
+                .properties
+                .get("legacy_claim_key")
+                .and_then(Value::as_str)
+                == Some(asked)
+        });
+        if let Some(found) = found {
+            self.claim = Some(found.claim_key);
+        }
+        Ok(())
     }
 
     /// Whether something that started then is in the window (HST-2).
@@ -99,7 +132,7 @@ impl<'a> Filter<'a> {
             let ends = [&edge.from_entity_key, &edge.to_entity_key];
             let has_end = |key| ends.iter().any(|end| *end == key);
             entity.is_none_or(has_end)
-                && is(self.claim, text("claim_key"))
+                && is(self.claim.as_deref(), text("claim_key"))
                 && is(subgraph, text("subgraph"))
         });
         let ended = change.invalidations.iter().any(|one| {
@@ -109,7 +142,7 @@ impl<'a> Filter<'a> {
                 .chain(&one.target_entity_key);
             let has_key = |key| one.closed.iter().any(|claim| claim.claim_key == key);
             entity.is_none_or(|key| ends.any(|end| end == key))
-                && self.claim.is_none_or(has_key)
+                && self.claim.as_deref().is_none_or(has_key)
                 && is(subgraph, one.subgraph.as_deref())
         });
         let only_entity = self.claim.is_none() && self.subgraph.is_none();
@@ -161,7 +194,8 @@ pub(crate) fn history(
 ) -> Result<GraphHistoryResult, BoundaryError> {
     let limit = finding_limit(request.limit);
     let pot_id = graph.pot_id();
-    let filter = Filter::new(request);
+    let mut filter = Filter::new(request);
+    filter.find_claim_key(graph)?;
     let mut plans = match filter.plan {
         Some(id) => store
             .get(pot_id, &id.into())

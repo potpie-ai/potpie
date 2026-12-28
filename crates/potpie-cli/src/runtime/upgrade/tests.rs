@@ -224,7 +224,9 @@ fn an_upgrade_shortens_names_that_the_stores_cannot_hold() {
     let legacy = serde_json::json!({"claim_key": old[0]["claim_key"]});
     let history = ask(dir.path(), pot, "history", current);
     assert_eq!(history_record_ids(&history), [&old[0]["record_id"]]);
-    assert!(history_record_ids(&ask(dir.path(), pot, "history", legacy)).is_empty());
+    let history = ask(dir.path(), pot, "history", legacy);
+    assert_eq!(history_record_ids(&history), [&old[0]["record_id"]]);
+    assert_eq!(decided.properties["legacy_claim_key"], old[0]["claim_key"]);
 
     // The same decision again is the one that is there.
     let summary = "Use LMDB for the graph store because it needs no server and ".repeat(12);
@@ -340,10 +342,10 @@ fn an_upgrade_that_stopped_goes_on() {
         let dir = home("2.1.0");
         let home = &fs::canonicalize(dir.path()).unwrap();
         // One that stopped before its switch leaves the old home current.
-        drop(Attempt::convert(home, 3, None, &no_env).unwrap());
+        drop(Attempt::convert(home, home, 3, None, &no_env).unwrap());
         assert!(matches!(find(home).unwrap(), Found::Old(3)));
 
-        let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+        let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
         let switched = attempt.switched.clone();
         let backup = home.join("backups").join(&switched.backup);
         fs::create_dir_all(&backup).unwrap();
@@ -368,34 +370,198 @@ fn an_upgrade_that_stopped_goes_on() {
 }
 
 /// UPG-5: an old release that takes no lock writes while the upgrade runs.
+/// UPG-14: the pot keeps every plan, receipt and inbox item of the old home as
+/// it was, and what a claim had that its new form cannot hold.
 #[test]
-fn a_write_during_the_upgrade_is_never_lost_in_silence() {
+fn an_upgrade_keeps_what_the_new_records_cannot_hold() {
+    let dir = home("2.1.0");
+    let graph = dir.path().join("graph.json");
+    let mut old: Value = read_json(&graph).unwrap().unwrap();
+    let row = &mut old["rows"][0];
+    let id = row["record_id"].as_str().unwrap().to_owned();
+    row["valid_at"] = "2026-12-24T16:41:43.237177+05:30".into();
+    row["uuid"] = "the-old-uuid".into();
+    row["source_refs"] = serde_json::json!(["pr:1", { "kind": "ticket", "id": 7 }]);
+    row["properties"]["note"] = "kept".into();
+    row["note"] = "shadowed".into();
+    fs::write(&graph, old.to_string()).unwrap();
+    let plans: Vec<Value> = {
+        let database = rusqlite::Connection::open(dir.path().join("graph_plans.sqlite")).unwrap();
+        let mut rows = database.prepare("SELECT record FROM plans").unwrap();
+        let rows = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(|one| serde_json::from_str(&one.unwrap()).unwrap())
+            .collect()
+    };
+    let inbox: Value = read_json(&dir.path().join("graph_inbox.json"))
+        .unwrap()
+        .unwrap();
+
+    upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    let options = LocalStoreOptions::default();
+    let store = LmdbStore::open(dir.path().join("stores/graphs"), options).unwrap();
+    let whole = store.whole(&PotId(POT_3.to_owned())).unwrap();
+    let legacy = &whole.legacy;
+
+    let claim = &legacy[&format!("claim/{id}")];
+    assert_eq!(claim["uuid"], "the-old-uuid", "{claim}");
+    assert_eq!(
+        claim["times"]["valid_at"],
+        "2026-12-24T16:41:43.237177+05:30"
+    );
+    assert_eq!(claim["times"].as_object().unwrap().len(), 1, "{claim}");
+    assert_eq!(claim["source_refs"], old["rows"][0]["source_refs"]);
+    assert_eq!(claim["fields"], serde_json::json!({ "note": "shadowed" }));
+    let stored = whole.claims.iter().find(|one| one.record_id == id).unwrap();
+    assert_eq!(
+        stored.interval.valid_at.unwrap().to_iso8601(),
+        "2026-12-24T11:11:43.237177+00:00"
+    );
+    // A claim that loses nothing has no entry.
+    let claims = legacy.keys().filter(|key| key.starts_with("claim/"));
+    assert_eq!(claims.count(), 1, "{legacy:?}");
+
+    let mut statuses = BTreeSet::new();
+    for plan in &plans {
+        let key = format!("plan/{}", plan["plan_id"].as_str().unwrap());
+        assert_eq!(legacy.get(&key), Some(plan), "{key}");
+        statuses.insert(plan["status"].as_str().unwrap());
+    }
+    assert_eq!(
+        statuses,
+        BTreeSet::from(["committed", "invalid", "validated"])
+    );
+    let receipts = old["mutation_receipts"].as_array().unwrap();
+    for receipt in receipts {
+        let key = format!("receipt/{}", receipt["mutation_id"].as_str().unwrap());
+        assert_eq!(legacy.get(&key), Some(receipt), "{key}");
+    }
+    let mut items = Vec::new();
+    sources_items(&inbox, &mut items);
+    for item in &items {
+        let key = format!("inbox/{}", item["item_id"].as_str().unwrap());
+        assert_eq!(legacy.get(&key), Some(item), "{key}");
+    }
+    let kept = plans.len() + receipts.len() + items.len() + 1;
+    assert_eq!(legacy.len(), kept, "{legacy:?}");
+}
+
+/// The inbox items of an old inbox file, which nests them in maps.
+fn sources_items(value: &Value, found: &mut Vec<Value>) {
+    match value {
+        Value::Object(fields) if fields.contains_key("item_id") => found.push(value.clone()),
+        Value::Object(fields) => fields.values().for_each(|one| sources_items(one, found)),
+        Value::Array(list) => list.iter().for_each(|one| sources_items(one, found)),
+        _ => {}
+    }
+}
+
+/// UPG-14: documents of a pot that `pots.json` no longer names, and records
+/// of an old graph that no pot showed, are in the new stores, not only in the
+/// backup.
+#[test]
+fn an_upgrade_keeps_what_belongs_to_no_pot() {
+    let dir = home("2.1.0");
+    let resources = dir.path().join("resources");
+    let lost = "lost-pot-0123456789abcdef";
+    let own = resources.join(pot_dir_name(POT_3));
+    sources::copy(&own, &resources.join(lost)).unwrap();
+    let counters = resources.join(".revision-counters");
+    fs::create_dir_all(counters.join(lost)).unwrap();
+    fs::write(counters.join(lost).join("retired.txt"), "4").unwrap();
+    let stray = serde_json::json!({
+        "graph": "potpie",
+        "kind": "claim",
+        "properties": { "group_id": null, "name": "OWNS", "fact": "kept" },
+    });
+    let graph = dir.path().join("graph.json");
+    let mut old: Value = read_json(&graph).unwrap().unwrap();
+    old["strays"] = serde_json::json!([stray]);
+    fs::write(&graph, old.to_string()).unwrap();
+
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    let summary = report.summary();
+    assert!(
+        summary.contains(&format!("is in the pot {lost} now")),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(&format!("is in the pot {NO_POT} now")),
+        "{summary}"
+    );
+    assert!(!summary.contains("only in the backup"), "{summary}");
+    let doc = serde_json::json!({ "doc": "runbook" });
+    let listed = ask(dir.path(), lost, "resource_list", doc).to_string();
+    assert!(listed.contains("runbook"), "{listed}");
+
+    let options = LocalStoreOptions::default();
+    let texts = SqliteResourceStore::open(dir.path().join("stores/documents"), options).unwrap();
+    let pot = PotId(lost.to_owned());
+    assert_eq!(
+        texts.export(&pot).unwrap(),
+        texts.export(&PotId(POT_3.to_owned())).unwrap()
+    );
+    let store = LmdbStore::open(dir.path().join("stores/graphs"), options).unwrap();
+    let whole = store.whole(&PotId(NO_POT.to_owned())).unwrap();
+    assert_eq!(whole.legacy.values().collect::<Vec<_>>(), [&stray]);
+    assert!(whole.claims.is_empty() && whole.entities.is_empty());
+}
+
+/// UPG-5: a write that comes after the upgrade read the old files is in the
+/// new stores too.
+#[test]
+fn a_write_during_the_upgrade_reaches_the_new_stores() {
     let dir = home("2.1.0");
     let home = &fs::canonicalize(dir.path()).unwrap();
     let graph = home.join("graph.json");
 
-    let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+    let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
     let old = fs::read(&graph).unwrap();
     fs::write(&graph, b"{}").unwrap();
     assert_eq!(attempt.check().unwrap_err().code, "home_in_use");
     assert!(matches!(find(home).unwrap(), Found::Old(3)));
-    fs::write(&graph, old).unwrap();
+    fs::write(&graph, &old).unwrap();
 
-    let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+    let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
     attempt.check().unwrap();
-    fs::write(&graph, b"{}").unwrap();
-    let folder = home.join("resources/pot-new");
-    fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("meta.json"), b"{}").unwrap();
-    let report = attempt.switch().unwrap();
-    let late = ["graph.json", "resources/pot-new/meta.json"];
-    assert_eq!(report.late_writes, late);
-    assert_eq!(fs::read(report.backup.join("graph.json")).unwrap(), b"{}");
+    let claims = attempt.report.claims;
+    // An old release records a claim and adds an inbox item.
+    let mut written: Value = serde_json::from_slice(&old).unwrap();
+    let mut row = written["rows"][0].clone();
+    row["record_id"] = "late-claim".into();
+    row["claim_key"] = format!("{}:late", row["claim_key"].as_str().unwrap()).into();
+    written["rows"].as_array_mut().unwrap().push(row);
+    fs::write(&graph, written.to_string()).unwrap();
+    let inbox = home.join("graph_inbox.json");
+    let mut items: Value = read_json(&inbox).unwrap().unwrap();
+    let mut item = items["items"][POT_3]["graph-inbox:c3c015b8548a"].clone();
+    item["item_id"] = "graph-inbox:late".into();
+    items["items"][POT_3]["graph-inbox:late"] = item;
+    fs::write(&inbox, items.to_string()).unwrap();
+
+    let report = attempt.switch(None, &no_env).unwrap();
+    assert_eq!(report.late_writes, ["graph.json", "graph_inbox.json"]);
+    assert_eq!(report.claims, claims + 1);
+    assert_eq!(
+        fs::read(report.backup.join("graph.json")).unwrap(),
+        written.to_string().as_bytes()
+    );
+    let options = LocalStoreOptions::default();
+    let store = LmdbStore::open(home.join(STORES).join("graphs"), options).unwrap();
+    let whole = store.whole(&PotId(POT_3.to_owned())).unwrap();
+    assert!(whole.claims.iter().any(|one| one.record_id == "late-claim"));
+    assert!(whole
+        .inbox
+        .iter()
+        .any(|one| one.item_id == "graph-inbox:late"));
+    assert!(!home.join(PARTIAL).exists() && !home.join(STALE).exists());
+    drop(store);
+    stores_folder(home).unwrap();
 }
 
-/// UPG-5: the write can be the first one to its file.
+/// UPG-5: the write can be the first one to its file. A graph that only a
+/// Python release reads waits for one, and no store opens until then.
 #[test]
-fn a_file_that_is_new_during_the_upgrade_is_never_lost_in_silence() {
+fn a_file_that_is_new_during_the_upgrade_is_never_lost() {
     let outside = tempfile::tempdir().unwrap();
     let outside = fs::canonicalize(outside.path()).unwrap().join("falkor.db");
     let named = outside.to_str().unwrap().to_owned();
@@ -416,13 +582,20 @@ fn a_file_that_is_new_during_the_upgrade_is_never_lost_in_silence() {
             fs::write(home.join(CONFIG_FILENAME), falkor).unwrap();
         }
         for is_late in [false, true] {
-            let attempt = Attempt::convert(home, 3, None, env).unwrap();
+            let attempt = Attempt::convert(home, home, 3, None, env).unwrap();
             attempt.check().unwrap();
             if is_late {
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
                 fs::write(&file, b"{}").unwrap();
             }
-            let late = attempt.switch().unwrap().late_writes;
+            let switched = attempt.switch(None, env);
+            if is_late && is_graph {
+                assert_eq!(switched.unwrap_err().code, "old_release_needed", "{name}");
+                let refused = stores_folder(home).unwrap_err();
+                assert_eq!(refused.code, "old_release_needed", "{name}");
+                continue;
+            }
+            let late = switched.unwrap().late_writes;
             assert_eq!(late.len(), usize::from(is_late), "{name}: {late:?}");
             assert!(late.iter().all(|one| one.ends_with(name)), "{late:?}");
             restore(home).unwrap();
@@ -647,7 +820,7 @@ fn a_new_home_without_its_marker_keeps_its_stores() {
 fn stores_that_were_never_used_are_made_again() {
     let dir = home("2.1.0");
     let home = &fs::canonicalize(dir.path()).unwrap();
-    drop(Attempt::convert(home, 3, None, &no_env).unwrap());
+    drop(Attempt::convert(home, home, 3, None, &no_env).unwrap());
     fs::rename(home.join(PARTIAL), home.join(STORES)).unwrap();
     let report = upgrade(home, None, &no_env).unwrap().unwrap();
     assert_eq!(report.claims, 9);

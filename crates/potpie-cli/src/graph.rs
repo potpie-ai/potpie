@@ -315,7 +315,8 @@ pub enum GraphCmd {
         #[arg(long, visible_alias = "no-resources")]
         graph_only: bool,
     },
-    /// Merge a snapshot from a JSON file into the pot.
+    /// Merge a snapshot into the pot, from a JSON file or from a folder that
+    /// Potpie 2.1 or earlier exported.
     Import {
         file: PathBuf,
         /// Leave the documents of the snapshot out.
@@ -888,7 +889,7 @@ async fn run(
                 "--yes",
                 "importing a snapshot changes the graph",
             )?;
-            let mut snapshot = read_json(Some(&file))?;
+            let mut snapshot = read_snapshot(&file)?;
             if graph_only {
                 if let Some(snapshot) = snapshot.as_object_mut() {
                     snapshot.remove("resources");
@@ -1372,6 +1373,99 @@ fn snapshot_answer(
         }
     }
     answer
+}
+
+/// Reads a snapshot from a JSON file, or from a folder of the layout that Python
+/// releases exported: `manifest.json`, the two files that it names, and the
+/// documents under `resources`. A folder is read whole before anything is sent.
+fn read_snapshot(path: &Path) -> Result<serde_json::Value, ClientError> {
+    if !path.is_dir() {
+        return read_json(Some(path));
+    }
+    let refuse = |message: String| ClientError::validation("invalid_snapshot", message);
+    // A link could lead the import to files outside the folder.
+    let plain = |relative: &str| -> Result<PathBuf, ClientError> {
+        let mut at = path.to_path_buf();
+        for part in relative.split('/') {
+            at.push(part);
+            if at.is_symlink() {
+                return Err(refuse(format!("the snapshot has a link: {}", at.display())));
+            }
+        }
+        Ok(at)
+    };
+    if path.is_symlink() {
+        return Err(refuse(format!(
+            "the snapshot folder is a link: {}",
+            path.display()
+        )));
+    }
+    let read = |relative: &str| -> Result<serde_json::Value, ClientError> {
+        let file = plain(relative)?;
+        let text = std::fs::read_to_string(&file)
+            .map_err(|error| refuse(format!("{}: {error}", file.display())))?;
+        serde_json::from_str(&text).map_err(|error| refuse(format!("{}: {error}", file.display())))
+    };
+    let manifest = read("manifest.json")?;
+    if manifest["format_version"].as_str() != Some("2") {
+        let found = &manifest["format_version"];
+        return Err(refuse(format!(
+            "the snapshot folder has format {found}; this release reads 2"
+        )));
+    }
+    let file_of = |field: &str, default: &str| match &manifest[field] {
+        serde_json::Value::Null => Ok(default.to_owned()),
+        serde_json::Value::String(name) if is_part_name(name) => Ok(name.clone()),
+        other => Err(refuse(format!("the manifest names {other} as its {field}"))),
+    };
+    let entities = read(&file_of("entities", "entities.json")?)?;
+    let claims = read(&file_of("claims", "claims.json")?)?;
+    if !entities.is_array() || !claims.is_array() {
+        return Err(refuse(
+            "the entities and claims of a snapshot are lists".to_owned(),
+        ));
+    }
+    let mut payload = serde_json::json!({
+        "format_version": "2",
+        "pot_id": manifest["pot_id"],
+        "entities": entities,
+        "claims": claims,
+    });
+    if let Some(resources) = manifest.get("resources") {
+        if resources["format_version"].as_str() != Some("1") {
+            let found = &resources["format_version"];
+            return Err(refuse(format!(
+                "the documents have format {found}; this release reads 1"
+            )));
+        }
+        let Some(names) = resources["files"].as_array() else {
+            return Err(refuse("the manifest lists no document files".to_owned()));
+        };
+        let mut files = serde_json::Map::new();
+        for listed in names {
+            let name = listed
+                .as_str()
+                .filter(|name| !name.contains('\\') && name.split('/').all(is_part_name));
+            let Some(name) = name else {
+                return Err(refuse(format!(
+                    "the manifest names the document file {listed}"
+                )));
+            };
+            let file = plain(&format!("resources/{name}"))?;
+            let text = std::fs::read_to_string(&file)
+                .map_err(|error| refuse(format!("{}: {error}", file.display())))?;
+            if files.insert(name.to_owned(), text.into()).is_some() {
+                return Err(refuse(format!("the manifest lists {name} twice")));
+            }
+        }
+        payload["resources"] = serde_json::json!({ "format_version": "1", "files": files });
+    }
+    Ok(payload)
+}
+
+/// Whether `name` is one part of a path, such as a file name.
+fn is_part_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\'])
 }
 
 /// Reads a JSON file, or stdin without a path or with `-`.

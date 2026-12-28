@@ -35,8 +35,10 @@ fn name(prefix: &str, bytes: usize) -> String {
     format!("{prefix}{}", "x".repeat(bytes - prefix.len()))
 }
 
+/// MUT-9 and UPG-13: a write that names a key of an older release reaches the
+/// record that the upgrade shortened.
 #[test]
-fn a_long_name_is_refused_or_stored_but_never_unknown() {
+fn a_long_name_writes_where_an_upgrade_puts_it() {
     let home = tempfile::tempdir().unwrap();
     let pot = pot(&home);
     let write = |field: &str, value: String| {
@@ -48,23 +50,42 @@ fn a_long_name_is_refused_or_stored_but_never_unknown() {
         let mutation = json!({ "operations": [operation] });
         let request = json!({ "mutation": mutation, "approved_by": "me" });
         let plan = ask(&pot, "propose", request).unwrap();
-        if plan["ok"] == true {
-            let commit = json!({ "plan_id": plan["plan_id"] });
-            assert_eq!(ask(&pot, "commit", commit).unwrap()["ok"], true);
-        }
-        plan
+        assert_eq!(plan["ok"], true, "{field}: {plan}");
+        let commit = json!({ "plan_id": plan["plan_id"] });
+        assert_eq!(ask(&pot, "commit", commit).unwrap()["ok"], true);
     };
-    for (field, prefix) in [
-        ("subject", "service:"),
-        ("object", "team:"),
-        ("environment", ""),
-        ("subgraph", ""),
+    let claims = |field: &str, value: &str| {
+        let read = json!({ "version": 2, "include_resources": false });
+        let answer = ask(&pot, "export_snapshot", read).unwrap();
+        let claims = answer["payload"]["claims"].as_array().unwrap().clone();
+        claims.into_iter().filter(|one| one[field] == value).count()
+    };
+    for (field, stored, prefix) in [
+        ("subject", "subject_key", "service:"),
+        ("object", "object_key", "team:"),
+        ("environment", "environment", ""),
+        ("subgraph", "subgraph", ""),
     ] {
-        let longest = write(field, name(prefix, 511));
-        assert_eq!(longest["ok"], true, "{field}: {longest}");
-        let refused = write(field, name(prefix, 512));
-        assert_eq!(refused["ok"], false, "{field}");
-        assert_eq!(refused["issues"][0]["code"], "name_too_long", "{refused}");
+        let longest = name(prefix, 511);
+        write(field, longest.clone());
+        assert_eq!(claims(stored, &longest), 1, "{field}");
+        let long = name(prefix, 512);
+        let short = match prefix {
+            "" => potpie_core::identity::short_name(&long),
+            _ => potpie_core::identity::short_entity_key(&long),
+        };
+        assert!(short.len() <= 511 && short != long, "{field}");
+        write(field, long.clone());
+        // Upper case is the same entity key, and another environment name.
+        if !prefix.is_empty() {
+            write(
+                field,
+                long.to_uppercase()
+                    .replacen(&prefix.to_uppercase(), prefix, 1),
+            );
+        }
+        assert_eq!(claims(stored, &short), 1, "{field}");
+        assert_eq!(claims(stored, &long), 0, "{field}");
     }
 }
 

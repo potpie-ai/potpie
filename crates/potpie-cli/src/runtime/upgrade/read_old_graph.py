@@ -70,48 +70,61 @@ def pages(graph, match, fields):
         after = rows[-1][0]
 
 
-def read_falkordb_graph(graph, wanted, out):
-    """Add the records of one graph. `wanted` says which pots count."""
-    known = wanted
+def read_falkordb_graph(graph, graph_name, wanted, out):
+    """Add the records of one graph. `wanted` says which pots count. A record
+    of another pot, which no pot of the release showed, is kept as it is."""
 
-    def wanted(pot):
-        if not isinstance(pot, str):
-            out["strays"] += 1
-        return known(pot)
+    def stray(kind, props, labels=None):
+        record = {"graph": graph_name, "kind": kind, "properties": plain(props)}
+        if labels is not None:
+            record["labels"] = list(labels)
+        out["strays"].append(record)
 
     for labels, props in pages(graph, "(x:Entity)", "labels(x), properties(x)"):
+        if not wanted(props.get("group_id")):
+            stray("entity", props, labels)
+            continue
         pot, key = props.pop("group_id", None), props.pop("entity_key", None)
-        if wanted(pot):
-            out["labels"].append([pot, key, [one for one in labels if one != "Entity"]])
-            out["entity_properties"].append([pot, key, decoded(props)])
+        out["labels"].append([pot, key, [one for one in labels if one != "Entity"]])
+        out["entity_properties"].append([pot, key, decoded(props)])
     for (props,) in pages(graph, "()-[x:RELATES_TO]->()", "properties(x)"):
+        if not wanted(props.get("group_id")):
+            stray("claim", props)
+            continue
         pot = props.pop("group_id", None)
-        if wanted(pot):
-            row = decoded(props)
-            row.pop("exact_text_tokens", None)
-            row["predicate"] = row.pop("name", None)
-            out["rows"].append({"pot_id": pot, "native": True, **row})
+        row = decoded(props)
+        row.pop("exact_text_tokens", None)
+        row["predicate"] = row.pop("name", None)
+        out["rows"].append({"pot_id": pot, "native": True, **row})
     for (props,) in pages(graph, "(x:PotpieRevision)", "properties(x)"):
         pot = props.get("pot_id")
-        if wanted(pot):
-            out["graph_revisions"][pot] = props.get("version")
-            if props.get("journal"):
-                out["journals"].append(pot)
+        if not wanted(pot):
+            stray("revision", props)
+            continue
+        out["graph_revisions"][pot] = props.get("version")
+        if props.get("journal"):
+            out["journals"].append(pot)
     for (props,) in pages(graph, "(x:PotpieMutationReceipt)", "properties(x)"):
         pot = props.get("pot_id")
-        if wanted(pot):
-            out["mutation_receipts"].append(
-                {
-                    "pot_id": pot,
-                    "mutation_id": props.get("mutation_id"),
-                    "batch_fingerprint": props.get("fingerprint"),
-                    "counts": [
-                        props.get(name)
-                        for name in ("entities", "edges", "deletes", "invalidations")
-                    ],
-                    "result": json.loads(unpacked(props.get("payload") or "{}")),
-                }
-            )
+        if not wanted(pot):
+            stray("receipt", props)
+            continue
+        out["mutation_receipts"].append(
+            {
+                "pot_id": pot,
+                "mutation_id": props.get("mutation_id"),
+                "batch_fingerprint": props.get("fingerprint"),
+                "counts": [
+                    props.get(name)
+                    for name in ("entities", "edges", "deletes", "invalidations")
+                ],
+                "result": json.loads(unpacked(props.get("payload") or "{}")),
+                # Everything else that the receipt had, which the new one cannot hold.
+                "properties": {
+                    key: value for key, value in plain(props).items() if key != "payload"
+                },
+            }
+        )
 
 
 def read_falkordb(database, client, base):
@@ -123,7 +136,7 @@ def read_falkordb(database, client, base):
         "graph_revisions": {},
         "mutation_receipts": [],
         "journals": [],
-        "strays": 0,
+        "strays": [],
     }
     names = {
         one.decode() if isinstance(one, bytes) else one
@@ -136,7 +149,7 @@ def read_falkordb(database, client, base):
     }
     for pot, name in sorted(own.items()):
         read_falkordb_graph(
-            database.select_graph(name), lambda one, pot=pot: one == pot, out
+            database.select_graph(name), name, lambda one, pot=pot: one == pot, out
         )
     if base in names:
         # A pot that has its own graph left this one. What is still here of it
@@ -147,6 +160,7 @@ def read_falkordb(database, client, base):
         } | set(own)
         read_falkordb_graph(
             database.select_graph(base),
+            base,
             lambda one: isinstance(one, str) and one not in moved,
             out,
         )

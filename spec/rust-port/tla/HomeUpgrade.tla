@@ -7,7 +7,9 @@
 (* the one step that switches the home. The upgrade can stop at every      *)
 (* step, and the power can fail, which loses what was not synced. A writer *)
 (* of an old release that takes no lock can write until its files are      *)
-(* gone. A person can ask for the old home back. After the upgrade, the    *)
+(* gone, and a write that came after the upgrade read the old stores is    *)
+(* converted into the new ones before they are used. A person can ask for  *)
+(* the old home back. After the upgrade, the                               *)
 (* home can lose format.json, its catalog of pots, or a file of the backup.*)
 (***************************************************************************)
 EXTENDS Integers
@@ -22,7 +24,8 @@ CONSTANTS
   GuardRestore, \* whether a new write rules out going back
   KeepUsed,     \* whether an upgrade refuses new stores that were in use
   CheckBackup,  \* whether going back needs every file of the backup
-  CountStores   \* whether going back finds writes without the catalog
+  CountStores,  \* whether going back finds writes without the catalog
+  CarryLate     \* whether a late write is converted into the new stores
 
 VARIABLES
   format,       \* what format.json says
@@ -106,11 +109,14 @@ Fence ==
                  accepted, files>>
 
 \* Nothing can change the old stores now, so this comparison is the last one.
+\* Nobody has used the new stores yet, so a late write is converted into them.
 Tell ==
   /\ pc = "tell"
-  /\ told' = IF Recheck THEN old - new ELSE 0
+  /\ IF CarryLate
+       THEN new' = old /\ told' = 0
+       ELSE new' = new /\ told' = IF Recheck THEN old - new ELSE 0
   /\ said' = TRUE /\ pc' = "idle"
-  /\ UNCHANGED <<format, old, place, new, whole, synced, added, seen, stops,
+  /\ UNCHANGED <<format, old, place, whole, synced, added, seen, stops,
                  accepted, files>>
 
 \* Whoever opens a home in format 4 first finishes what the upgrade left.
@@ -173,6 +179,9 @@ CompleteHome ==
 \* The new release works only on a home whose missing old writes were named.
 NothingLostInSilence ==
   (format = 4 /\ said) => place = "backup" /\ old = new + told
+
+\* The new stores have every write of the old ones before they are used.
+NothingOnlyInBackup == (format = 4 /\ said) => new = old
 
 NewWritesStay == added = accepted
 

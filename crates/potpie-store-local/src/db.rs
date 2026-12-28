@@ -17,7 +17,7 @@ use potpie_core::journal::{JournalLimits, JournalState};
 use potpie_store::{ClaimFacts, DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
 use roaring::RoaringBitmap;
 
-pub const MAX_NAMED_DBS: u32 = 21;
+pub const MAX_NAMED_DBS: u32 = 22;
 /// How many reads all processes together can have open on one pot. LMDB allows
 /// 126 by default, and the engine runs two for each core. The process that opens
 /// a pot first sets the size for all that join it.
@@ -114,6 +114,9 @@ pub struct PotDb {
     /// The start of each claim that has an end, under [`end_entry`]'s key. It is
     /// only as good as [`PotDb::has_every_end`] says (`MAP-3`).
     pub claim_ends: Database<Bytes, I64<BE>>,
+    /// What an upgrade read from a Python release and could not put anywhere
+    /// else, as JSON under `<kind>/<id>` (`UPG-14`). Only an upgrade writes it.
+    pub legacy: Database<Str, Bytes>,
     /// Revision-keyed hot RoaringBitmap cache invalidated on every write commit.
     bitmap_cache: RwLock<HotBitmapCache>,
     write_epoch: AtomicU64,
@@ -220,11 +223,12 @@ impl PotDb {
         wtxn.commit().map_err(map_heed_err)?;
         // An older build made the pots that lack this table, and one of them can
         // have a full map.
-        let claim_ends = loop {
+        let (claim_ends, legacy) = loop {
             let made = env.write_txn().and_then(|mut wtxn| {
-                let table = env.create_database(&mut wtxn, Some("claim_ends"))?;
+                let ends = env.create_database(&mut wtxn, Some("claim_ends"))?;
+                let legacy = env.create_database(&mut wtxn, Some("legacy"))?;
                 wtxn.commit()?;
-                Ok(table)
+                Ok((ends, legacy))
             });
             let size = match made {
                 Err(heed::Error::Mdb(MdbError::MapFull)) => env.info().map_size * 2,
@@ -261,6 +265,7 @@ impl PotDb {
             idx_word,
             claim_pending,
             claim_ends,
+            legacy,
             bitmap_cache: RwLock::new(HotBitmapCache::default()),
             write_epoch: AtomicU64::new(1),
             resize_gate: RwLock::new(()),
