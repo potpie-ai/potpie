@@ -2,7 +2,7 @@
 //! (`UPG-15` and `UPG-16`). Both keep their data in `stores`.
 
 use potpie_store::ResourceIndex;
-use potpie_store_local::upgrade::{compare_pot, rewrite_pot, same_bytes, Difference};
+use potpie_store_local::upgrade::{compare_pot, rewrite_pot, Difference};
 use potpie_store_local::{journal, resources, vector};
 
 use super::*;

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use potpie_core::identity::pot_dir_name;
 use potpie_store::{LocalStoreOptions, PotId, ResourceStore, StoreError};
 use potpie_store_local::adopt::WholePot;
+use potpie_store_local::upgrade::same_bytes;
 use potpie_store_local::{LmdbStore, SqliteResourceStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -773,31 +774,18 @@ impl<'a> Attempt<'a> {
             to_propose_again,
             ..Report::default()
         };
-        let mut start = BTreeMap::new();
         let mut made = BTreeMap::new();
-        {
-            let options = LocalStoreOptions::default();
-            let graphs = LmdbStore::open(staging.join("graphs"), options)?;
-            let texts = SqliteResourceStore::open(staging.join("documents"), options)?;
-            for (id, pot) in pots {
-                let old = sources::documents(source, &folders[&id])?;
-                let pot_id = PotId(id.clone());
-                if !pot.is_empty() {
-                    graphs.adopt(&pot_id, &pot)?;
-                }
-                if !old.documents.is_empty() || !old.highest.is_empty() {
-                    texts.adopt(&pot_id, &old.documents, &old.highest, pot.revision)?;
-                }
-                report.pots += 1;
-                report.entities += pot.entities.len();
-                report.claims += pot.claims.len();
-                report.plans += pot.plans.len();
-                report.inbox_items += pot.inbox.len();
-                report.documents += old.documents.len();
-                start.insert(id.clone(), content(&graphs, &texts, &pot_id)?);
-                made.insert(id, (pot, old));
-            }
+        for (id, pot) in pots {
+            let old = sources::documents(source, &folders[&id])?;
+            report.pots += 1;
+            report.entities += pot.entities.len();
+            report.claims += pot.claims.len();
+            report.plans += pot.plans.len();
+            report.inbox_items += pot.inbox.len();
+            report.documents += old.documents.len();
+            made.insert(id, (pot, old));
         }
+        let start = write_stores(&staging, &made, |_, _, _| Ok(()))?;
         let old = leftovers::Old {
             home: source,
             graph: &graph,
@@ -847,32 +835,50 @@ impl<'a> Attempt<'a> {
         })
     }
 
-    /// Opens the new stores again, now that they are synced, and compares all
-    /// that they hold with what was read (`UPG-6`).
+    /// Compares the new stores, now that they are synced, with what was read
+    /// (`UPG-6`). It writes them a second time and reads that copy back. The
+    /// first ones must then have the same bytes, so this covers each table and
+    /// index, also one that no read shows.
     fn compare(&self) -> Result<(), UpgradeError> {
         let staging = self.home.join(PARTIAL);
-        {
-            let options = LocalStoreOptions::default();
-            let graphs = LmdbStore::open(staging.join("graphs"), options)?;
-            let texts = SqliteResourceStore::open(staging.join("documents"), options)?;
-            for (id, (pot, old)) in &self.pots {
-                let pot_id = PotId(id.clone());
-                if !pot.is_empty() {
-                    same(id, "records", graphs.whole(&pot_id)? == *pot)?;
-                }
-                if !old.documents.is_empty() || !old.highest.is_empty() {
-                    same(id, "documents", texts.export(&pot_id)? == old.documents)?;
-                    let mut highest: BTreeMap<_, _> = old.highest.iter().cloned().collect();
-                    for (slug, revisions) in &old.documents {
-                        let last = revisions.last().map_or(0, |last| last.manifest.revision);
-                        let known = highest.entry(slug.clone()).or_default();
-                        *known = last.max(*known);
-                    }
-                    let kept = texts.highest(&pot_id)?;
-                    same(id, "revision counts", kept.into_iter().eq(highest))?;
-                }
+        let scratch = staging.join("scratch");
+        remove(&scratch)?;
+        // An old graph can be packed, and its size does not say this one.
+        let free = fs4::available_space(self.home).map_err(|error| io(self.home, error))?;
+        check_space(sources::size(&staging), free)?;
+        write_stores(&scratch, &self.pots, |graphs, texts, id| {
+            let (pot, old) = &self.pots[id];
+            let pot_id = PotId(id.to_owned());
+            if !pot.is_empty() {
+                same(id, "records", graphs.whole(&pot_id)? == *pot)?;
             }
+            if !old.documents.is_empty() || !old.highest.is_empty() {
+                same(id, "documents", texts.export(&pot_id)? == old.documents)?;
+                let mut highest: BTreeMap<_, _> = old.highest.iter().cloned().collect();
+                for (slug, revisions) in &old.documents {
+                    let last = revisions.last().map_or(0, |last| last.manifest.revision);
+                    let known = highest.entry(slug.clone()).or_default();
+                    *known = last.max(*known);
+                }
+                let kept = texts.highest(&pot_id)?;
+                same(id, "revision counts", kept.into_iter().eq(highest))?;
+            }
+            Ok(())
+        })?;
+        for kind in ["graphs", "documents"] {
+            let (new, again) = (staging.join(kind), scratch.join(kind));
+            let Some(file) = difference(&new, &again)? else {
+                continue;
+            };
+            let name = file.strip_prefix(&staging).unwrap_or(&file).display();
+            let is_in = |id: &&String| file.starts_with(new.join(pot_dir_name(id)));
+            let pot = self.pots.keys().find(is_in);
+            let pot = pot.map_or(String::new(), |id| format!(" of pot {id}"));
+            let message = format!("the file {name}{pot} is not as the conversion wrote it");
+            return Err(UpgradeError::new("upgrade_incomplete", message)
+                .next("the old data is as it was; try again, and report this if it comes back"));
         }
+        remove(&scratch)?;
         sync_all(&staging)
     }
 
@@ -1430,6 +1436,54 @@ fn content(
     pot_id: &PotId,
 ) -> Result<[String; 2], UpgradeError> {
     Ok([graphs.content_hash(pot_id)?, texts.content_hash(pot_id)?])
+}
+
+/// Writes `pots` into new stores in `folder`. Two calls write the same bytes,
+/// except in `lock.mdb` (`UPG-6`), so nothing here may depend on the time, on
+/// chance or on the order of a hash map. `look` sees each pot after its write.
+/// Returns what [`Switched::start`] holds.
+fn write_stores(
+    folder: &Path,
+    pots: &BTreeMap<String, (WholePot, PotDocuments)>,
+    look: impl Fn(&LmdbStore, &SqliteResourceStore, &str) -> Result<(), UpgradeError>,
+) -> Result<BTreeMap<String, [String; 2]>, UpgradeError> {
+    let options = LocalStoreOptions::default();
+    let graphs = LmdbStore::open(folder.join("graphs"), options)?;
+    let texts = SqliteResourceStore::open(folder.join("documents"), options)?;
+    let mut start = BTreeMap::new();
+    for (id, (pot, old)) in pots {
+        let pot_id = PotId(id.clone());
+        if !pot.is_empty() {
+            graphs.adopt(&pot_id, pot)?;
+        }
+        if !old.documents.is_empty() || !old.highest.is_empty() {
+            texts.adopt(&pot_id, &old.documents, &old.highest, pot.revision)?;
+        }
+        start.insert(id.clone(), content(&graphs, &texts, &pot_id)?);
+        look(&graphs, &texts, id)?;
+    }
+    Ok(start)
+}
+
+/// The first file under `new` or `again` that is not the same in both, by its
+/// path under `new`. The lock file of LMDB names processes, and holds no data.
+fn difference(new: &Path, again: &Path) -> Result<Option<PathBuf>, UpgradeError> {
+    if new.is_dir() && again.is_dir() {
+        let mut names = sources::names(new)?;
+        names.extend(sources::names(again)?);
+        names.sort();
+        names.dedup();
+        for name in names.iter().filter(|name| *name != "lock.mdb") {
+            let found = difference(&new.join(name), &again.join(name))?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        return Ok(None);
+    }
+    let are_files = new.is_file() && again.is_file();
+    let is_same = are_files && same_bytes(new, again).map_err(|error| io(new, error))?;
+    Ok((!is_same).then(|| new.to_owned()))
 }
 
 fn same(pot: &str, what: &str, is_same: bool) -> Result<(), UpgradeError> {

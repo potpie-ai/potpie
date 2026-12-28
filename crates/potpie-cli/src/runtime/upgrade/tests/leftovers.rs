@@ -190,18 +190,128 @@ fn a_late_write_that_the_new_stores_cannot_have_keeps_the_backup() {
     }
 }
 
-/// UPG-6: the comparison comes before the switch.
+/// UPG-6: the comparison comes before the switch. It sees a lost legacy record,
+/// and the pots that `pots.json` does not list.
 #[test]
 fn new_stores_that_lost_something_do_not_replace_an_old_home() {
-    for kind in ["graphs", "documents"] {
+    let lost = "lost-pot-0123456789abcdef";
+    for (kind, pot, only_legacy) in [
+        ("graphs", POT_3, false),
+        ("graphs", POT_3, true),
+        ("graphs", NO_POT, false),
+        ("documents", POT_3, false),
+        ("documents", lost, false),
+    ] {
+        let dir = home("2.1.0");
+        let home = &fs::canonicalize(dir.path()).unwrap();
+        let resources = home.join("resources");
+        sources::copy(&resources.join(pot_dir_name(POT_3)), &resources.join(lost)).unwrap();
+        let path = home.join("graph.json");
+        let mut graph: Value = read_json(&path).unwrap().unwrap();
+        graph["strays"] = serde_json::json!([{ "kind": "claim" }]);
+        fs::write(&path, graph.to_string()).unwrap();
+        let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
+        attempt.compare().unwrap();
+        let folder = home.join(PARTIAL).join(kind);
+        fs::remove_dir_all(folder.join(pot_dir_name(pot))).unwrap();
+        if only_legacy {
+            let mut whole = attempt.pots[pot].0.clone();
+            whole.legacy.pop_last().unwrap();
+            let graphs = LmdbStore::open(folder, LocalStoreOptions::default()).unwrap();
+            graphs.adopt(&PotId(pot.to_owned()), &whole).unwrap();
+        }
+        let refused = attempt.compare().unwrap_err();
+        assert_eq!(refused.code, "upgrade_incomplete", "{kind}: {refused}");
+        assert!(refused.message.contains(pot), "{refused}");
+        assert!(matches!(find(home).unwrap(), Found::Old(3)));
+    }
+}
+
+/// UPG-6: nothing that a caller reads shows these, but later writes and
+/// searches use them.
+#[test]
+fn damage_that_no_read_shows_stops_the_upgrade() {
+    type Damage = fn(&Path, &WholePot);
+    let damages: [(&str, Damage); 4] = [
+        // `claim_by_record_id` gives the number of the claim.
+        ("graphs", |pot, whole| {
+            entry(pot, &whole.claims[0].record_id, 4)
+        }),
+        // `plan_reservations` gives the plan that owns the key.
+        ("graphs", |pot, whole| {
+            let mut plans = whole.plans.iter().map(|(plan, _)| plan);
+            let plan = plans.find(|plan| plan.reserves_idempotency).unwrap();
+            let key = plan.idempotency_key.as_ref().unwrap();
+            entry(pot, key, plan.plan_id.as_str().len());
+        }),
+        ("documents", |pot, _| {
+            sql(pot, "UPDATE documents SET changed = changed + 1")
+        }),
+        ("documents", |pot, _| {
+            sql(pot, "UPDATE words_docsize SET sz = x'000000'")
+        }),
+    ];
+    /// Changes the last byte of the value under `key` that has `size` bytes. In
+    /// a page of LMDB, the size of the key, the key and the value come together.
+    fn entry(pot: &Path, key: &str, size: usize) {
+        let file = pot.join("data.mdb");
+        let mut bytes = fs::read(&file).unwrap();
+        let mut stored = (key.len() as u16).to_le_bytes().to_vec();
+        stored.extend(key.as_bytes());
+        let places = bytes.windows(stored.len()).enumerate();
+        let places = places.filter(|(_, found)| *found == stored);
+        let places: Vec<_> = places.map(|(at, _)| at).collect();
+        assert!(!places.is_empty(), "{key}");
+        for at in places {
+            bytes[at + stored.len() + size - 1] ^= 1;
+        }
+        fs::write(&file, bytes).unwrap();
+    }
+    fn sql(pot: &Path, sql: &str) {
+        let database = rusqlite::Connection::open(pot.join("documents.sqlite")).unwrap();
+        assert!(database.execute(sql, []).unwrap() > 0);
+    }
+    for (at, (kind, damage)) in damages.into_iter().enumerate() {
         let dir = home("2.1.0");
         let home = &fs::canonicalize(dir.path()).unwrap();
         let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
-        attempt.compare().unwrap();
-        fs::remove_dir_all(home.join(PARTIAL).join(kind).join(pot_dir_name(POT_3))).unwrap();
+        let (pot, old) = &attempt.pots[POT_3];
+        damage(
+            &home.join(PARTIAL).join(kind).join(pot_dir_name(POT_3)),
+            pot,
+        );
+        {
+            let stores = home.join(PARTIAL);
+            let options = LocalStoreOptions::default();
+            let graphs = LmdbStore::open(stores.join("graphs"), options).unwrap();
+            let texts = SqliteResourceStore::open(stores.join("documents"), options).unwrap();
+            let pot_id = PotId(POT_3.to_owned());
+            assert_eq!(graphs.whole(&pot_id).unwrap(), *pot, "{at}");
+            assert_eq!(texts.export(&pot_id).unwrap(), old.documents, "{at}");
+        }
         let refused = attempt.compare().unwrap_err();
-        assert_eq!(refused.code, "upgrade_incomplete", "{kind}: {refused}");
-        assert!(matches!(find(home).unwrap(), Found::Old(3)));
+        assert_eq!(refused.code, "upgrade_incomplete", "{at}: {refused}");
+        assert!(refused.message.contains(kind), "{at}: {refused}");
+    }
+}
+
+/// UPG-6: the comparison relies on this. A write that is not the same twice
+/// would stop every upgrade.
+#[test]
+fn two_writes_of_the_same_pots_give_the_same_files() {
+    let dir = home("2.1.0");
+    let home = &fs::canonicalize(dir.path()).unwrap();
+    let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
+    let again = write_stores(&home.join("again"), &attempt.pots, |_, _, _| Ok(())).unwrap();
+    assert_eq!(again, attempt.switched.start);
+    let kinds = ["graphs", "documents"].map(|kind| (home.join(PARTIAL).join(kind), kind));
+    for (new, kind) in kinds {
+        let again = home.join("again").join(kind);
+        assert_eq!(difference(&new, &again).unwrap(), None, "{kind}");
+        // A file more, and one less, are differences too.
+        fs::write(new.join("more"), b"").unwrap();
+        assert_eq!(difference(&new, &again).unwrap(), Some(new.join("more")));
+        assert_eq!(difference(&again, &new).unwrap(), Some(again.join("more")));
     }
 }
 
