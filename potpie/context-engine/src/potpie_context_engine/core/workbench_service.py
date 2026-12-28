@@ -94,7 +94,12 @@ from .mutation_execution_service import (
 )
 from .mutation_preparation import propose_mutation
 from .ports.claim_query import AllowedSources
-from .repository_visibility import allowed_for_read, plan_hidden
+from .repository_visibility import (
+    NoteAuthor,
+    allowed_for_read,
+    documents_hidden,
+    plan_hidden,
+)
 from .mutation_state import (
     _claim_keys_from_record,
     _dedupe_claim_rows,
@@ -108,9 +113,12 @@ from .mutation_state import (
 from .mutation_execution import MutationPersistenceError
 from .mutation_execution import request_fingerprint as _request_fingerprint  # noqa: F401
 from .mutation_verification import _verify_ingestion_commit as _verify_prepared_commit
+from .mutation_verification import inconclusive_verification
 
 
-def _verify_ingestion_commit(backend, *, pot_id, record, before_quality, definition):
+def _verify_ingestion_commit(
+    backend, *, pot_id, record, before_quality, definition, allowed
+):
     return _verify_prepared_commit(
         backend,
         pot_id=pot_id,
@@ -118,6 +126,7 @@ def _verify_ingestion_commit(backend, *, pot_id, record, before_quality, definit
         before_quality=before_quality,
         definition=definition,
         quality_snapshot=_verification_quality_snapshot,
+        allowed=allowed,
     )
 
 
@@ -174,10 +183,12 @@ class GraphWorkbenchService(GraphCommitSurface):
         source_repository: Callable[[str], str | None] | None = None,
         source_id: Callable[[str], int | None] | None = None,
         allowed_sources: Callable[[str], AllowedSources | None] | None = None,
+        note_author: Callable[[str], NoteAuthor | None] | None = None,
     ) -> None:
         self.backend = backend
         self.source_repository = source_repository
         self.source_id = source_id
+        self.note_author = note_author
         self.allowed_sources = allowed_sources
         self.plan_store = plan_store
         self.inbox_store = inbox_store
@@ -250,13 +261,35 @@ class GraphWorkbenchService(GraphCommitSurface):
             quality_snapshot=_verification_quality_snapshot,
         )
 
+    def _plan_hidden(self, plan_id: str, pot_id: str) -> bool:
+        """Whether this read may not see the plan: from a source it does not allow."""
+        allowed = allowed_for_read(self.allowed_sources, pot_id)
+        if allowed is None:
+            return False
+        record = self.plan_store.get(pot_id=pot_id, plan_id=plan_id)
+        return record is not None and plan_hidden(
+            allowed, record.source_id, record.source_repository, record.note_author
+        )
+
     def commit_status(self, plan_id: str, *, pot_id: str) -> GraphMutationCommitResult:
+        if self._plan_hidden(plan_id, pot_id):
+            # Answered as for a plan that does not exist.
+            return GraphMutationCommitResult(
+                ok=False, plan_id=plan_id, pot_id=pot_id, risk="low", status="not_found"
+            )
         return mutation_commit_status(self, plan_id, pot_id=pot_id)
 
     def verify_commit(
         self, plan_id: str, *, pot_id: str
     ) -> GraphIngestionVerificationResult:
         """Verify a committed plan without applying its mutations again."""
+        if self._plan_hidden(plan_id, pot_id):
+            return inconclusive_verification(
+                plan_id=plan_id,
+                pot_id=pot_id,
+                status="not_committed",
+                detail="No authoritative execution receipt was found for this plan.",
+            )
         return verify_committed_mutation(
             self,
             plan_id,
@@ -318,7 +351,12 @@ class GraphWorkbenchService(GraphCommitSurface):
                 record
                 for record in found
                 if _record_matches_history_filter(record, request)
-                and not plan_hidden(allowed, record.source_id, record.source_repository)
+                and not plan_hidden(
+                    allowed,
+                    record.source_id,
+                    record.source_repository,
+                    record.note_author,
+                )
             )
             # Hidden plans do not count toward the limit: read further back,
             # up to a bound past which the page comes back short.
@@ -331,17 +369,24 @@ class GraphWorkbenchService(GraphCommitSurface):
                 break
             fetch = min(fetch * 4, _MAX_HISTORY_PLAN_SCAN)
         # A short page that stopped at the bound may have more plans behind it:
-        # continue from the last plan read, past others that share its time.
+        # continue from the last plan it shows, past others that share its
+        # time. A plan it hides never names the cursor, so its id and time stay
+        # unseen; a scan that showed nothing ends the history for this reader.
         last = (
-            found[-1]
+            records[-1]
             if allowed is not None
+            and records
             and len(records) < request.limit
             and len(found) >= fetch
             else None
         )
         next_until = (last.committed_at or last.created_at) if last else None
         records = records[: request.limit]
-        entries = [_history_entry_from_plan(record) for record in records]
+        # The pot's revision moves when any source writes.
+        whole_pot = not documents_hidden(allowed)
+        entries = [
+            _history_entry_from_plan(record, versions=whole_pot) for record in records
+        ]
 
         rows, unsupported = (
             _history_claim_rows(self.backend, request, records)
@@ -380,7 +425,9 @@ class GraphWorkbenchService(GraphCommitSurface):
             unsupported=unsupported,
             detail=detail,
             recommended_next_action=recommended,
-            subgraph_versions=_subgraph_versions(self.backend, pot_id),
+            subgraph_versions=(
+                _subgraph_versions(self.backend, pot_id) if whole_pot else {}
+            ),
             next_until=next_until,
             next_until_plan_id=last.plan_id if last else None,
         )
@@ -986,7 +1033,9 @@ def _record_matches_history_filter(
     return True
 
 
-def _history_entry_from_plan(record: GraphMutationPlanRecord) -> GraphHistoryEntry:
+def _history_entry_from_plan(
+    record: GraphMutationPlanRecord, *, versions: bool
+) -> GraphHistoryEntry:
     source_refs = _source_refs_from_record(record)
     claim_keys = _claim_keys_from_record(record)
     payload = {
@@ -1000,9 +1049,15 @@ def _history_entry_from_plan(record: GraphMutationPlanRecord) -> GraphHistoryEnt
         "committed_at": record.committed_at.isoformat()
         if record.committed_at
         else None,
-        "expected_subgraph_versions": dict(record.expected_subgraph_versions),
-        "current_subgraph_versions": dict(record.current_subgraph_versions),
-        "final_subgraph_versions": dict(record.final_subgraph_versions),
+        "expected_subgraph_versions": (
+            dict(record.expected_subgraph_versions) if versions else {}
+        ),
+        "current_subgraph_versions": (
+            dict(record.current_subgraph_versions) if versions else {}
+        ),
+        "final_subgraph_versions": (
+            dict(record.final_subgraph_versions) if versions else {}
+        ),
         "diff": record.diff.to_dict(),
         "claim_keys": list(claim_keys),
     }

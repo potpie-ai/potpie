@@ -74,6 +74,23 @@ class PriorBugsReader:
                 )
             )
         )
+        if anchor_keys:
+            # Other services' bugs can fill the pot-wide limit, so also fetch
+            # the bugs that reproduce in the requested scope.
+            scoped_rows = self.claim_query.find_claims(
+                ClaimQueryFilter(
+                    pot_id=req.pot_id,
+                    predicate_in=("REPRODUCES",),
+                    object_key_in=tuple(anchor_keys),
+                    include_invalidated=req.include_invalidated,
+                    as_of=req.as_of,
+                    source_ref_in=req.source_refs,
+                    subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
+                    fact_query=req.query,
+                    limit=max(req.max_items * 4, 24),
+                )
+            )
+            rows = dedupe_claim_rows([*rows, *scoped_rows])
         rows = self._expand_bug_neighborhood(req, rows=rows, anchor_keys=anchor_keys)
 
         # Verification-count lookup: a Fix with two VERIFIED claims

@@ -132,7 +132,9 @@ class PotManagementService(Protocol):
 
     def source_status(self, *, pot_id: str, source_id: str) -> SourceInfo: ...
 
-    def remove_source(self, *, pot_id: str, source_id: str) -> None: ...
+    def remove_source(self, *, pot_id: str, source_id: str) -> bool:
+        """Remove a source from the pot and report whether it was there."""
+        ...
 
     # --- per-pot settings ---------------------------------------------------
     def pot_settings(self, *, pot_id: str) -> dict[str, str]:

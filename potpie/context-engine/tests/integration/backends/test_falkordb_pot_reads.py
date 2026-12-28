@@ -338,7 +338,8 @@ def test_a_slice_leaves_out_what_the_reader_may_not_see(backend) -> None:
         expected_pot_id=pot,
     )
     # The claim a -> b and the entity d are known only from a repository the
-    # reader is denied; c -> d goes with its hidden endpoint.
+    # reader is denied. c -> d is known from an allowed one, so it shows; d
+    # itself stays out of the nodes, named by the claim's key alone.
     backend.graph_provider(pot).query(
         "MATCH (:Entity {entity_key:'service:a'})-[r:RELATES_TO]->() "
         "MATCH (d:Entity {entity_key:'service:d'}) "
@@ -355,8 +356,33 @@ def test_a_slice_leaves_out_what_the_reader_may_not_see(backend) -> None:
 
     assert {node.key for node in seen.nodes} == {"service:a", "service:b", "service:c"}
     assert {(edge.from_key, edge.to_key) for edge in seen.edges} == {
-        ("service:b", "service:c")
+        ("service:b", "service:c"),
+        ("service:c", "service:d"),
     }
+    # The same around d's neighbour, and in a slice of one predicate: c's
+    # claims show, d by its key alone. A retired d takes its claim with it,
+    # hidden or not.
+    predicate = seen.edges[0].predicate
+
+    def around_c():
+        near = backend.inspection.neighborhood(
+            pot_id=pot, entity_key="service:c", allowed=allowed
+        )
+        only = backend.inspection.slice(
+            pot_id=pot,
+            filter_=ClaimQueryFilter(pot_id=pot, predicate_in=(predicate,)),
+            allowed=allowed,
+        )
+        for found in (near, only):
+            assert {node.key for node in found.nodes} == {"service:b", "service:c"}
+            yield {(edge.from_key, edge.to_key) for edge in found.edges}
+
+    both = {("service:b", "service:c"), ("service:c", "service:d")}
+    assert list(around_c()) == [both, both]
+    retire = "MATCH (d:Entity {entity_key:'service:d'}) SET d.retired = "
+    backend.graph_provider(pot).query(retire + "true")
+    assert list(around_c()) == [{("service:b", "service:c")}] * 2
+    backend.graph_provider(pot).query(retire + "false")
     everything = backend.inspection.slice(
         pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot)
     )

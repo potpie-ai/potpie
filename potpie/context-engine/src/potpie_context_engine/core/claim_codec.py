@@ -394,6 +394,28 @@ def _reader_extras(props: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def claim_is_applicable(row: ClaimRow, *, as_of: datetime | None = None) -> bool:
+    """Return whether a claim applies in the half-open valid-time interval."""
+    # Malformed persisted times cannot establish applicability. Diagnostic
+    # reads with include_invalidated retain the row for explicit inspection.
+    if any(
+        value is not None and (value.tzinfo is None or value.utcoffset() is None)
+        for value in (row.valid_at, row.valid_until, row.invalid_at)
+    ):
+        return False
+    point = _as_utc(as_of or datetime.now(timezone.utc))
+    start = _as_utc(row.valid_at) if row.valid_at is not None else None
+    valid_until = _as_utc(row.valid_until) if row.valid_until is not None else None
+    invalid_at = _as_utc(row.invalid_at) if row.invalid_at is not None else None
+    if start is not None and start > point:
+        return False
+    if valid_until is not None and point >= valid_until:
+        return False
+    if invalid_at is not None and point >= invalid_at:
+        return False
+    return True
+
+
 def row_from_record(rec: Mapping[str, Any]) -> ClaimRow:
     """Build a ``ClaimRow`` from one Cypher record containing ``props``."""
     props = dict(rec.get("props") or {})
