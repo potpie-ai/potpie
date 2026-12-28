@@ -268,6 +268,14 @@ impl SqliteResourceStore {
         self.sync_pot(pot_id)
     }
 
+    /// The highest revision that each slug ever had, also a deleted one.
+    pub fn highest(&self, pot_id: &PotId) -> Result<Vec<(String, u32)>, StoreError> {
+        self.read(pot_id, |conn| {
+            let sql = "SELECT slug, highest FROM documents ORDER BY slug";
+            crate::resources::rows(conn, sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
+    }
+
     /// A hash of the documents of a pot, with the deleted ones.
     pub fn content_hash(&self, pot_id: &PotId) -> Result<String, StoreError> {
         self.read(pot_id, |conn| {

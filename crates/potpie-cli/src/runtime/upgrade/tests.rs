@@ -10,6 +10,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::runtime::local::open_stores;
 
+mod leftovers;
 mod native;
 
 const POT_1: &str = "pot_e558ed18112f";
@@ -40,6 +41,16 @@ fn home(release: &str) -> TempDir {
             database.execute(add, row).unwrap();
         }
     }
+    dir
+}
+
+/// A home whose upgrade keeps its backup, because only the backup has this row.
+fn home_with_backup(release: &str) -> TempDir {
+    let dir = home(release);
+    let file = dir.path().join("rollback_previews.sqlite");
+    let database = rusqlite::Connection::open(file).unwrap();
+    let rows = "CREATE TABLE previews (id INTEGER); INSERT INTO previews VALUES (1)";
+    database.execute_batch(rows).unwrap();
     dir
 }
 
@@ -366,7 +377,8 @@ fn an_upgrade_that_stopped_goes_on() {
         let Found::Current(marker) = find(home).unwrap() else {
             panic!("the switch is gone");
         };
-        assert_eq!(marker.upgrade.unwrap().late, Some(Vec::new()));
+        assert_eq!(marker.upgrade, None);
+        assert!(!home.join("backups").exists());
         assert!(home.join("graph.json").is_dir());
     }
 }
@@ -543,10 +555,9 @@ fn a_write_during_the_upgrade_reaches_the_new_stores() {
     let report = attempt.switch(None, &no_env).unwrap();
     assert_eq!(report.late_writes, ["graph.json", "graph_inbox.json"]);
     assert_eq!(report.claims, claims + 1);
-    assert_eq!(
-        fs::read(report.backup.unwrap().join("graph.json")).unwrap(),
-        written.to_string().as_bytes()
-    );
+    // The second conversion was compared too, so nothing is only in the backup.
+    assert_eq!(report.backup, None);
+    assert!(!home.join("backups").exists());
     let options = LocalStoreOptions::default();
     let store = LmdbStore::open(home.join(STORES).join("graphs"), options).unwrap();
     let whole = store.whole(&PotId(POT_3.to_owned())).unwrap();
@@ -575,7 +586,7 @@ fn a_file_that_is_new_during_the_upgrade_is_never_lost() {
         (&named, true, &at_outside),
     ];
     for (name, is_graph, env) in cases {
-        let dir = home("2.1.0");
+        let dir = home_with_backup("2.1.0");
         let home = &fs::canonicalize(dir.path()).unwrap();
         let file = home.join(name);
         remove(&home.join("graph_inbox.json")).unwrap();
@@ -609,7 +620,7 @@ fn a_file_that_is_new_during_the_upgrade_is_never_lost() {
 #[test]
 fn a_restore_gives_the_old_home_until_there_is_a_new_write() {
     for (release, pot) in [("2.0.0", POT_1), ("2.1.0", POT_3)] {
-        let dir = home(release);
+        let dir = home_with_backup(release);
         let before = files(dir.path());
         assert_eq!(restore(dir.path()).unwrap_err().code, "no_backup");
         upgrade(dir.path(), None, &no_env).unwrap();
@@ -736,7 +747,7 @@ fn an_upgrade_reads_documents_as_an_import_that_stopped_left_them() {
         (".runbook.staging.abc", true),
         (".runbook.trash.abc", false),
     ] {
-        let dir = home("2.1.0");
+        let dir = home_with_backup("2.1.0");
         let pot = dir.path().join("resources").join(pot_dir_name(POT_3));
         sources::copy(&pot.join("runbook"), &pot.join(left)).unwrap();
         if !live {
@@ -847,7 +858,7 @@ fn a_restore_needs_every_file_of_the_backup() {
     ];
     for name in ["graph.json", "graph_inbox.json", "pots.json", FORMAT_FILE] {
         for (what, damage) in damages {
-            let dir = home("2.1.0");
+            let dir = home_with_backup("2.1.0");
             let backup = upgrade(dir.path(), None, &no_env)
                 .unwrap()
                 .unwrap()
@@ -875,7 +886,7 @@ fn a_restore_refuses_files_that_the_old_home_did_not_have() {
         ("graph_plans.sqlite-wal", b"a write"),
         ("resources/pot-new/meta.json", b"{}"),
     ] {
-        let dir = home("2.0.0");
+        let dir = home_with_backup("2.0.0");
         remove(&dir.path().join(name)).unwrap();
         let old = files(dir.path());
         let backup = upgrade(dir.path(), None, &env)
@@ -898,7 +909,7 @@ fn a_restore_refuses_files_that_the_old_home_did_not_have() {
 /// UPG-10: the pot had documents already, so only the new one is damage.
 #[test]
 fn a_restore_refuses_a_document_added_beside_the_old_ones() {
-    let dir = home("2.1.0");
+    let dir = home_with_backup("2.1.0");
     let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
     let backup = report.backup.unwrap();
     let pot = backup.join("resources").join(pot_dir_name(POT_3));
@@ -914,7 +925,7 @@ fn a_restore_refuses_a_document_added_beside_the_old_ones() {
 /// UPG-10: a look at the backup, or an old release that ran since, is no damage.
 #[test]
 fn a_restore_allows_files_without_old_data() {
-    let dir = home("2.1.0");
+    let dir = home_with_backup("2.1.0");
     let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
     let backup = report.backup.unwrap();
     fs::write(backup.join("graph_plans.sqlite-shm"), b"index").unwrap();
@@ -926,10 +937,10 @@ fn a_restore_allows_files_without_old_data() {
 /// UPG-8: a restore that stopped goes on, and still checks what it moved.
 #[test]
 fn a_restore_that_stopped_goes_on() {
-    let expected = files(home("2.1.0").path()).into_keys();
+    let expected = files(home_with_backup("2.1.0").path()).into_keys();
     let expected: BTreeSet<_> = expected.collect();
     for moved in 0..=OLD.len() {
-        let dir = home("2.1.0");
+        let dir = home_with_backup("2.1.0");
         let backup = upgrade(dir.path(), None, &no_env)
             .unwrap()
             .unwrap()
@@ -967,7 +978,7 @@ fn a_restore_that_stopped_goes_on() {
 /// UPG-8: the stores say which pots there are, also without the catalog.
 #[test]
 fn a_restore_sees_a_pot_that_the_catalog_lost() {
-    let dir = home("2.1.0");
+    let dir = home_with_backup("2.1.0");
     upgrade(dir.path(), None, &no_env).unwrap();
     let catalog = LocalPotCatalog::new(dir.path());
     let before = fs::read(catalog.path()).unwrap();
@@ -998,7 +1009,7 @@ fn a_restore_sees_a_pot_that_the_catalog_lost() {
 /// UPG-11: the pots of the new home do not stay beside the old graph.
 #[test]
 fn a_restore_puts_the_pots_and_settings_of_the_old_home_back() {
-    let dir = home("2.1.0");
+    let dir = home_with_backup("2.1.0");
     let before = files(dir.path());
     upgrade(dir.path(), None, &no_env).unwrap();
     let catalog = LocalPotCatalog::new(dir.path());

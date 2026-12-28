@@ -40,11 +40,22 @@ pub struct Document {
     pub graph_journal: Value,
     /// The records that no pot of the old release showed, as it stored them.
     pub strays: Vec<Value>,
+    /// The graphs in the same database that no release reads by this name.
+    pub others: Vec<String>,
 }
 
 impl Document {
     pub fn has_records(&self) -> bool {
         !self.rows.is_empty() || !self.labels.is_empty() || !self.entity_properties.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_records()
+            && self.graph_revisions.is_empty()
+            && self.mutation_receipts.is_empty()
+            && self.strays.is_empty()
+            && self.others.is_empty()
+            && !self.has_journal()
     }
 
     fn has_journal(&self) -> bool {

@@ -139,6 +139,7 @@ def read_falkordb(database, client, base):
         "mutation_receipts": [],
         "journals": [],
         "strays": [],
+        "others": [],
     }
     names = {
         one.decode() if isinstance(one, bytes) else one
@@ -166,6 +167,11 @@ def read_falkordb(database, client, base):
             lambda one: isinstance(one, str) and one not in moved,
             out,
         )
+    # Another name in the settings makes another graph in the same database.
+    for name in sorted(names - {base} - set(own.values())):
+        count = database.select_graph(name).ro_query("MATCH (x) RETURN count(x)")
+        if count.result_set[0][0]:
+            out["others"].append(name)
     return out
 
 

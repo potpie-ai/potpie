@@ -131,6 +131,10 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
    To stop a daemon of Potpie 2.0.0, end its process.
 
+   If you may want to go back to this release, copy `~/.potpie` now. Setup deletes the old data after the conversion.
+
+   With Potpie 2.0.0, first end the `redis-server` process that its daemon leaves behind. That process saves the latest changes only when it ends, so a copy made before that lacks them.
+
    Back up custom Ladybug and FalkorDB Lite paths separately, even inside the Potpie home. Include the adjacent Ladybug `.wal` file or FalkorDB Lite `appendonlydir` directory if present. Keep these files available for a restore.
 
    On Unix, back up the targets of symbolic links separately. If `resources` is a symbolic link, setup saves the link without copying the data it points to. A restore still needs that data.
@@ -164,11 +168,13 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
 Setup moves standard store directories into the home's `backups` directory with all their contents. For example, `$CONTEXT_ENGINE_HOME/context_graph/custom.db` moves with `context_graph`. A custom file outside the standard store locations, such as `$CONTEXT_ENGINE_HOME/graph.db`, stays in place.
 
-Setup keeps pots, records, history, and documents. Each pot also keeps the original form of every plan, receipt, and inbox item, and any part of a record that the new format has no place for. Records and documents that belonged to no pot are kept too, and setup names the pot that holds them. A graph plan that was proposed and not committed becomes a conflict, so propose it again. Its original status stays with the plan. If an older Potpie writes during the upgrade, setup converts the home again so that the write is kept.
+Setup keeps pots, records, history, and documents. It compares the converted data with the old data, and then deletes the backup. Each pot also keeps the original form of every plan, receipt, and inbox item, and any part of a record that the new format has no place for. Records and documents that belonged to no pot are kept too, and setup names the pot that holds them. A graph plan that was proposed and not committed becomes a conflict, so propose it again. Its original status stays with the plan. If an older Potpie writes during the upgrade, setup converts the home again so that the write is kept.
+
+If the old home has data that setup cannot convert, setup keeps the backup and says what only it contains. Examples are the graph of another backend and a file that no Potpie release wrote.
 
 Setup shortens names over 511 bytes, such as the key of a decision with a long summary, and says how many it changed. The full name stays on the record as `legacy_key`. Commands and writes that use the full name reach the shortened record.
 
-To go back before any native graph writes, run `potpie daemon stop` and `potpie setup --restore-backup` with the native executable. Then switch back to the Python CLI. Potpie refuses to restore after a write or if the backup is damaged or incomplete. `set_aside` lists any files that preserve newer settings or pot changes.
+To go back to the Python release, use the copy of `~/.potpie` from step 2. If setup kept a backup, you can also go back before any native graph writes: run `potpie daemon stop` and `potpie setup --restore-backup` with the native executable, then switch back to the Python CLI. Potpie refuses to restore after a write or if the backup is damaged or incomplete. `set_aside` lists any files that preserve newer settings or pot changes.
 
 ### Update scripts
 

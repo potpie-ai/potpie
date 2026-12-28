@@ -8,9 +8,11 @@ For every Python release since 2.0.0, in a fresh home:
 3. stop that release's daemon, or, with ``--old-daemon-running``, let the native
    ``daemon stop`` do it;
 4. check that every native command except ``setup`` refuses the home, and that
-   ``setup`` upgrades it;
-5. put the backup back, let the old release read and write again, and upgrade
-   once more;
+   ``setup`` upgrades it, and keeps the backup because of a file that no upgrade
+   can read;
+5. put the backup back, let the old release read and write again, upgrade a copy
+   without that file, whose backup is then deleted, and upgrade the home once
+   more;
 6. check that the native release reads the old learning, writes a new one, and
    refuses the old plan and a restore that would lose the new write;
 7. check that a damaged backup, a lost catalog and a lost ``format.json`` stop
@@ -268,9 +270,17 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
         case.run_quietly(old, "old: daemon stop", "daemon", "stop", stdin="")
         refused("a command before setup", "home_needs_upgrade", *_SEARCH)
 
-    if case.run(new, "new: setup", *setup).returncode:
+    # Nobody can convert it, so it is only in the backup and keeps it.
+    own = case.home / "context_graph" / _OWN_NOTES
+    own.parent.mkdir(exist_ok=True)
+    own.write_text("written by hand\n", encoding="utf-8")
+    done = case.run(new, "new: setup", *setup)
+    if done.returncode:
         return case.failures
-    if go_back(old, new, case) or case.run(new, "new: setup again", *setup).returncode:
+    case.check("new: setup names what only the backup has", own.name in done.stdout)
+    if go_back(old, new, case) or upgrade_copy(new, case, setup):
+        return case.failures
+    if case.run(new, "new: setup again", *setup).returncode:
         return case.failures
     kept = case.search(new, "new: search")
     case.check(
@@ -322,6 +332,57 @@ def _hidden(path: Path) -> Iterator[None]:
         aside.replace(path)
 
 
+def upgrade_copy(new: Path, case: Upgrade, setup: list[str]) -> list[str]:
+    """Upgrade a copy that has nothing of its own, whose backup then goes."""
+    copy = case.home.with_name("copy")
+    env = case.env
+    case.env = {**env, "CONTEXT_ENGINE_HOME": str(copy)}
+    try:
+        _copy_home(case.home, copy)
+        server = _graph_server_pid(case.home)
+        if _alive(server):
+            # 2.0.0 leaves it behind, and only it has the last writes.
+            _refused(new, case, "a copy without them", "is a copy of it", *setup)
+            case.check("new: the graph server still runs", _alive(server))
+            _end_process(server)
+            _copy_home(case.home, copy)
+        if case.run(new, "new: setup of a copy", *setup).returncode:
+            return case.failures
+        case.check("new: the copy has no backup", not (copy / "backups").exists())
+        found = case.search(new, "new: search in the copy")
+        case.check(
+            "new: the copy has both learnings",
+            "alpha" in found and "gamma" in found,
+            "(alpha or gamma missing)",
+        )
+        case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
+        _refused(new, case, "a restore without a backup", "no_backup", *_RESTORE)
+    finally:
+        case.env = env
+        shutil.rmtree(copy, ignore_errors=True)
+    return case.failures
+
+
+def _copy_home(home: Path, copy: Path) -> None:
+    shutil.rmtree(copy, ignore_errors=True)
+    shutil.copytree(home, copy, symlinks=True, ignore=_not_copied)
+
+
+def _not_copied(folder: str, names: list[str]) -> set[str]:
+    """Sockets, which nobody can copy, and what only a backup would have."""
+    own = {"backups", _OWN_NOTES}
+    return {one for one in names if one in own or (Path(folder) / one).is_socket()}
+
+
+def _graph_server_pid(home: Path) -> int | None:
+    settings = home / "context_graph" / "falkordb.db.settings"
+    try:
+        pid_file = json.loads(settings.read_text(encoding="utf-8"))["pidfile"]
+        return int(Path(pid_file).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
     """Undo the upgrade, and use the old release as if it never happened."""
     case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
@@ -346,6 +407,7 @@ def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
     return case.failures
 
 
+_OWN_NOTES = "own-notes.txt"
 _RESTORE = ("--json", "setup", "--restore-backup")
 _SEARCH = ("--json", "search", "Upgrade marker")
 

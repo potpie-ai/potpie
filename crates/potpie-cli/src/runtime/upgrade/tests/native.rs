@@ -348,6 +348,8 @@ fn the_way_back_to_a_python_release_stays_open() {
         let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
         let mut switched = attempt.switched.clone();
         switched.backup = "20260101T000000000000Z-f3-to-f4".to_owned();
+        // That release kept every backup, and did not write down why.
+        (switched.only, switched.unread) = (None, None);
         let backup = home.join("backups").join(&switched.backup);
         fs::create_dir_all(&backup).unwrap();
         for name in SETTINGS {
@@ -390,6 +392,8 @@ fn a_late_write_to_a_stopped_upgrade_to_format_4_is_kept() {
         let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
         let mut switched = attempt.switched.clone();
         switched.backup = "20260101T000000000000Z-f3-to-f4".to_owned();
+        // That release kept every backup, and did not write down why.
+        (switched.only, switched.unread) = (None, None);
         let backup = home.join("backups").join(&switched.backup);
         fs::create_dir_all(&backup).unwrap();
         for name in SETTINGS {

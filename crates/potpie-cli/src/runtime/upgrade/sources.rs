@@ -57,8 +57,7 @@ impl Graph {
         };
         let backend = backend.map_or(default.to_owned(), |name| name.to_ascii_lowercase());
         let folder = home.join("context_graph");
-        let name = first(&["CONTEXT_ENGINE_FALKORDB_GRAPH_NAME", "FALKORDB_GRAPH_NAME"]);
-        let name = name.unwrap_or_else(|| "context_graph".to_owned());
+        let name = graph_name(env);
         let lite = |name| Self::FalkorLite {
             file: first(&["CONTEXT_ENGINE_FALKORDB_LITE_PATH", "FALKORDB_LITE_PATH"])
                 .map_or(folder.join("falkordb.db"), PathBuf::from),
@@ -95,6 +94,18 @@ impl Graph {
                     .next("move the data to another backend with the release that wrote it"));
             }
         })
+    }
+
+    /// The graph in a file with one of the usual names.
+    pub fn at(file: &Path, env: Env<'_>) -> Option<Self> {
+        match file.file_name()?.to_str()? {
+            "falkordb.db" => Some(Self::FalkorLite {
+                file: file.to_owned(),
+                name: graph_name(env),
+            }),
+            "ladybug.db" => Some(Self::Ladybug(file.to_owned())),
+            _ => None,
+        }
     }
 
     /// The files of the graph. Not each of them has to exist.
@@ -184,6 +195,14 @@ impl Graph {
         }
         Ok(scratch.join(name(file)))
     }
+}
+
+fn graph_name(env: Env<'_>) -> String {
+    let names = ["CONTEXT_ENGINE_FALKORDB_GRAPH_NAME", "FALKORDB_GRAPH_NAME"];
+    let name = names.iter().find_map(|name| env(name));
+    let name = name.map(|name| name.trim().to_owned());
+    name.filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "context_graph".to_owned())
 }
 
 pub fn beside(path: &Path, suffix: &str) -> PathBuf {
@@ -442,7 +461,7 @@ pub fn documents(home: &Path, folder: &str) -> Result<PotDocuments, UpgradeError
 /// while it replaced a document, the newest `.<slug>.trash.<id>` is that
 /// document, as the old release's `_recover_scratch` decided. A `.staging.`
 /// copy never is.
-fn live_documents(folder: &Path) -> Result<Vec<(String, PathBuf)>, UpgradeError> {
+pub fn live_documents(folder: &Path) -> Result<Vec<(String, PathBuf)>, UpgradeError> {
     let mut live = BTreeMap::new();
     let mut trash: BTreeMap<String, (SystemTime, PathBuf)> = BTreeMap::new();
     for name in names(folder)? {
@@ -500,7 +519,7 @@ pub fn names(folder: &Path) -> Result<Vec<String>, UpgradeError> {
     Ok(names)
 }
 
-fn revision(folder: &Path) -> Result<DocumentRevision, UpgradeError> {
+pub fn revision(folder: &Path) -> Result<DocumentRevision, UpgradeError> {
     let meta = folder.join("meta.json");
     let manifest: Manifest = read_json(&meta)?.ok_or_else(|| {
         UpgradeError::new(
@@ -511,12 +530,15 @@ fn revision(folder: &Path) -> Result<DocumentRevision, UpgradeError> {
     let mut texts = BTreeMap::new();
     for section in &manifest.sections {
         for chunk in &section.chunks {
-            let path = folder
-                .join(&section.slug)
-                .join(format!("{:04}.txt", chunk.seq));
+            let path = text_file(folder, &section.slug, chunk.seq);
             let text = fs::read_to_string(&path).map_err(|error| io(&path, error))?;
             texts.insert((section.slug.clone(), chunk.seq), text);
         }
     }
     Ok(DocumentRevision { manifest, texts })
+}
+
+/// The file of one text of a revision.
+pub fn text_file(folder: &Path, section: &str, seq: u32) -> PathBuf {
+    folder.join(section).join(format!("{seq:04}.txt"))
 }
