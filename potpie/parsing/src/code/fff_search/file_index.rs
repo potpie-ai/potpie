@@ -11,7 +11,7 @@ pub fn build_file_index(paths: Vec<String>) -> FileIndex {
 }
 
 pub fn search_files(index: &FileIndex, query: &str, limit: usize) -> Vec<FileSearchResult> {
-    let query = query.trim().to_lowercase();
+    let query = query.trim().replace('\\', "/").to_lowercase();
     if query.is_empty() || limit == 0 {
         return Vec::new();
     }
