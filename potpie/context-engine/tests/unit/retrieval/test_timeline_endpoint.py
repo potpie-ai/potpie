@@ -71,8 +71,11 @@ class _FakeContainer:
         return _AllowPolicy()
 
 
-def _client(*extra_rows: ClaimRow) -> TestClient:
-    store = InMemoryClaimQueryStore()
+def _client(
+    *extra_rows: ClaimRow, store: InMemoryClaimQueryStore | None = None
+) -> TestClient:
+    if store is None:
+        store = InMemoryClaimQueryStore()
     store.add_many(
         [
             _touched(
@@ -238,30 +241,31 @@ def test_default_timeline_finds_recent_events_past_old_history(
         )
         for index in range(600)
     ]
-    recent_event = datetime.now(timezone.utc) - timedelta(hours=12)
-    # A legacy row may store its source event time separately from valid_at.
-    latest = replace(
-        _touched(
-            "activity:latest",
-            "service:web",
-            verb_class="deployment",
-            fact="Latest deployment",
-            age_days=100,
-        ),
-        properties={
-            "verb_class": "deployment",
-            "occurred_at": recent_event.isoformat(),
-        },
+    latest = _touched(
+        "activity:latest",
+        "service:web",
+        verb_class="deployment",
+        fact="Latest deployment",
+        age_days=100,
     )
-    response = _client(*history, latest).get(
+    recent_event = datetime.now(timezone.utc) - timedelta(hours=12)
+    store = InMemoryClaimQueryStore()
+    store.set_entity_properties(
+        pot_id=latest.pot_id,
+        entity_key=latest.subject_key,
+        properties={"occurred_at": recent_event.isoformat()},
+    )
+    response = _client(*history, latest, store=store).get(
         f"{API}/pots/pot-1/timeline", params={"service": service} if service else {}
     )
     assert response.status_code == 200, response.text
-    assert [item["title"] for item in response.json()["items"]] == [
+    items = response.json()["items"]
+    assert [item["title"] for item in items] == [
         "Latest deployment",
         "Deploy rev-1 to prod",
         "PR #1 idempotency merged",
     ]
+    assert items[0]["timestamp"] == recent_event.isoformat()
 
 
 @pytest.mark.parametrize("naive", [False, True])
