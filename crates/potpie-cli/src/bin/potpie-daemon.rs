@@ -50,6 +50,7 @@ fn installed_ui() -> Option<PathBuf> {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    potpie_cli::runtime::telemetry::start_daemon();
     let home = args.home.unwrap_or_else(default_home);
     let durability = match args.durability.as_str() {
         "bulk" => DurabilityMode::Bulk,

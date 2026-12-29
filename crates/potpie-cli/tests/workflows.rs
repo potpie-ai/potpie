@@ -219,6 +219,88 @@ async fn one_choice_stops_telemetry_for_both_releases() {
     assert_eq!(user.ok(&["telemetry", "status"])["telemetry"], "disabled");
 }
 
+/// The dashboards of 2.1.0 read these events and metrics, and a refusal stops
+/// all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telemetry_reports_as_2_1_0_did_until_the_user_refuses() {
+    let mut user = User::new();
+    let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let kept = seen.clone();
+    let sink = serve(move |headers, body| {
+        let path = headers.split_whitespace().nth(1).unwrap_or_default();
+        kept.lock().unwrap().push((path.to_owned(), body.to_vec()));
+        b"{}".to_vec()
+    });
+    let dsn = sink.replace("http://", "http://public@") + "/1";
+    user.environment
+        .push(("POTPIE_POSTHOG_API_KEY", "phc_test".to_owned()));
+    user.environment.push(("POTPIE_POSTHOG_HOST", sink));
+    user.environment.push(("POTPIE_SENTRY_DSN", dsn));
+    let status = user.ok(&["telemetry", "status"]);
+    assert_eq!(status["analytics"], "anonymous");
+    user.ok(&["skills", "install", "--agent", "claude"]);
+
+    // A detached process sends them after the command has answered.
+    let mut events = Vec::new();
+    let mut metrics = String::new();
+    for _ in 0..100 {
+        for (path, body) in seen.lock().unwrap().drain(..) {
+            match path.as_str() {
+                "/batch/" => {
+                    let batch: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(batch["api_key"], "phc_test");
+                    events.extend(batch["batch"].as_array().unwrap().clone());
+                }
+                _ => metrics += &String::from_utf8_lossy(&body),
+            }
+        }
+        if events.len() >= 2 && metrics.matches("ce.cli.invocations_total").count() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let names: Vec<_> = events.iter().map(|event| event["event"].clone()).collect();
+    assert_eq!(
+        names,
+        [
+            "cli_onboarding_agent_skills_install_outcome",
+            "cli_usage_command_succeeded"
+        ]
+    );
+    let identity = user
+        .path("home")
+        .join(".config/potpie/telemetry/identity.json");
+    let identity: Value = serde_json::from_slice(&std::fs::read(identity).unwrap()).unwrap();
+    let usage = &events[1];
+    assert_eq!(usage["distinct_id"], identity["anonymous_install_id"]);
+    let properties = &usage["properties"];
+    assert_eq!(properties["command"], "skills install");
+    assert_eq!(properties["feature"], "skills");
+    assert_eq!(properties["result_kind"], "skills_result");
+    assert_eq!(properties["output_mode"], "json");
+    assert_eq!(
+        properties["anonymous_install_id"],
+        identity["anonymous_install_id"]
+    );
+    assert!(metrics.contains("ce.cli.duration_ms"), "{metrics}");
+
+    user.ok(&["telemetry", "disable"]);
+    user.ok(&["skills", "install", "--agent", "claude"]);
+    user.ok(&["telemetry", "status"]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let sent: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(sent, Vec::<String>::new());
+    let queue = user
+        .path("home")
+        .join(".config/potpie/telemetry/spool.jsonl");
+    assert!(!queue.exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bulk_run_resumes_and_the_timeline_shows_a_followed_merge() {
     let mut user = User::new();

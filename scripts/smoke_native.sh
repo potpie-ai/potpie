@@ -12,6 +12,8 @@ export POTPIE_INSTALL_DIR="$work/potpie"
 # Nothing of the person or the runner that starts this.
 unset CONTEXT_ENGINE_HOME CONTEXT_ENGINE_EMBEDDER ORT_DYLIB_PATH XDG_CONFIG_HOME
 unset POTPIE_UI_URL POTPIE_API_URL
+# A release build reports to Potpie, and a smoke run is no user.
+export POTPIE_TELEMETRY_DISABLED=1
 mkdir -p "$HOME" "$work/repo"
 
 command -v curl >/dev/null || { echo "this test needs curl" >&2; exit 1; }
