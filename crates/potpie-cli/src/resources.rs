@@ -1,0 +1,300 @@
+//! `potpie resource`: the documents of a pot.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use clap::Subcommand;
+use potpie_core::protocol::Operation;
+
+use crate::client::ClientError;
+use crate::documents::{self, limit};
+use crate::session::Session;
+
+/// The most text that one `resource import` sends.
+const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Subcommand)]
+pub enum ResourceCmd {
+    /// List candidate documents in a local workspace.
+    Discover {
+        #[arg(default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value_t = 200, value_parser = limit(2_000))]
+        limit: u64,
+    },
+    /// Prepare a chunk directory for review, summaries, and later import.
+    Parse {
+        source: PathBuf,
+        /// A new directory for the chunks.
+        #[arg(long)]
+        out: PathBuf,
+        /// Parse only the readable pages if others need OCR.
+        #[arg(long)]
+        allow_degraded: bool,
+    },
+    /// Import a document or chunk directory as one resource.
+    Import {
+        /// A document, or a directory with `meta.json` and `<section>/<seq>.txt`.
+        source: PathBuf,
+        /// The document slug, such as q3-review.
+        #[arg(long)]
+        doc: String,
+        /// Where the document came from; overrides meta.json.
+        #[arg(long)]
+        source_ref: Option<String>,
+        /// The format, such as pdf or spreadsheet.
+        #[arg(long)]
+        source_kind: Option<String>,
+        /// Import a document although some of its pages need OCR.
+        #[arg(long)]
+        allow_degraded: bool,
+    },
+    /// Read chunks by their `potpie://res/...` IDs.
+    Get {
+        #[arg(required = true)]
+        resource_ids: Vec<String>,
+        /// Also read the chunk before and after each one.
+        #[arg(long)]
+        with_neighbors: bool,
+        /// Print all of the text, however long it is.
+        #[arg(long)]
+        full: bool,
+    },
+    /// List the sections of a document.
+    List {
+        #[arg(long)]
+        doc: String,
+        #[arg(long)]
+        section: Option<String>,
+        /// The most sections to show, when none is named.
+        #[arg(long, default_value_t = 10, value_parser = limit(100_000))]
+        limit: u64,
+        /// Print the sections in full, however long they are.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Delete a document.
+    Rm {
+        doc: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    Status,
+    Index {
+        #[command(subcommand)]
+        action: ResourceIndexCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ResourceIndexCmd {
+    Status,
+    /// Embed the passages that still wait for it.
+    Build {
+        #[arg(long)]
+        doc: Option<String>,
+        /// Embed all of them before the command returns.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Make the index again from the stored text.
+    Rebuild {
+        #[arg(long)]
+        doc: Option<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+pub async fn run_resource(
+    session: &Session,
+    action: ResourceCmd,
+) -> Result<serde_json::Value, ClientError> {
+    let (operation, payload) = match action {
+        ResourceCmd::Discover { root, limit } => {
+            return documents::discover(&root, limit as usize);
+        }
+        ResourceCmd::Parse {
+            source,
+            out,
+            allow_degraded,
+        } => {
+            let mut report = documents::parse(&source, &out, allow_degraded, true).await?;
+            report["output"] = serde_json::json!(out);
+            return Ok(report);
+        }
+        ResourceCmd::Import {
+            source,
+            doc,
+            source_ref,
+            source_kind,
+            allow_degraded,
+        } => {
+            let staging = tempfile::tempdir();
+            let staging =
+                staging.map_err(|e| ClientError::validation("io_error", e.to_string()))?;
+            let (folder, report) = match source.is_file() {
+                true => {
+                    let folder = staging.path().join("document");
+                    let report =
+                        documents::parse(&source, &folder, allow_degraded, source_ref.is_none());
+                    let report = report.await?;
+                    (folder, Some(report))
+                }
+                false => (source, None),
+            };
+            let payload = serde_json::json!({
+                "doc": doc,
+                "files": read_import_files(&folder)?,
+                "source_ref": source_ref,
+                "source_kind": source_kind,
+                "allow_degraded": allow_degraded,
+            });
+            let operation = Operation::ResourceImport;
+            let mut imported = session.call(operation, payload).await?;
+            if let Some(report) = report {
+                imported["parsing"] = report;
+            }
+            return Ok(imported);
+        }
+        ResourceCmd::Get {
+            resource_ids,
+            with_neighbors,
+            full,
+        } => {
+            let payload = serde_json::json!({
+                "resource_ids": resource_ids,
+                "with_neighbors": with_neighbors,
+            });
+            let mut answer = session.call(Operation::ResourceGet, payload).await?;
+            answer["requested"] = resource_ids.into();
+            if !full {
+                crate::reading::fit(&mut answer, "chunks");
+            }
+            answer["count"] = answer["chunks"].as_array().map_or(0, Vec::len).into();
+            return Ok(answer);
+        }
+        ResourceCmd::List {
+            doc,
+            section,
+            limit,
+            full,
+        } => {
+            let payload = serde_json::json!({ "doc": doc, "section": section });
+            let mut answer = session.call(Operation::ResourceList, payload).await?;
+            let Some(sections) = answer["sections"].as_array_mut() else {
+                return Err(crate::client::wrong_answer());
+            };
+            let all = sections.len();
+            let chunks = |one: &serde_json::Value| one["chunks"].as_array().map_or(0, Vec::len);
+            let chunk_count: usize = sections.iter().map(chunks).sum();
+            if section.is_none() {
+                sections.truncate(limit as usize);
+            }
+            if !full {
+                crate::reading::fit(&mut answer, "sections");
+            }
+            let shown = answer["sections"].as_array().map_or(0, Vec::len);
+            answer["section_count"] = all.into();
+            answer["chunk_count"] = chunk_count.into();
+            answer["returned_section_count"] = shown.into();
+            answer["omitted_section_count"] = (all - shown).into();
+            return Ok(answer);
+        }
+        ResourceCmd::Rm { doc, confirm } => {
+            crate::confirm(
+                session,
+                confirm,
+                "--confirm",
+                "removing a document deletes its text",
+            )?;
+            let payload = serde_json::json!({ "doc": doc });
+            return session.call_confirmed(Operation::ResourceRm, payload).await;
+        }
+        ResourceCmd::Status => (Operation::ResourceStatus, serde_json::json!({})),
+        ResourceCmd::Index { action } => match action {
+            ResourceIndexCmd::Status => (Operation::ResourceIndexStatus, serde_json::json!({})),
+            ResourceIndexCmd::Build { doc, wait } => (
+                Operation::ResourceIndexBuild,
+                serde_json::json!({ "doc": doc, "wait": wait }),
+            ),
+            ResourceIndexCmd::Rebuild { doc, confirm } => {
+                crate::confirm(
+                    session,
+                    confirm,
+                    "--confirm",
+                    "a rebuild replaces the index",
+                )?;
+                (
+                    Operation::ResourceIndexRebuild,
+                    serde_json::json!({ "doc": doc }),
+                )
+            }
+        },
+    };
+    session.call(operation, payload).await
+}
+
+/// The files of a chunk directory, by their path in it. They travel with the
+/// call, because the host may see another file system. Hidden files stay out,
+/// and so does a link that leads out of the directory.
+fn read_import_files(root: &Path) -> Result<BTreeMap<String, String>, ClientError> {
+    let refuse = |message: String| ClientError::validation("resource_import_invalid", message);
+    let base = root.canonicalize().ok().filter(|base| base.is_dir());
+    let base = base.ok_or_else(|| {
+        let message = format!("import directory not found: {}", root.display());
+        ClientError {
+            next_action: Some(
+                "point 'resource import' at a directory with meta.json and <section>/<seq>.txt"
+                    .to_owned(),
+            ),
+            ..ClientError::validation("resource_manifest_invalid", message)
+        }
+    })?;
+    let mut files = BTreeMap::new();
+    let mut left = MAX_IMPORT_BYTES;
+    let mut folders = vec![(base.clone(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        let failed = |e: std::io::Error| refuse(format!("cannot read {}: {e}", folder.display()));
+        for entry in std::fs::read_dir(&folder).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| refuse(format!("import file name is not UTF-8: {name:?}")))?;
+            if name.starts_with('.') {
+                continue;
+            }
+            let name = format!("{prefix}{name}");
+            // Only a real folder is entered, so a link cannot make a cycle.
+            if entry.file_type().map_err(failed)?.is_dir() {
+                folders.push((entry.path(), format!("{name}/")));
+                continue;
+            }
+            let path = entry.path().canonicalize().map_err(failed)?;
+            if !path.is_file() {
+                continue;
+            }
+            if !path.starts_with(&base) {
+                return Err(refuse(format!(
+                    "{name} points outside the import directory"
+                )));
+            }
+            let mut bytes = Vec::new();
+            let file = std::fs::File::open(&path).map_err(failed)?;
+            file.take(left + 1)
+                .read_to_end(&mut bytes)
+                .map_err(failed)?;
+            left = left.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                refuse(format!(
+                    "import directory exceeds {MAX_IMPORT_BYTES} bytes; split the document"
+                ))
+            })?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| refuse(format!("{name} is not UTF-8 text")))?;
+            files.insert(name, text);
+        }
+    }
+    Ok(files)
+}

@@ -1,0 +1,3199 @@
+[
+  {
+    "name": "a fix with every detail",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "Raise the pool size",
+      "details": {
+        "symptom_signature": "Pool timeout after 30s",
+        "fix_steps": [
+          "Set pool_size=20",
+          " ",
+          "Restart"
+        ],
+        "root_cause": "Pool of 5",
+        "verification_status": "worked",
+        "attempted_failed_fixes": [
+          "Retry twice",
+          "Bigger host"
+        ],
+        "scope_kind": "service"
+      },
+      "scope": {
+        "service": "Service:payments-api",
+        "environment": "prod",
+        "path": "src/db.py"
+      },
+      "source_refs": [
+        "gh:pr:7"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:6eefd9bcfbb47069cd573e18",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "file_path": "src/db.py",
+            "service": "payments-api",
+            "environment": "prod"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "type": "BugPattern",
+            "description": "Pool timeout after 30s"
+          },
+          "object": {
+            "key": "service:Service:payments-api",
+            "type": "Service"
+          },
+          "description": "Raise the pool size • Pool timeout after 30s"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "file_path": "src/db.py",
+            "service": "payments-api",
+            "environment": "prod"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "RESOLVED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:service-payments-api-cb329c519c4a6dc8",
+            "type": "Fix",
+            "description": "Raise the pool size",
+            "properties": {
+              "fix_steps": [
+                "Set pool_size=20",
+                "Restart"
+              ],
+              "verification_status": "worked",
+              "root_cause": "Pool of 5",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "type": "BugPattern",
+            "description": "Pool timeout after 30s"
+          },
+          "description": "Raise the pool size • Pool timeout after 30s"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "file_path": "src/db.py",
+            "service": "payments-api",
+            "environment": "prod"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:service-payments-api-cb329c519c4a6dc8-retry-twice",
+            "type": "Fix",
+            "description": "Retry twice",
+            "properties": {
+              "fix_steps": [
+                "Retry twice"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "type": "BugPattern",
+            "description": "Pool timeout after 30s"
+          },
+          "description": "Retry twice • failed attempt for Pool timeout after 30s"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "file_path": "src/db.py",
+            "service": "payments-api",
+            "environment": "prod"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:service-payments-api-cb329c519c4a6dc8-bigger-host",
+            "type": "Fix",
+            "description": "Bigger host",
+            "properties": {
+              "fix_steps": [
+                "Bigger host"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "type": "BugPattern",
+            "description": "Pool timeout after 30s"
+          },
+          "description": "Bigger host • failed attempt for Pool timeout after 30s"
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:service-payments-api-cb329c519c4a6dc8": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "description": "Pool timeout after 30s",
+              "summary": "Pool timeout after 30s"
+            }
+          },
+          "service:service:payments-api": {
+            "labels": [
+              "Service"
+            ],
+            "properties": {}
+          },
+          "fix:service-payments-api-cb329c519c4a6dc8": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {
+              "fix_steps": [
+                "Set pool_size=20",
+                "Restart"
+              ],
+              "verification_status": "worked",
+              "root_cause": "Pool of 5",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod",
+              "description": "Raise the pool size",
+              "summary": "Raise the pool size"
+            }
+          },
+          "fix:service-payments-api-cb329c519c4a6dc8-retry-twice": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {
+              "fix_steps": [
+                "Retry twice"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod",
+              "description": "Retry twice",
+              "summary": "Retry twice"
+            }
+          },
+          "fix:service-payments-api-cb329c519c4a6dc8-bigger-host": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {
+              "fix_steps": [
+                "Bigger host"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod",
+              "description": "Bigger host",
+              "summary": "Bigger host"
+            }
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "predicate": "REPRODUCES",
+            "object": "service:service:payments-api",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:service-payments-api-cb329c519c4a6dc8:REPRODUCES:service:Service:payments-api:a9a8a9a52f81",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Raise the pool size • Pool timeout after 30s",
+              "description": "Raise the pool size • Pool timeout after 30s",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:pr:7"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:pr:7",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:pr:7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:6eefd9bcfbb47069cd573e18",
+              "identity_key": [
+                "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+                "REPRODUCES",
+                "service:Service:payments-api"
+              ],
+              "code_scope": {
+                "service": "payments-api",
+                "file_path": "src/db.py",
+                "environment": "prod"
+              }
+            }
+          },
+          {
+            "subject": "fix:service-payments-api-cb329c519c4a6dc8",
+            "predicate": "RESOLVED",
+            "object": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:fix:service-payments-api-cb329c519c4a6dc8:RESOLVED:bug_pattern:service-payments-api-cb329c519c4a6dc8:a9a8a9a52f81",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Raise the pool size • Pool timeout after 30s",
+              "description": "Raise the pool size • Pool timeout after 30s",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:pr:7"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:pr:7",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:pr:7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:6eefd9bcfbb47069cd573e18",
+              "identity_key": [
+                "fix:service-payments-api-cb329c519c4a6dc8",
+                "RESOLVED",
+                "bug_pattern:service-payments-api-cb329c519c4a6dc8"
+              ],
+              "fix_steps": [
+                "Set pool_size=20",
+                "Restart"
+              ],
+              "verification_status": "worked",
+              "code_scope": {
+                "service": "payments-api",
+                "file_path": "src/db.py",
+                "environment": "prod"
+              }
+            }
+          },
+          {
+            "subject": "fix:service-payments-api-cb329c519c4a6dc8-retry-twice",
+            "predicate": "ATTEMPTED_FIX_FAILED",
+            "object": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:fix:service-payments-api-cb329c519c4a6dc8-retry-twice:ATTEMPTED_FIX_FAILED:bug_pattern:service-payments-api-cb329c519c4a6dc8:a9a8a9a52f81",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Retry twice • failed attempt for Pool timeout after 30s",
+              "description": "Retry twice • failed attempt for Pool timeout after 30s",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:pr:7"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:pr:7",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:pr:7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:6eefd9bcfbb47069cd573e18",
+              "identity_key": [
+                "fix:service-payments-api-cb329c519c4a6dc8-retry-twice",
+                "ATTEMPTED_FIX_FAILED",
+                "bug_pattern:service-payments-api-cb329c519c4a6dc8"
+              ],
+              "fix_steps": [
+                "Retry twice"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "code_scope": {
+                "service": "payments-api",
+                "file_path": "src/db.py",
+                "environment": "prod"
+              }
+            }
+          },
+          {
+            "subject": "fix:service-payments-api-cb329c519c4a6dc8-bigger-host",
+            "predicate": "ATTEMPTED_FIX_FAILED",
+            "object": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:fix:service-payments-api-cb329c519c4a6dc8-bigger-host:ATTEMPTED_FIX_FAILED:bug_pattern:service-payments-api-cb329c519c4a6dc8:a9a8a9a52f81",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Bigger host • failed attempt for Pool timeout after 30s",
+              "description": "Bigger host • failed attempt for Pool timeout after 30s",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:pr:7"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:pr:7",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:pr:7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:6eefd9bcfbb47069cd573e18",
+              "identity_key": [
+                "fix:service-payments-api-cb329c519c4a6dc8-bigger-host",
+                "ATTEMPTED_FIX_FAILED",
+                "bug_pattern:service-payments-api-cb329c519c4a6dc8"
+              ],
+              "fix_steps": [
+                "Bigger host"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "code_scope": {
+                "service": "payments-api",
+                "file_path": "src/db.py",
+                "environment": "prod"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a fix from a summary",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "Réessayer ☕ 😀\n\"now\"",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:363e54fa9cdf95b94c21dbe7",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:pot-1a2b-644881085cb7e230",
+            "type": "BugPattern",
+            "description": "Réessayer ☕ 😀\n\"now\""
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Réessayer ☕ 😀\n\"now\" • Réessayer ☕ 😀\n\"now\""
+        },
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "RESOLVED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:pot-1a2b-644881085cb7e230",
+            "type": "Fix",
+            "description": "Réessayer ☕ 😀\n\"now\"",
+            "properties": {
+              "verification_status": "unverified"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:pot-1a2b-644881085cb7e230",
+            "type": "BugPattern",
+            "description": "Réessayer ☕ 😀\n\"now\""
+          },
+          "description": "Réessayer ☕ 😀\n\"now\" • Réessayer ☕ 😀\n\"now\""
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:pot-1a2b-644881085cb7e230": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "description": "Réessayer ☕ 😀\n\"now\"",
+              "summary": "Réessayer ☕ 😀 \"now\""
+            }
+          },
+          "repo:pot-1a2b": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          },
+          "fix:pot-1a2b-644881085cb7e230": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {
+              "verification_status": "unverified",
+              "description": "Réessayer ☕ 😀\n\"now\"",
+              "summary": "Réessayer ☕ 😀 \"now\""
+            }
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:pot-1a2b-644881085cb7e230",
+            "predicate": "REPRODUCES",
+            "object": "repo:pot-1a2b",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:pot-1a2b-644881085cb7e230:REPRODUCES:repo:pot-1a2b:f1876f39adad",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Réessayer ☕ 😀\n\"now\" • Réessayer ☕ 😀\n\"now\"",
+              "description": "Réessayer ☕ 😀\n\"now\" • Réessayer ☕ 😀\n\"now\"",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:fix:363e54fa9cdf95b94c21dbe7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:363e54fa9cdf95b94c21dbe7",
+              "identity_key": [
+                "bug_pattern:pot-1a2b-644881085cb7e230",
+                "REPRODUCES",
+                "repo:pot-1a2b"
+              ]
+            }
+          },
+          {
+            "subject": "fix:pot-1a2b-644881085cb7e230",
+            "predicate": "RESOLVED",
+            "object": "bug_pattern:pot-1a2b-644881085cb7e230",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:fix:pot-1a2b-644881085cb7e230:RESOLVED:bug_pattern:pot-1a2b-644881085cb7e230:f1876f39adad",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Réessayer ☕ 😀\n\"now\" • Réessayer ☕ 😀\n\"now\"",
+              "description": "Réessayer ☕ 😀\n\"now\" • Réessayer ☕ 😀\n\"now\"",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:fix:363e54fa9cdf95b94c21dbe7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:363e54fa9cdf95b94c21dbe7",
+              "identity_key": [
+                "fix:pot-1a2b-644881085cb7e230",
+                "RESOLVED",
+                "bug_pattern:pot-1a2b-644881085cb7e230"
+              ],
+              "verification_status": "unverified"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a fix whose failed attempts name one fix twice",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "Raise the pool size",
+      "details": {
+        "symptom_signature": "Pool timeout",
+        "root_cause": "Pool of 5",
+        "attempted_failed_fixes": [
+          "Retry twice",
+          "Bigger host",
+          "retry  twice "
+        ]
+      },
+      "scope": {
+        "service": "Payments"
+      },
+      "source_refs": [
+        "gh:pr:7"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:26a24dc3bfe2ce8af30a9738",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "service": "Payments"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:payments-605eeb547fa5aab3",
+            "type": "BugPattern",
+            "description": "Pool timeout"
+          },
+          "object": {
+            "key": "service:Payments",
+            "type": "Service"
+          },
+          "description": "Raise the pool size • Pool timeout"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "service": "Payments"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "RESOLVED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:payments-605eeb547fa5aab3",
+            "type": "Fix",
+            "description": "Raise the pool size",
+            "properties": {
+              "verification_status": "unverified",
+              "root_cause": "Pool of 5",
+              "service": "Payments"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:payments-605eeb547fa5aab3",
+            "type": "BugPattern",
+            "description": "Pool timeout"
+          },
+          "description": "Raise the pool size • Pool timeout"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "service": "Payments"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:payments-605eeb547fa5aab3-retry-twice",
+            "type": "Fix",
+            "description": "Retry twice",
+            "properties": {
+              "fix_steps": [
+                "Retry twice"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "service": "Payments"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:payments-605eeb547fa5aab3",
+            "type": "BugPattern",
+            "description": "Pool timeout"
+          },
+          "description": "Retry twice • failed attempt for Pool timeout"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "service": "Payments"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:payments-605eeb547fa5aab3-bigger-host",
+            "type": "Fix",
+            "description": "Bigger host",
+            "properties": {
+              "fix_steps": [
+                "Bigger host"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "service": "Payments"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:payments-605eeb547fa5aab3",
+            "type": "BugPattern",
+            "description": "Pool timeout"
+          },
+          "description": "Bigger host • failed attempt for Pool timeout"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "service": "Payments"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:payments-605eeb547fa5aab3-retry-twice",
+            "type": "Fix",
+            "description": "retry  twice ",
+            "properties": {
+              "fix_steps": [
+                "retry  twice "
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "service": "Payments"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:payments-605eeb547fa5aab3",
+            "type": "BugPattern",
+            "description": "Pool timeout"
+          },
+          "description": "retry  twice  • failed attempt for Pool timeout"
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:payments-605eeb547fa5aab3": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "description": "Pool timeout",
+              "summary": "Pool timeout"
+            }
+          },
+          "service:payments": {
+            "labels": [
+              "Service"
+            ],
+            "properties": {}
+          },
+          "fix:payments-605eeb547fa5aab3": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {
+              "verification_status": "unverified",
+              "root_cause": "Pool of 5",
+              "service": "Payments",
+              "description": "Raise the pool size",
+              "summary": "Raise the pool size"
+            }
+          },
+          "fix:payments-605eeb547fa5aab3-retry-twice": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {
+              "fix_steps": [
+                "retry  twice "
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "service": "Payments",
+              "description": "retry  twice",
+              "summary": "Retry twice"
+            }
+          },
+          "fix:payments-605eeb547fa5aab3-bigger-host": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {
+              "fix_steps": [
+                "Bigger host"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "service": "Payments",
+              "description": "Bigger host",
+              "summary": "Bigger host"
+            }
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:payments-605eeb547fa5aab3",
+            "predicate": "REPRODUCES",
+            "object": "service:payments",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:payments-605eeb547fa5aab3:REPRODUCES:service:Payments:a9a8a9a52f81",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Raise the pool size • Pool timeout",
+              "description": "Raise the pool size • Pool timeout",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:pr:7"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:pr:7",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:pr:7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:26a24dc3bfe2ce8af30a9738",
+              "identity_key": [
+                "bug_pattern:payments-605eeb547fa5aab3",
+                "REPRODUCES",
+                "service:Payments"
+              ],
+              "code_scope": {
+                "service": "Payments"
+              }
+            }
+          },
+          {
+            "subject": "fix:payments-605eeb547fa5aab3",
+            "predicate": "RESOLVED",
+            "object": "bug_pattern:payments-605eeb547fa5aab3",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:fix:payments-605eeb547fa5aab3:RESOLVED:bug_pattern:payments-605eeb547fa5aab3:a9a8a9a52f81",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Raise the pool size • Pool timeout",
+              "description": "Raise the pool size • Pool timeout",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:pr:7"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:pr:7",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:pr:7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:26a24dc3bfe2ce8af30a9738",
+              "identity_key": [
+                "fix:payments-605eeb547fa5aab3",
+                "RESOLVED",
+                "bug_pattern:payments-605eeb547fa5aab3"
+              ],
+              "verification_status": "unverified",
+              "code_scope": {
+                "service": "Payments"
+              }
+            }
+          },
+          {
+            "subject": "fix:payments-605eeb547fa5aab3-retry-twice",
+            "predicate": "ATTEMPTED_FIX_FAILED",
+            "object": "bug_pattern:payments-605eeb547fa5aab3",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:fix:payments-605eeb547fa5aab3-retry-twice:ATTEMPTED_FIX_FAILED:bug_pattern:payments-605eeb547fa5aab3:a9a8a9a52f81",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "retry  twice  • failed attempt for Pool timeout",
+              "description": "retry  twice  • failed attempt for Pool timeout",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:pr:7"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:pr:7",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:pr:7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:26a24dc3bfe2ce8af30a9738",
+              "identity_key": [
+                "fix:payments-605eeb547fa5aab3-retry-twice",
+                "ATTEMPTED_FIX_FAILED",
+                "bug_pattern:payments-605eeb547fa5aab3"
+              ],
+              "fix_steps": [
+                "retry  twice "
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "code_scope": {
+                "service": "Payments"
+              }
+            }
+          },
+          {
+            "subject": "fix:payments-605eeb547fa5aab3-bigger-host",
+            "predicate": "ATTEMPTED_FIX_FAILED",
+            "object": "bug_pattern:payments-605eeb547fa5aab3",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:fix:payments-605eeb547fa5aab3-bigger-host:ATTEMPTED_FIX_FAILED:bug_pattern:payments-605eeb547fa5aab3:a9a8a9a52f81",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Bigger host • failed attempt for Pool timeout",
+              "description": "Bigger host • failed attempt for Pool timeout",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:pr:7"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:pr:7",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:pr:7",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:26a24dc3bfe2ce8af30a9738",
+              "identity_key": [
+                "fix:payments-605eeb547fa5aab3-bigger-host",
+                "ATTEMPTED_FIX_FAILED",
+                "bug_pattern:payments-605eeb547fa5aab3"
+              ],
+              "fix_steps": [
+                "Bigger host"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "code_scope": {
+                "service": "Payments"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a fix that failed, by incident",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "Clear the cache",
+      "details": {
+        "verification_status": "Didnt_Work",
+        "incident_id": "INC-42",
+        "bug_pattern_id": "bug_pattern:cache",
+        "fix_steps": "Clear it"
+      },
+      "scope": {
+        "repo": "https://user:secret@GitHub.com:443/Acme/API.git"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:9d9056dd4d241e1a73ee2fa0",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "repo": "github.com/acme/api"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:cache",
+            "type": "BugPattern",
+            "description": "Clear the cache"
+          },
+          "object": {
+            "key": "repo:github.com/acme/api",
+            "type": "Repository"
+          },
+          "description": "Clear the cache • Clear the cache"
+        },
+        {
+          "evidence": [],
+          "extra": {
+            "repo": "github.com/acme/api"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:INC-42",
+            "type": "Fix",
+            "description": "Clear the cache",
+            "properties": {
+              "fix_steps": [
+                "Clear it"
+              ],
+              "verification_status": "Didnt_Work",
+              "repo": "github.com/acme/api"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:cache",
+            "type": "BugPattern",
+            "description": "Clear the cache"
+          },
+          "description": "Clear the cache • Clear the cache"
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:cache": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "description": "Clear the cache",
+              "summary": "Clear the cache"
+            }
+          },
+          "repo:github.com/acme/api": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          },
+          "fix:inc-42": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {
+              "fix_steps": [
+                "Clear it"
+              ],
+              "verification_status": "Didnt_Work",
+              "repo": "github.com/acme/api",
+              "description": "Clear the cache",
+              "summary": "Clear the cache"
+            }
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:cache",
+            "predicate": "REPRODUCES",
+            "object": "repo:github.com/acme/api",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:cache:REPRODUCES:repo:github.com/acme/api:94fb2b67055f",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Clear the cache • Clear the cache",
+              "description": "Clear the cache • Clear the cache",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:fix:9d9056dd4d241e1a73ee2fa0",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:9d9056dd4d241e1a73ee2fa0",
+              "identity_key": [
+                "bug_pattern:cache",
+                "REPRODUCES",
+                "repo:github.com/acme/api"
+              ],
+              "code_scope": {
+                "repo": "github.com/acme/api"
+              }
+            }
+          },
+          {
+            "subject": "fix:inc-42",
+            "predicate": "ATTEMPTED_FIX_FAILED",
+            "object": "bug_pattern:cache",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:fix:INC-42:ATTEMPTED_FIX_FAILED:bug_pattern:cache:94fb2b67055f",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Clear the cache • Clear the cache",
+              "description": "Clear the cache • Clear the cache",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:fix:9d9056dd4d241e1a73ee2fa0",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:fix:9d9056dd4d241e1a73ee2fa0",
+              "identity_key": [
+                "fix:INC-42",
+                "ATTEMPTED_FIX_FAILED",
+                "bug_pattern:cache"
+              ],
+              "fix_steps": [
+                "Clear it"
+              ],
+              "verification_status": "Didnt_Work",
+              "code_scope": {
+                "repo": "github.com/acme/api"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a fix with no steps in its list",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "s",
+      "details": {
+        "fix_steps": []
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:92008518e5d4cb1d064b9406",
+      "error": "fix: 'fix_steps' must have at least one entry"
+    }
+  },
+  {
+    "name": "a fix with a step that is not text",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "s",
+      "details": {
+        "fix_steps": [
+          "a",
+          3
+        ]
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:8a2c7dd6093ca385bd1537b7",
+      "error": "fix: 'fix_steps' contains a non-string item: 3"
+    }
+  },
+  {
+    "name": "a fix in an unknown kind of scope",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "s",
+      "details": {
+        "scope_kind": "planet"
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:f4a868cf74e47704f7aecff2",
+      "error": "fix: scope_kind must be one of ['component', 'feature', 'framework', 'global', 'language', 'module', 'service']"
+    }
+  },
+  {
+    "name": "a bug by its source refs, in order",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth"
+      },
+      "scope": {
+        "repo_name": "git@github.com:acme/web.git"
+      },
+      "source_refs": [
+        "gh:issue:1",
+        "gh:issue:2"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:8db2d1adfa55c16486225db3",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:issue:1"
+            },
+            {
+              "source_ref": "gh:issue:2"
+            }
+          ],
+          "extra": {
+            "repo": "github.com/acme/web"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:github-com-acme-web-eca586950678b0fa",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/web"
+            }
+          },
+          "object": {
+            "key": "repo:github.com/acme/web",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:github-com-acme-web-eca586950678b0fa": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/web",
+              "description": "Login loops",
+              "summary": "Login loops"
+            }
+          },
+          "repo:github.com/acme/web": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:github-com-acme-web-eca586950678b0fa",
+            "predicate": "REPRODUCES",
+            "object": "repo:github.com/acme/web",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:github-com-acme-web-eca586950678b0fa:REPRODUCES:repo:github.com/acme/web:6b50f2f5ec6d",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Login loops • Login loops",
+              "description": "Login loops • Login loops",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:issue:1",
+                "gh:issue:2"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:issue:1",
+                  "authority": null
+                },
+                {
+                  "source_ref": "gh:issue:2",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:issue:1",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:bug_pattern:8db2d1adfa55c16486225db3",
+              "identity_key": [
+                "bug_pattern:github-com-acme-web-eca586950678b0fa",
+                "REPRODUCES",
+                "repo:github.com/acme/web"
+              ],
+              "symptom_signature": "Login loops",
+              "code_scope": {
+                "repo": "github.com/acme/web"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "the same bug with repeated refs in another order",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth"
+      },
+      "scope": {
+        "repo_name": "git@github.com:acme/web.git"
+      },
+      "source_refs": [
+        "gh:issue:2",
+        " gh:issue:1",
+        "gh:issue:2"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:a64f63d6b45e6f217770a3e4",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:issue:2"
+            },
+            {
+              "source_ref": " gh:issue:1"
+            },
+            {
+              "source_ref": "gh:issue:2"
+            }
+          ],
+          "extra": {
+            "repo": "github.com/acme/web"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:github-com-acme-web-eca586950678b0fa",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/web"
+            }
+          },
+          "object": {
+            "key": "repo:github.com/acme/web",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:github-com-acme-web-eca586950678b0fa": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/web",
+              "description": "Login loops",
+              "summary": "Login loops"
+            }
+          },
+          "repo:github.com/acme/web": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:github-com-acme-web-eca586950678b0fa",
+            "predicate": "REPRODUCES",
+            "object": "repo:github.com/acme/web",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:github-com-acme-web-eca586950678b0fa:REPRODUCES:repo:github.com/acme/web:15151bd033d7",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Login loops • Login loops",
+              "description": "Login loops • Login loops",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:issue:2",
+                "gh:issue:1",
+                "gh:issue:2"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:issue:2",
+                  "authority": null
+                },
+                {
+                  "source_ref": "gh:issue:1",
+                  "authority": null
+                },
+                {
+                  "source_ref": "gh:issue:2",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:issue:2",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:bug_pattern:a64f63d6b45e6f217770a3e4",
+              "identity_key": [
+                "bug_pattern:github-com-acme-web-eca586950678b0fa",
+                "REPRODUCES",
+                "repo:github.com/acme/web"
+              ],
+              "symptom_signature": "Login loops",
+              "code_scope": {
+                "repo": "github.com/acme/web"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "the same summary in another scope",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth"
+      },
+      "scope": {
+        "repo_name": "git@github.com:acme/app.git"
+      },
+      "source_refs": [
+        "gh:issue:1",
+        "gh:issue:2"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:0cbbc5c030258cf2061021c4",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:issue:1"
+            },
+            {
+              "source_ref": "gh:issue:2"
+            }
+          ],
+          "extra": {
+            "repo": "github.com/acme/app"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:github-com-acme-app-429df48954283741",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/app"
+            }
+          },
+          "object": {
+            "key": "repo:github.com/acme/app",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:github-com-acme-app-429df48954283741": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/app",
+              "description": "Login loops",
+              "summary": "Login loops"
+            }
+          },
+          "repo:github.com/acme/app": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:github-com-acme-app-429df48954283741",
+            "predicate": "REPRODUCES",
+            "object": "repo:github.com/acme/app",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:github-com-acme-app-429df48954283741:REPRODUCES:repo:github.com/acme/app:6b50f2f5ec6d",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Login loops • Login loops",
+              "description": "Login loops • Login loops",
+              "source_identity_stable": true,
+              "source_refs": [
+                "gh:issue:1",
+                "gh:issue:2"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "gh:issue:1",
+                  "authority": null
+                },
+                {
+                  "source_ref": "gh:issue:2",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "gh:issue:1",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:bug_pattern:0cbbc5c030258cf2061021c4",
+              "identity_key": [
+                "bug_pattern:github-com-acme-app-429df48954283741",
+                "REPRODUCES",
+                "repo:github.com/acme/app"
+              ],
+              "symptom_signature": "Login loops",
+              "code_scope": {
+                "repo": "github.com/acme/app"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a bug by its content",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth",
+        "reproduction_steps": [
+          "open"
+        ],
+        "seen": [
+          1,
+          2.0,
+          1e+16,
+          1.5e-07,
+          -0.0,
+          1e+22,
+          3.3e-300,
+          null,
+          true
+        ]
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:015305f3c9aaa71811b30fa2",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:pot-1a2b-a5dcfef01b29381f",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:pot-1a2b-a5dcfef01b29381f": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "description": "Login loops",
+              "summary": "Login loops"
+            }
+          },
+          "repo:pot-1a2b": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:pot-1a2b-a5dcfef01b29381f",
+            "predicate": "REPRODUCES",
+            "object": "repo:pot-1a2b",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:pot-1a2b-a5dcfef01b29381f:REPRODUCES:repo:pot-1a2b:1d4958551e77",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Login loops • Login loops",
+              "description": "Login loops • Login loops",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:bug_pattern:015305f3c9aaa71811b30fa2",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:bug_pattern:015305f3c9aaa71811b30fa2",
+              "identity_key": [
+                "bug_pattern:pot-1a2b-a5dcfef01b29381f",
+                "REPRODUCES",
+                "repo:pot-1a2b"
+              ],
+              "symptom_signature": "Login loops"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a bug by its retry key",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth"
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": " retry-1 "
+    },
+    "answer": {
+      "id": "retry-1",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:pot-1a2b-958c8d1b4d5acefe",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ],
+      "write": {
+        "entities": {
+          "bug_pattern:pot-1a2b-958c8d1b4d5acefe": {
+            "labels": [
+              "BugPattern"
+            ],
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "description": "Login loops",
+              "summary": "Login loops"
+            }
+          },
+          "repo:pot-1a2b": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "bug_pattern:pot-1a2b-958c8d1b4d5acefe",
+            "predicate": "REPRODUCES",
+            "object": "repo:pot-1a2b",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:bug_pattern:pot-1a2b-958c8d1b4d5acefe:REPRODUCES:repo:pot-1a2b:3998fbdb8d84",
+              "subgraph": "debugging",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Login loops • Login loops",
+              "description": "Login loops • Login loops",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "retry-1",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "retry-1",
+              "identity_key": [
+                "bug_pattern:pot-1a2b-958c8d1b4d5acefe",
+                "REPRODUCES",
+                "repo:pot-1a2b"
+              ],
+              "symptom_signature": "Login loops"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a bug without a kind",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:d9c9086e0b1a83a6e0fe180e",
+      "error": "bug_pattern: 'kind' must be a non-empty string"
+    }
+  },
+  {
+    "name": "a preference",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "preference",
+      "summary": "Use httpx",
+      "details": {
+        "policy_kind": " library ",
+        "prescription": " Use httpx, not requests ",
+        "strength": "hard",
+        "audience": "service",
+        "code_scope": {
+          "language": "python",
+          "n": 3,
+          "blank": " "
+        }
+      },
+      "scope": {
+        "language": "py",
+        "audience": "backend"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:preference:64613bc05e729ac1a9ee5acd",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "language": "py",
+            "audience": "backend"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "POLICY_APPLIES_TO",
+          "truth": "preference",
+          "subject": {
+            "key": "preference:use-httpx-not-requests",
+            "type": "Preference",
+            "description": "Use httpx",
+            "properties": {
+              "policy_kind": "library",
+              "prescription": "Use httpx, not requests",
+              "strength": "hard",
+              "audience": "backend",
+              "language": "python"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Use httpx"
+        }
+      ],
+      "write": {
+        "entities": {
+          "preference:use-httpx-not-requests": {
+            "labels": [
+              "Preference"
+            ],
+            "properties": {
+              "policy_kind": "library",
+              "prescription": "Use httpx, not requests",
+              "strength": "hard",
+              "audience": "backend",
+              "language": "python",
+              "description": "Use httpx",
+              "summary": "Use httpx"
+            }
+          },
+          "repo:pot-1a2b": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "preference:use-httpx-not-requests",
+            "predicate": "POLICY_APPLIES_TO",
+            "object": "repo:pot-1a2b",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:decisions:preference:use-httpx-not-requests:POLICY_APPLIES_TO:repo:pot-1a2b:41e8cc22b7db",
+              "subgraph": "decisions",
+              "truth": "preference",
+              "evidence_strength": "attested",
+              "confidence": 1.0,
+              "fact": "Use httpx",
+              "description": "Use httpx",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:preference:64613bc05e729ac1a9ee5acd",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:preference:64613bc05e729ac1a9ee5acd",
+              "identity_key": [
+                "preference:use-httpx-not-requests",
+                "POLICY_APPLIES_TO",
+                "repo:pot-1a2b"
+              ],
+              "audience": "backend",
+              "policy_kind": "library",
+              "prescription": "Use httpx, not requests",
+              "strength": "hard",
+              "code_scope": {
+                "language": "py",
+                "audience": "backend"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a policy",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "policy",
+      "summary": "No force pushes",
+      "details": {
+        "policy_kind": "git"
+      },
+      "scope": {
+        "project": "Project:Core Platform"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:policy:ce328bb0a9005a7705f8c2e9",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "project": "core-platform"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "POLICY_APPLIES_TO",
+          "truth": "preference",
+          "subject": {
+            "key": "policy:no-force-pushes",
+            "type": "Policy",
+            "description": "No force pushes",
+            "properties": {
+              "policy_kind": "git",
+              "prescription": "No force pushes",
+              "strength": "soft",
+              "audience": "team",
+              "project": "core-platform"
+            }
+          },
+          "object": {
+            "key": "code:project:core-platform",
+            "type": "CodeAsset",
+            "properties": {
+              "project": "core-platform"
+            }
+          },
+          "description": "No force pushes"
+        }
+      ],
+      "write": {
+        "entities": {
+          "policy:no-force-pushes": {
+            "labels": [
+              "Policy"
+            ],
+            "properties": {
+              "policy_kind": "git",
+              "prescription": "No force pushes",
+              "strength": "soft",
+              "audience": "team",
+              "project": "core-platform",
+              "description": "No force pushes",
+              "summary": "No force pushes"
+            }
+          },
+          "code:project:core-platform": {
+            "labels": [
+              "CodeAsset"
+            ],
+            "properties": {
+              "project": "core-platform"
+            }
+          }
+        },
+        "claims": [
+          {
+            "subject": "policy:no-force-pushes",
+            "predicate": "POLICY_APPLIES_TO",
+            "object": "code:project:core-platform",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:decisions:policy:no-force-pushes:POLICY_APPLIES_TO:code:project:core-platform:d7ec6023d61e",
+              "subgraph": "decisions",
+              "truth": "preference",
+              "evidence_strength": "attested",
+              "confidence": 1.0,
+              "fact": "No force pushes",
+              "description": "No force pushes",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:policy:ce328bb0a9005a7705f8c2e9",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:policy:ce328bb0a9005a7705f8c2e9",
+              "identity_key": [
+                "policy:no-force-pushes",
+                "POLICY_APPLIES_TO",
+                "code:project:core-platform"
+              ],
+              "policy_kind": "git",
+              "prescription": "No force pushes",
+              "strength": "soft",
+              "audience": "team",
+              "code_scope": {
+                "audience": "team"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a policy without a kind",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "policy",
+      "summary": "No force pushes",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:policy:b32a3bfd404d824ed29e73f1",
+      "error": "preference: 'policy_kind' must be a non-empty string"
+    }
+  },
+  {
+    "name": "a preference of unknown strength",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "preference",
+      "summary": "s",
+      "details": {
+        "policy_kind": "k",
+        "strength": "iron"
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:preference:aad904a17ac5bc071ccb665b",
+      "error": "preference: strength must be one of ['hard', 'soft', 'strong']"
+    }
+  },
+  {
+    "name": "a preference with a scope that is not an object",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "preference",
+      "summary": "s",
+      "details": {
+        "policy_kind": "k",
+        "code_scope": [
+          1
+        ]
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:preference:a4805a8efdf49710a3bea183",
+      "error": "preference: code_scope must be an object"
+    }
+  },
+  {
+    "name": "a decision that affects entities",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "decision",
+      "summary": "Move to LMDB",
+      "details": {
+        "title": "ADR 7: LMDB",
+        "rationale": "One writer",
+        "alternatives_rejected": [
+          "SQLite"
+        ],
+        "affects_refs": [
+          "service:graph",
+          "unknown:thing",
+          "The CLI"
+        ]
+      },
+      "scope": {
+        "service": "graph"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:decision:3407262eea5d7f40321c73ca",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "service": "graph"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "DECIDED",
+          "truth": "user_decision",
+          "subject": {
+            "key": "decision:adr-7-lmdb",
+            "type": "Decision",
+            "description": "Move to LMDB",
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ]
+            }
+          },
+          "object": {
+            "key": "service:graph",
+            "type": "Service"
+          },
+          "description": "Move to LMDB • ADR 7: LMDB"
+        },
+        {
+          "evidence": [],
+          "extra": {
+            "service": "graph"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "AFFECTS",
+          "truth": "user_decision",
+          "subject": {
+            "key": "decision:adr-7-lmdb",
+            "type": "Decision",
+            "description": "Move to LMDB",
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ]
+            }
+          },
+          "object": {
+            "key": "service:graph",
+            "type": "Service"
+          },
+          "description": "Move to LMDB • affects service:graph"
+        },
+        {
+          "evidence": [],
+          "extra": {
+            "service": "graph"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "AFFECTS",
+          "truth": "user_decision",
+          "subject": {
+            "key": "decision:adr-7-lmdb",
+            "type": "Decision",
+            "description": "Move to LMDB",
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ]
+            }
+          },
+          "object": {
+            "key": "observation:unknown-thing",
+            "type": "Observation"
+          },
+          "description": "Move to LMDB • affects unknown:thing"
+        },
+        {
+          "evidence": [],
+          "extra": {
+            "service": "graph"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "AFFECTS",
+          "truth": "user_decision",
+          "subject": {
+            "key": "decision:adr-7-lmdb",
+            "type": "Decision",
+            "description": "Move to LMDB",
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ]
+            }
+          },
+          "object": {
+            "key": "observation:the-cli",
+            "type": "Observation"
+          },
+          "description": "Move to LMDB • affects The CLI"
+        }
+      ],
+      "write": {
+        "entities": {
+          "decision:adr-7-lmdb": {
+            "labels": [
+              "Decision"
+            ],
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ],
+              "description": "Move to LMDB",
+              "summary": "Move to LMDB"
+            }
+          },
+          "service:graph": {
+            "labels": [
+              "Service"
+            ],
+            "properties": {}
+          },
+          "observation:unknown-thing": {
+            "labels": [
+              "Observation"
+            ],
+            "properties": {}
+          },
+          "observation:the-cli": {
+            "labels": [
+              "Observation"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "decision:adr-7-lmdb",
+            "predicate": "DECIDED",
+            "object": "service:graph",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:decisions:decision:adr-7-lmdb:DECIDED:service:graph:389eea8f4025",
+              "subgraph": "decisions",
+              "truth": "user_decision",
+              "evidence_strength": "attested",
+              "confidence": 1.0,
+              "fact": "Move to LMDB • ADR 7: LMDB",
+              "description": "Move to LMDB • ADR 7: LMDB",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:decision:3407262eea5d7f40321c73ca",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:decision:3407262eea5d7f40321c73ca",
+              "identity_key": [
+                "decision:adr-7-lmdb",
+                "DECIDED",
+                "service:graph"
+              ],
+              "code_scope": {
+                "service": "graph"
+              }
+            }
+          },
+          {
+            "subject": "decision:adr-7-lmdb",
+            "predicate": "AFFECTS",
+            "object": "service:graph",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:decisions:decision:adr-7-lmdb:AFFECTS:service:graph:389eea8f4025",
+              "subgraph": "decisions",
+              "truth": "user_decision",
+              "evidence_strength": "attested",
+              "confidence": 1.0,
+              "fact": "Move to LMDB • affects service:graph",
+              "description": "Move to LMDB • affects service:graph",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:decision:3407262eea5d7f40321c73ca",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:decision:3407262eea5d7f40321c73ca",
+              "identity_key": [
+                "decision:adr-7-lmdb",
+                "AFFECTS",
+                "service:graph"
+              ],
+              "code_scope": {
+                "service": "graph"
+              }
+            }
+          },
+          {
+            "subject": "decision:adr-7-lmdb",
+            "predicate": "AFFECTS",
+            "object": "observation:unknown-thing",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:decisions:decision:adr-7-lmdb:AFFECTS:observation:unknown-thing:389eea8f4025",
+              "subgraph": "decisions",
+              "truth": "user_decision",
+              "evidence_strength": "attested",
+              "confidence": 1.0,
+              "fact": "Move to LMDB • affects unknown:thing",
+              "description": "Move to LMDB • affects unknown:thing",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:decision:3407262eea5d7f40321c73ca",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:decision:3407262eea5d7f40321c73ca",
+              "identity_key": [
+                "decision:adr-7-lmdb",
+                "AFFECTS",
+                "observation:unknown-thing"
+              ],
+              "code_scope": {
+                "service": "graph"
+              }
+            }
+          },
+          {
+            "subject": "decision:adr-7-lmdb",
+            "predicate": "AFFECTS",
+            "object": "observation:the-cli",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:decisions:decision:adr-7-lmdb:AFFECTS:observation:the-cli:389eea8f4025",
+              "subgraph": "decisions",
+              "truth": "user_decision",
+              "evidence_strength": "attested",
+              "confidence": 1.0,
+              "fact": "Move to LMDB • affects The CLI",
+              "description": "Move to LMDB • affects The CLI",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:decision:3407262eea5d7f40321c73ca",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:decision:3407262eea5d7f40321c73ca",
+              "identity_key": [
+                "decision:adr-7-lmdb",
+                "AFFECTS",
+                "observation:the-cli"
+              ],
+              "code_scope": {
+                "service": "graph"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a decision without a rationale",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "decision",
+      "summary": "Move to LMDB",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:decision:1c1b9746029b1af751e913c4",
+      "error": "decision: 'rationale' must be a non-empty string"
+    }
+  },
+  {
+    "name": "a check of a fix",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "verification",
+      "summary": "Held for a week",
+      "details": {
+        "target_ref": "fix:pool",
+        "outcome": "worked"
+      },
+      "scope": {
+        "environment": "prod"
+      },
+      "source_refs": [
+        "ci:9"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:verification:24e779de7978c685f5101da3",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "ci:9"
+            }
+          ],
+          "extra": {
+            "environment": "prod",
+            "outcome": "worked"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "VERIFIED",
+          "truth": "timeline_event",
+          "subject": {
+            "key": "activity:verification:context-record-verification-24e779de7978c685f5101da3",
+            "type": "Activity",
+            "description": "Held for a week",
+            "properties": {
+              "verb_class": "verified",
+              "outcome": "worked"
+            }
+          },
+          "object": {
+            "key": "fix:pool",
+            "type": "Fix"
+          },
+          "description": "Held for a week"
+        }
+      ],
+      "write": {
+        "entities": {
+          "activity:verification:context-record-verification-24e779de7978c685f5101da3": {
+            "labels": [
+              "Activity"
+            ],
+            "properties": {
+              "verb_class": "verified",
+              "outcome": "worked",
+              "description": "Held for a week",
+              "summary": "Held for a week"
+            }
+          },
+          "fix:pool": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "activity:verification:context-record-verification-24e779de7978c685f5101da3",
+            "predicate": "VERIFIED",
+            "object": "fix:pool",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:activity:verification:context-record-verification-24e779de7978c685f5101da3:VERIFIED:fix:pool:3fa0287be5b8",
+              "subgraph": "debugging",
+              "truth": "timeline_event",
+              "evidence_strength": "attested",
+              "confidence": 1.0,
+              "fact": "Held for a week",
+              "description": "Held for a week",
+              "source_identity_stable": true,
+              "source_refs": [
+                "ci:9"
+              ],
+              "evidence": [
+                {
+                  "source_ref": "ci:9",
+                  "authority": null
+                }
+              ],
+              "source_system": "agent",
+              "source_ref": "ci:9",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:verification:24e779de7978c685f5101da3",
+              "identity_key": [
+                "activity:verification:context-record-verification-24e779de7978c685f5101da3",
+                "VERIFIED",
+                "fix:pool"
+              ],
+              "code_scope": {
+                "environment": "prod"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a check of a fix by its name",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "verification",
+      "summary": "Broke again",
+      "details": {
+        "target_ref": "Pool Size",
+        "outcome": "didnt_work",
+        "verification_id": 77
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:verification:04e0eaed8466628b1b152623",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "outcome": "didnt_work"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "VERIFIED",
+          "truth": "timeline_event",
+          "subject": {
+            "key": "activity:77",
+            "type": "Activity",
+            "description": "Broke again",
+            "properties": {
+              "verb_class": "verified",
+              "outcome": "didnt_work"
+            }
+          },
+          "object": {
+            "key": "fix:pool-size",
+            "type": "Fix"
+          },
+          "description": "Broke again"
+        }
+      ],
+      "write": {
+        "entities": {
+          "activity:77": {
+            "labels": [
+              "Activity"
+            ],
+            "properties": {
+              "verb_class": "verified",
+              "outcome": "didnt_work",
+              "description": "Broke again",
+              "summary": "Broke again"
+            }
+          },
+          "fix:pool-size": {
+            "labels": [
+              "Fix"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "activity:77",
+            "predicate": "VERIFIED",
+            "object": "fix:pool-size",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:debugging:activity:77:VERIFIED:fix:pool-size:9a63dc5e6a84",
+              "subgraph": "debugging",
+              "truth": "timeline_event",
+              "evidence_strength": "attested",
+              "confidence": 1.0,
+              "fact": "Broke again",
+              "description": "Broke again",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:verification:04e0eaed8466628b1b152623",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:verification:04e0eaed8466628b1b152623",
+              "identity_key": [
+                "activity:77",
+                "VERIFIED",
+                "fix:pool-size"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a check with an unknown outcome",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "verification",
+      "summary": "s",
+      "details": {
+        "target_ref": "fix:pool",
+        "outcome": "maybe"
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:verification:5501b3c8d26d283a18180c61",
+      "error": "verification: outcome must be one of ['didnt_work', 'partial', 'worked']"
+    }
+  },
+  {
+    "name": "a note drops its details",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "runbook_note",
+      "summary": "Restart the worker",
+      "details": {
+        "step": 1
+      },
+      "scope": {
+        "repo": 0,
+        "repo_name": "ignored/because-repo-is-falsy"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:runbook_note:85fead39b2318c083881f640",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "repo": "ignored/because-repo-is-falsy"
+          },
+          "op": "assert_claim",
+          "subgraph": "admin",
+          "predicate": "RELATED_TO",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "document:restart-the-worker",
+            "type": "Document",
+            "description": "Restart the worker",
+            "properties": {
+              "record_type": "runbook_note"
+            }
+          },
+          "object": {
+            "key": "repo:ignored/because-repo-is-falsy",
+            "type": "Repository"
+          },
+          "description": "Restart the worker"
+        }
+      ],
+      "write": {
+        "entities": {
+          "document:restart-the-worker": {
+            "labels": [
+              "Document"
+            ],
+            "properties": {
+              "record_type": "runbook_note",
+              "description": "Restart the worker",
+              "summary": "Restart the worker"
+            }
+          },
+          "repo:ignored/because-repo-is-falsy": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "document:restart-the-worker",
+            "predicate": "RELATED_TO",
+            "object": "repo:ignored/because-repo-is-falsy",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:admin:document:restart-the-worker:RELATED_TO:repo:ignored/because-repo-is-falsy:9a01bd109884",
+              "subgraph": "admin",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Restart the worker",
+              "description": "Restart the worker",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:runbook_note:85fead39b2318c083881f640",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:runbook_note:85fead39b2318c083881f640",
+              "identity_key": [
+                "document:restart-the-worker",
+                "RELATED_TO",
+                "repo:ignored/because-repo-is-falsy"
+              ],
+              "code_scope": {
+                "repo": "ignored/because-repo-is-falsy"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a signal is an observation",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "diagnostic_signal",
+      "summary": "p99 doubled",
+      "details": {},
+      "scope": {
+        "service": 7
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:diagnostic_signal:3da9d15e947b6a5aaa086294",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "admin",
+          "predicate": "RELATED_TO",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "observation:p99-doubled",
+            "type": "Observation",
+            "description": "p99 doubled",
+            "properties": {
+              "record_type": "diagnostic_signal"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "p99 doubled"
+        }
+      ],
+      "write": {
+        "entities": {
+          "observation:p99-doubled": {
+            "labels": [
+              "Observation"
+            ],
+            "properties": {
+              "record_type": "diagnostic_signal",
+              "description": "p99 doubled",
+              "summary": "p99 doubled"
+            }
+          },
+          "repo:pot-1a2b": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "observation:p99-doubled",
+            "predicate": "RELATED_TO",
+            "object": "repo:pot-1a2b",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:admin:observation:p99-doubled:RELATED_TO:repo:pot-1a2b:fb95cced03f8",
+              "subgraph": "admin",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "p99 doubled",
+              "description": "p99 doubled",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:diagnostic_signal:3da9d15e947b6a5aaa086294",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:diagnostic_signal:3da9d15e947b6a5aaa086294",
+              "identity_key": [
+                "observation:p99-doubled",
+                "RELATED_TO",
+                "repo:pot-1a2b"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a document reference",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "doc_reference",
+      "summary": "Read the ADRs",
+      "details": {},
+      "scope": {
+        "repo": "token@github.com/acme/api"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:doc_reference:2b29689b7c46ef8ecb9fc4d9",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "knowledge",
+          "predicate": "DOCUMENTS",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "document:read-the-adrs",
+            "type": "Document",
+            "description": "Read the ADRs",
+            "properties": {
+              "record_type": "doc_reference"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Read the ADRs"
+        }
+      ],
+      "write": {
+        "entities": {
+          "document:read-the-adrs": {
+            "labels": [
+              "Document"
+            ],
+            "properties": {
+              "record_type": "doc_reference",
+              "description": "Read the ADRs",
+              "summary": "Read the ADRs"
+            }
+          },
+          "repo:pot-1a2b": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "document:read-the-adrs",
+            "predicate": "DOCUMENTS",
+            "object": "repo:pot-1a2b",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:knowledge:document:read-the-adrs:DOCUMENTS:repo:pot-1a2b:619be37111b4",
+              "subgraph": "knowledge",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "Read the ADRs",
+              "description": "Read the ADRs",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:doc_reference:2b29689b7c46ef8ecb9fc4d9",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:doc_reference:2b29689b7c46ef8ecb9fc4d9",
+              "identity_key": [
+                "document:read-the-adrs",
+                "DOCUMENTS",
+                "repo:pot-1a2b"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a summary without letters or digits",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "workflow",
+      "summary": "☕",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:workflow:361dd54ebd41f323c51d2134",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "admin",
+          "predicate": "RELATED_TO",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "document:untitled",
+            "type": "Document",
+            "description": "☕",
+            "properties": {
+              "record_type": "workflow"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "☕"
+        }
+      ],
+      "write": {
+        "entities": {
+          "document:untitled": {
+            "labels": [
+              "Document"
+            ],
+            "properties": {
+              "record_type": "workflow",
+              "description": "☕",
+              "summary": "☕"
+            }
+          },
+          "repo:pot-1a2b": {
+            "labels": [
+              "Repository"
+            ],
+            "properties": {}
+          }
+        },
+        "claims": [
+          {
+            "subject": "document:untitled",
+            "predicate": "RELATED_TO",
+            "object": "repo:pot-1a2b",
+            "properties": {
+              "claim_key": "claim:pot_1a2b:admin:document:untitled:RELATED_TO:repo:pot-1a2b:6ff67df49d7b",
+              "subgraph": "admin",
+              "truth": "agent_claim",
+              "evidence_strength": "stated",
+              "confidence": 1.0,
+              "fact": "☕",
+              "description": "☕",
+              "source_identity_stable": false,
+              "source_refs": [],
+              "evidence": [],
+              "source_system": "agent",
+              "source_ref": "context_record:workflow:361dd54ebd41f323c51d2134",
+              "valid_at": "2026-01-02T03:04:05.000006+00:00",
+              "valid_from": "2026-01-02T03:04:05.000006+00:00",
+              "observed_at": "2026-01-02T03:04:05.000006+00:00",
+              "created_by": {
+                "surface": "agent",
+                "approved_by": "context_record"
+              },
+              "graph_contract_version": "v1.5",
+              "ontology_version": "2026-06-graph",
+              "idempotency_key": "context_record:workflow:361dd54ebd41f323c51d2134",
+              "identity_key": [
+                "document:untitled",
+                "RELATED_TO",
+                "repo:pot-1a2b"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "a blank source ref",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "workflow",
+      "summary": "s",
+      "details": {},
+      "scope": {},
+      "source_refs": [
+        "gh:pr:1",
+        " "
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:workflow:62669a575ef4fbd2235f972c",
+      "error": "evidence is missing 'source_ref'"
+    }
+  }
+]

@@ -16,7 +16,9 @@ from potpie_parsing import (
     parse_to_directory,
 )
 
-FIXTURES = Path(__file__).with_name("fixtures")
+FIXTURES = (
+    Path(__file__).parents[3] / "crates" / "potpie-parsing" / "tests" / "fixtures"
+)
 
 REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 OFFICE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
