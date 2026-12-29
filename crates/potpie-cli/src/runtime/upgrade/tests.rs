@@ -785,7 +785,21 @@ fn an_upgrade_reads_documents_as_an_import_that_stopped_left_them() {
             sources::copy(&pot.join("runbook"), &pot.join(".runbook.trash.old")).unwrap();
             fs::remove_file(pot.join(".runbook.trash.old/meta.json")).unwrap();
             let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            fs::File::open(pot.join(".runbook.trash.old"))
+            let mut directory = fs::OpenOptions::new();
+            #[cfg(not(windows))]
+            directory.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+                };
+                directory
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .access_mode(FILE_WRITE_ATTRIBUTES);
+            }
+            directory
+                .open(pot.join(".runbook.trash.old"))
                 .unwrap()
                 .set_modified(past)
                 .unwrap();
