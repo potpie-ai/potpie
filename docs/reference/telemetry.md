@@ -42,7 +42,14 @@ Before Potpie sends a crash report, it removes this data:
 - Absolute file paths. Only the file name stays.
 - Network and subprocess breadcrumbs, and the message and data of every other breadcrumb.
 
-Metrics carry the common fields, the command's `result` and `error_code`, and these fields of setup and graph commands: `backend`, `host_mode`, `scan`, `dry_run`, `step`, `state`, `hard`, `backend_profile`, `backend_ready`, `match_mode`, `operation`, `report`, `risk`, `status`, `subgraph`, and `view`. They never carry a value that looks like a path.
+Metrics carry fewer fields than events, and no install, invocation or session ID:
+
+- `ce.cli.invocations_total` and `ce.cli.duration_ms`: the Potpie version, operating system, CPU architecture, output mode, top-level command, the command's `result`, and its `error_code`.
+- `ce.graph.<family>_total` and `ce.graph.<family>_ms`: `result`, `error_code`, and those of `operation`, `report`, `subgraph`, `view`, `risk`, `status`, `backend_profile`, `backend_ready`, and `match_mode` that the command has.
+- `ce.setup.runs_total`: `result`, `dry_run`, `backend`, `host_mode`, and `scan`.
+- `ce.setup.step_total`: `step`, `state`, and `hard`.
+
+They never carry a value that looks like a path.
 
 Analytics events carry only the fields listed in [What is collected](#what-is-collected). They don't include source code, file contents, prompts, graph contents, command arguments, or repository names.
 

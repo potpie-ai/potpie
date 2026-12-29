@@ -6,11 +6,12 @@
 //! The daemon sends them on a task of its own. One sender runs at a time: it
 //! holds a system lock on a lock file, which also names its process ID.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
@@ -22,6 +23,11 @@ const MAX_BYTES: u64 = 512 * 1024;
 pub const SENDER_VARIABLE: &str = "POTPIE_TELEMETRY_FLUSHER";
 /// The hidden first argument that makes `potpie` a sender.
 pub const SENDER_ARGUMENT: &str = "__send-telemetry";
+/// The longest a command waits for the queue's lock before it drops a record.
+const LOCK_WAIT: Duration = Duration::from_millis(50);
+/// Set once a wait for the lock ran out. Later attempts in this process only
+/// try once, so a command waits for a held lock at most once.
+static LOCK_STUCK: AtomicBool = AtomicBool::new(false);
 
 fn folder() -> PathBuf {
     config_dir().join("telemetry")
@@ -48,38 +54,65 @@ pub fn append(mut record: Map<String, Value>) -> bool {
     if fs::metadata(&path).is_ok_and(|found| found.len() >= MAX_BYTES) {
         return false;
     }
-    let Some(rotation) = rotation_lock() else {
+    let Some(rotation) = lock_file("spool.rotate.lock") else {
         return false;
     };
-    // Only this user may read the queue, on Windows too, so it starts as a
-    // private file.
-    if !path.exists() && rotation.lock().is_ok() {
-        if !path.exists() {
-            let _ = atomic_write_file(&path, b"", true);
-        }
-        let _ = rotation.unlock();
-    }
     // Appenders share the lock, and `take` waits for them all.
-    if rotation.lock_shared().is_err() {
+    if !acquire(|| rotation.try_lock_shared()) {
         return false;
     }
-    let mut options = OpenOptions::new();
-    options.append(true).create(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     // One write of a short line with O_APPEND never interleaves with another.
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(line.as_bytes()))
-        .is_ok()
+    let write = |mut file: File| file.write_all(line.as_bytes()).is_ok();
+    let open = || OpenOptions::new().append(true).open(&path);
+    match open() {
+        Ok(file) => write(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Only this user may read the queue, on Windows too, so only a
+            // private write creates it, under the lock that `take` needs.
+            let _ = rotation.unlock();
+            if !acquire(|| rotation.try_lock()) {
+                return false;
+            }
+            if !path.exists() && atomic_write_file(&path, b"", true).is_err() {
+                return false;
+            }
+            open().is_ok_and(write)
+        }
+        Err(_) => false,
+    }
 }
 
-/// The lock that keeps appends out of a queue that `take` moves aside.
-fn rotation_lock() -> Option<File> {
+/// Tries a lock until `LOCK_WAIT` passes, so a process stopped while it holds
+/// the lock never stalls another command.
+pub(super) fn acquire(attempt: impl Fn() -> Result<(), TryLockError>) -> bool {
+    let wait = if LOCK_STUCK.load(Ordering::Relaxed) {
+        Duration::ZERO
+    } else {
+        LOCK_WAIT
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        match attempt() {
+            Ok(()) => return true,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(TryLockError::WouldBlock) => {
+                LOCK_STUCK.store(true, Ordering::Relaxed);
+                return false;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// A file in the telemetry folder whose system lock guards other files.
+/// `spool.rotate.lock` keeps appends out of a queue that `take` moves aside.
+pub(super) fn lock_file(name: &str) -> Option<File> {
     let _ = fs::create_dir_all(folder());
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
-    options.open(folder().join("spool.rotate.lock")).ok()
+    options.open(folder().join(name)).ok()
 }
 
 /// Whether records wait to be sent.
@@ -95,7 +128,8 @@ pub fn take() -> Vec<Map<String, Value>> {
         .unwrap_or_default();
     let name = format!("spool.{}.{}.jsonl", std::process::id(), stamp.as_millis());
     let taken = folder().join(name);
-    let Some(rotation) = rotation_lock().filter(|file| file.lock().is_ok()) else {
+    let Some(rotation) = lock_file("spool.rotate.lock").filter(|file| acquire(|| file.try_lock()))
+    else {
         return Vec::new();
     };
     let moved = fs::rename(path(), &taken);
@@ -115,8 +149,9 @@ pub fn take() -> Vec<Map<String, Value>> {
 
 /// Drops whatever waits. `potpie telemetry disable` calls it.
 pub fn discard() {
-    let rotation = rotation_lock();
-    let _ = rotation.as_ref().map(File::lock);
+    // The queue goes even when an appender holds the lock too long.
+    let rotation = lock_file("spool.rotate.lock");
+    let _ = rotation.as_ref().map(|file| acquire(|| file.try_lock()));
     let _ = fs::remove_file(path());
 }
 

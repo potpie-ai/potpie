@@ -147,29 +147,30 @@ fn install_id() -> String {
             "schema_version": 1,
         }))
     };
-    for _ in 0..2 {
-        let saved: Value = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+    let saved = || -> Option<String> {
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
         let text = |key: &str| {
             let text = saved[key].as_str().map(str::trim).unwrap_or_default();
             (!text.is_empty()).then(|| text.to_owned())
         };
-        if let Some(install_id) = text("anonymous_install_id") {
-            let mut identity = saved.clone();
-            identity["created_at"] = text("created_at").unwrap_or_else(|| now.clone()).into();
-            identity["last_seen_at"] = now.clone().into();
-            let _ = atomic_write_file(&path, &encode(identity), true);
-            return install_id;
-        }
-        // A link takes the place only if nobody has taken it meanwhile.
-        let install_id = id("install");
-        let draft = path.with_file_name(format!(".{install_id}.json"));
-        let written = atomic_write_file(&draft, &fresh(&install_id), true).is_ok();
-        let placed = written && std::fs::hard_link(&draft, &path).is_ok();
-        let _ = std::fs::remove_file(&draft);
-        if placed {
+        let install_id = text("anonymous_install_id")?;
+        let mut identity = saved.clone();
+        identity["created_at"] = text("created_at").unwrap_or_else(|| now.clone()).into();
+        identity["last_seen_at"] = now.clone().into();
+        let _ = atomic_write_file(&path, &encode(identity), true);
+        Some(install_id)
+    };
+    if let Some(install_id) = saved() {
+        return install_id;
+    }
+    // Commands that start together create the ID one at a time, so the later
+    // ones find the first one's ID.
+    let lock = spool::lock_file("identity.lock");
+    let locked = lock
+        .as_ref()
+        .is_some_and(|file| spool::acquire(|| file.try_lock()));
+    if locked {
+        if let Some(install_id) = saved() {
             return install_id;
         }
     }
