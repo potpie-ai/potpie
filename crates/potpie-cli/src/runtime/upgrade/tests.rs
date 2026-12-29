@@ -164,6 +164,41 @@ fn an_upgrade_keeps_what_a_release_wrote() {
     }
 }
 
+/// UPG-6: a missing primary ID must not make an entire record disappear.
+#[test]
+fn a_legacy_record_needs_an_id_but_the_inbox_accepts_either_spelling() {
+    for (file, collection, field) in [
+        ("graph_plans.json", "plans", "plan_id"),
+        ("graph_inbox.json", "items", "item_id"),
+    ] {
+        let dir = home("2.0.0");
+        let path = dir.path().join(file);
+        let mut data: Value = read_json(&path).unwrap().unwrap();
+        let records = data[collection][POT_1].as_object_mut().unwrap();
+        let (id, record) = records.iter_mut().next().unwrap();
+        let id = id.clone();
+        let record = record.as_object_mut().unwrap();
+        assert_eq!(record.remove(field).unwrap(), id);
+        record.remove("inbox_id");
+        fs::write(&path, data.to_string()).unwrap();
+        let before = files(dir.path());
+        let failure = upgrade(dir.path(), None, &no_env).unwrap_err();
+        assert_eq!(failure.code, "old_home_unreadable");
+        assert_eq!(files(dir.path()), before);
+
+        if collection == "items" {
+            data[collection][POT_1][&id]["inbox_id"] = id.clone().into();
+            fs::write(&path, data.to_string()).unwrap();
+            let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+            assert_eq!(report.inbox_items, 1);
+            let store =
+                LmdbStore::open(dir.path().join("stores/graphs"), Default::default()).unwrap();
+            let whole = store.whole(&PotId(POT_1.to_owned())).unwrap();
+            assert_eq!(whole.inbox[0].item_id, id);
+        }
+    }
+}
+
 fn history_record_ids(history: &Value) -> Vec<&Value> {
     history["entries"]
         .as_array()
@@ -468,6 +503,8 @@ fn an_upgrade_keeps_what_belongs_to_no_pot() {
     let counters = resources.join(".revision-counters");
     fs::create_dir_all(counters.join(lost)).unwrap();
     fs::write(counters.join(lost).join("retired.txt"), "4").unwrap();
+    fs::write(resources.join("loose.txt"), "loose").unwrap();
+    fs::write(counters.join("stray.txt"), "stray").unwrap();
     let stray = serde_json::json!({
         "graph": "potpie",
         "kind": "claim",
@@ -480,6 +517,12 @@ fn an_upgrade_keeps_what_belongs_to_no_pot() {
 
     let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
     let summary = report.summary();
+    assert_eq!(report.pots, 3, "{summary}");
+    assert!(!summary.contains("in the pot loose.txt"));
+    assert_eq!(
+        fs::read(report.backup.join("resources/loose.txt")).unwrap(),
+        b"loose"
+    );
     assert!(
         summary.contains(&format!("is in the pot {lost} now")),
         "{summary}"
