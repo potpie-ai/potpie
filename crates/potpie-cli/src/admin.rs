@@ -18,6 +18,8 @@ use crate::session::{current_remote, to_json, working_folder, Session};
 
 /// How often `daemon logs --follow` looks for new lines.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(400);
+/// How long an acknowledged shutdown may take to drain.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
@@ -349,13 +351,17 @@ pub async fn run_daemon(session: &Session, action: DaemonCmd) -> Result<Value, C
         DaemonCmd::Status => to_json(Daemon::connect(home, false).await?.status().await?),
         DaemonCmd::Stop => {
             let daemon = Daemon::connect_to_stop(home).await?;
-            to_json(daemon.shutdown("cli_stop").await?)
+            let reply = daemon.shutdown("cli_stop").await?;
+            if reply.accepted {
+                wait_until_gone(home, &daemon, "stop", STOP_TIMEOUT).await?;
+            }
+            to_json(reply)
         }
         DaemonCmd::Restart => {
             match Daemon::connect_to_stop(home).await {
                 Ok(daemon) => {
                     daemon.shutdown("cli_restart").await?;
-                    wait_until_gone(home).await?;
+                    wait_until_gone(home, &daemon, "restart", STOP_TIMEOUT).await?;
                 }
                 // Something runs that this command cannot stop.
                 Err(error) if error.code != "daemon_not_running" && is_in_use(home) => {
@@ -384,18 +390,31 @@ pub async fn run_daemon(session: &Session, action: DaemonCmd) -> Result<Value, C
 
 /// A daemon finishes its started writes before it goes. A second one cannot
 /// open the home until then.
-async fn wait_until_gone(home: &Path) -> Result<(), ClientError> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while std::time::Instant::now() < deadline {
-        if Daemon::connect(home, false).await.is_err() && !home.join("daemon.pid").exists() {
+async fn wait_until_gone(
+    home: &Path,
+    daemon: &Daemon,
+    action: &str,
+    limit: Duration,
+) -> Result<(), ClientError> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if daemon.has_stopped(home) {
             return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Err(ClientError::unavailable(
         "daemon_stop_timeout",
-        "the daemon still finishes its work after 30 seconds",
-        Some("read 'potpie daemon logs', then run 'potpie daemon restart' again".to_owned()),
+        format!(
+            "the daemon still finishes its work after {} seconds",
+            limit.as_secs()
+        ),
+        Some(format!(
+            "read 'potpie daemon logs', then run 'potpie daemon {action}' again"
+        )),
     ))
 }
 
@@ -569,4 +588,33 @@ fn check_home_filesystem_warnings(home: &Path) -> Vec<String> {
         ));
     }
     warnings
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stop_waits_for_the_runtime_lock_but_not_a_successor() {
+    use potpie_cli::daemon::{DaemonConfig, RunningDaemon};
+    use potpie_cli::runtime::config::remove_daemon_records;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut config = DaemonConfig::for_home(home);
+    config.tcp_addr = Some(([127, 0, 0, 1], 0).into());
+    let old = RunningDaemon::start(config.clone()).await.unwrap();
+    let client = Daemon::connect_to_stop(home).await.unwrap();
+    assert!(client.shutdown("cli_stop").await.unwrap().accepted);
+
+    // The daemon removes its records before dropping the lock on the stores.
+    remove_daemon_records(home, &old.instance_id);
+    let wait = || wait_until_gone(home, &client, "stop", Duration::ZERO);
+    let error = wait().await.unwrap_err();
+    assert_eq!(error.code, "daemon_stop_timeout");
+    assert_eq!(error.exit_code, crate::EXIT_UNAVAILABLE);
+    old.wait_and_shutdown().await;
+
+    // The next boot even has the same PID in this test.
+    let next = RunningDaemon::start(config).await.unwrap();
+    wait().await.unwrap();
+    assert!(!next.shutdown_signal.is_triggered());
+    next.shutdown().await;
 }

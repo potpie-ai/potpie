@@ -16,7 +16,7 @@ use potpie_core::protocol::results::{GraphMutationCommitResult, GraphMutationPro
 use potpie_core::protocol::{BoundaryError, OperationResult, Payload};
 use potpie_engine::ScopedPot;
 use reqwest::{StatusCode, Url};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -372,10 +372,18 @@ struct Work {
 struct Journal(Connection);
 
 impl Journal {
-    fn open(path: &Path) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
+    fn connect(path: &Path) -> rusqlite::Result<Self> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(Duration::from_secs(10))?;
-        db.execute_batch(
+        Ok(Self(db))
+    }
+
+    fn open(path: &Path) -> rusqlite::Result<Self> {
+        let mut journal = Self::connect(path)?;
+        let change = journal
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        change.execute_batch(
             "CREATE TABLE IF NOT EXISTS progress (
                  id INTEGER PRIMARY KEY CHECK (id = 1), cursor TEXT NOT NULL);
              INSERT OR IGNORE INTO progress (id, cursor) VALUES (1, '0');
@@ -390,17 +398,16 @@ impl Journal {
              CREATE INDEX IF NOT EXISTS inbox_unrouted ON inbox (routed) WHERE routed = 0;
              CREATE INDEX IF NOT EXISTS work_open ON work (receipt) WHERE receipt IS NULL;",
         )?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version: i64 = change.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
-            db.execute_batch(
-                "BEGIN IMMEDIATE;
-                 INSERT OR IGNORE INTO inbox (event_id, envelope, routed)
+            change.execute_batch(
+                "INSERT OR IGNORE INTO inbox (event_id, envelope, routed)
                      SELECT event_id, event, 1 FROM work;
-                 PRAGMA user_version = 1;
-                 COMMIT;",
+                 PRAGMA user_version = 1;",
             )?;
         }
-        Ok(Self(db))
+        change.commit()?;
+        Ok(journal)
     }
 
     /// The cursor, and the identity of its stream if one is known.
@@ -648,7 +655,20 @@ impl<P: Pot + Sync> Follower<P> {
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
         }
-        let journal = Journal::open(&directory.join("work.sqlite3"));
+        let path = directory.join("work.sqlite3");
+        let journal = if path.try_exists().map_err(failed)? {
+            Journal::open(&path)
+        } else {
+            // Readers open the file as soon as it appears. Even a transaction
+            // would let them see an empty database before the first commit.
+            let temp = tempfile::NamedTempFile::new_in(&directory)
+                .map_err(failed)?
+                .into_temp_path();
+            drop(Journal::open(&temp).map_err(|error| error.to_string())?);
+            temp.persist_noclobber(&path)
+                .map_err(|error| failed(error.error))?;
+            Journal::connect(&path)
+        };
         let http = http_client();
         Ok(Some(Self {
             ledger: Ledger {

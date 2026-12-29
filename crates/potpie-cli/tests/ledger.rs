@@ -13,7 +13,7 @@ use potpie_cli::runtime::local::open_stores;
 use potpie_core::protocol::{decode_payload, BoundaryError, Operation, OperationResult, Payload};
 use potpie_engine::{Engine, ScopedPot};
 use potpie_store::LocalStoreOptions;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 
 const SOURCE: &str = "github:6";
@@ -166,6 +166,70 @@ async fn pass<P: Pot + Sync>(follower: &mut Follower<P>) -> Result<Pass, Trouble
 
 fn journal(home: &Path, stream: &Stream) -> Connection {
     Connection::open(stream.directory(home).join("work.sqlite3")).unwrap()
+}
+
+#[test]
+fn a_new_journal_is_readable_as_soon_as_it_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let stream = stream("https://ledger.example", "pot", None).unwrap();
+    let path = stream.directory(home).join("work.sqlite3");
+    let pot = open_pot(home);
+    std::thread::scope(|scope| {
+        let opening = scope.spawn(move || Follower::open(home, stream, pot));
+        while !path.exists() && !opening.is_finished() {
+            std::thread::yield_now();
+        }
+        // Like the Python progress reader: no follow.lock and no schema repair.
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let initial: (String, i64, i64, i64) = db
+            .query_row(
+                "SELECT cursor, (SELECT COUNT(receipt) FROM work), (SELECT COUNT(*) FROM inbox),
+                        (SELECT user_version FROM pragma_user_version) FROM progress WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(initial, ("0".to_owned(), 0, 0, 1));
+        opening.join().unwrap().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn a_failed_backfill_leaves_the_old_journal_intact_for_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let stream = stream("https://ledger.example", "pot", None).unwrap();
+    std::fs::create_dir_all(stream.directory(home)).unwrap();
+    let db = journal(home, &stream);
+    db.execute_batch(
+        "CREATE TABLE progress (id INTEGER PRIMARY KEY, cursor TEXT NOT NULL);
+         INSERT INTO progress VALUES (1, '42');
+         CREATE TABLE work (event_id TEXT PRIMARY KEY, wrong_name TEXT, plan_id TEXT, receipt TEXT);
+         INSERT INTO work VALUES ('event-1', '{}', 'plan-1', 'verified');",
+    )
+    .unwrap();
+    let pot = open_pot(home);
+    let open = || Follower::open(home, stream.clone(), pot.clone());
+    assert!(open().is_err());
+    let added: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN
+                ('inbox', 'stream_instance', 'inbox_unrouted', 'work_open')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(added, 0);
+
+    db.execute_batch("ALTER TABLE work RENAME COLUMN wrong_name TO event")
+        .unwrap();
+    let progress = open().unwrap().unwrap().progress().unwrap();
+    assert_eq!(progress.downloaded_cursor, "42");
+    assert_eq!(
+        (progress.downloaded, progress.pending, progress.verified),
+        (1, 0, 1)
+    );
 }
 
 /// Commits, and loses the answer of the first commit.
