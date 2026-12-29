@@ -195,6 +195,29 @@ pub fn route_repository<T: Copy + PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// SEL-6: neither credentials nor a default port become part of the current key.
+        #[test]
+        fn a_remote_keeps_only_its_host_nondefault_port_and_path(
+            user in "[a-z]{1,12}", password in "[A-Za-z0-9._%-]{1,24}",
+            path in "[a-zA-Z]{1,10}/[a-zA-Z0-9_-]{1,16}", port in 1u16..=u16::MAX,
+        ) {
+            let key = format!("git.dev/{}", path.to_ascii_lowercase());
+            let remote = |port| RepositoryIdentity::parse(
+                &format!("https://{user}:{password}@GIT.dev:{port}/{path}.git")
+            ).unwrap();
+            let default = remote(443);
+            prop_assert_eq!(default.key(), &key);
+            let ssh = format!("git@git.dev:{path}.git");
+            prop_assert!(default.matches(&ssh));
+            let with_port = format!("git.dev:{port}/{}", path.to_ascii_lowercase());
+            let expected = if port == 443 { key } else { with_port };
+            let actual = remote(port);
+            prop_assert_eq!(actual.key(), expected);
+        }
+    }
 
     #[test]
     fn spellings_of_one_remote_are_equal() {

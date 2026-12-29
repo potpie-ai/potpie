@@ -921,3 +921,27 @@ fn hit(conn: &Connection, chunk: i64, found: Candidate) -> Result<ResourceHit, S
     }
     Ok(hit)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn unicode_matches_parse_in_the_resource_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute("INSERT INTO words(rowid, body) VALUES (1, 'café_id')", [])
+            .unwrap();
+        let sql = "SELECT COUNT(*) FROM words WHERE words MATCH ?1";
+        proptest!(|(query in "(?s:.{0,192})")| {
+            if let Some(words) = build_fts5_match_expression(&query) {
+                count(&conn, sql, [words]).unwrap();
+            }
+            // FTS operators in the query must not suppress a known match.
+            let with_hit = format!("café_id\0 NOT (\"x:y*) NEAR ^{query}");
+            let words = build_fts5_match_expression(&with_hit).unwrap();
+            prop_assert_eq!(count(&conn, sql, [words]).unwrap(), 1);
+        });
+    }
+}

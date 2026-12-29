@@ -290,6 +290,7 @@ impl Origin {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use serde_json::json;
 
     use super::*;
@@ -373,6 +374,39 @@ mod tests {
         assert_eq!(older, record(json!([1]), json!(["NONE"])));
         let unreadable = record(json!("1,2"), json!(["a/b"]));
         assert_eq!(mark(Some(1), None, Some(&unreadable)), unreadable);
+    }
+
+    fn reader() -> impl Strategy<Value = Allowed> {
+        let ids = prop::option::of(prop::collection::vec(1i64..=5, 0..8));
+        let repo = prop::sample::select(
+            ["a/b", "git.dev/a/b", "https://Git.dev:443/a/b.git"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        (ids, prop::collection::vec(repo, 0..5)).prop_map(|(ids, repos)| match ids {
+            Some(ids) => Allowed::only(ids, &repos).unwrap(),
+            None => Allowed::except(&repos).unwrap(),
+        })
+    }
+
+    proptest! {
+        /// VIS-3 for whole records, including legacy JSON and the NONE marker.
+        #[test]
+        fn intersecting_readers_never_widens_record_or_history_access(
+            host in reader(), asked in reader(),
+            ids in prop::collection::vec(1i64..=5, 0..5),
+            names in prop::collection::vec(prop::sample::select(vec![
+                "a/b", "git.dev/a/b", "git.dev:443/a/b", "NONE",
+            ]), 0..5),
+        ) {
+            let both = host.clone().and(asked.clone());
+            let row = record(json!(ids), json!(names));
+            let legacy = record(row[SOURCES].to_string().into(), row[REPOSITORIES].to_string().into());
+            for properties in [&row, &legacy] {
+                prop_assert_eq!(both.shows(properties), host.shows(&row) && asked.shows(&row));
+                prop_assert_eq!(both.knows_all(properties), host.knows_all(&row) && asked.knows_all(&row));
+            }
+        }
     }
 
     /// VIS-3, for every pair of limits on three repositories and three IDs.

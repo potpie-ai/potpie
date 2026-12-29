@@ -1451,69 +1451,72 @@ mod tests {
         assert_eq!(b1.entity_upserts.len(), 2);
         assert_eq!(b1.edge_upserts.len(), 1);
     }
-}
 
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    #[kani::unwind(16)]
-    fn prove_mut1_contract_version_closed() {
-        assert!(validate_contract_version(None).is_ok());
-        assert!(validate_contract_version(Some("")).is_ok());
-        assert!(validate_contract_version(Some("  ")).is_ok());
-        assert!(validate_contract_version(Some("v1.5")).is_ok());
-        assert!(validate_contract_version(Some("v1.4")).is_err());
-        assert!(validate_contract_version(Some("v2.0")).is_err());
-    }
-
-    #[kani::proof]
-    #[kani::unwind(16)]
-    fn prove_mut2_evidence_gate_rejects_ungrounded_objective_claims() {
-        let idx: usize = kani::any();
-        kani::assume(idx < TruthClass::ALL.len());
-        let truth = TruthClass::ALL[idx];
-
-        let no_evidence: &[EvidenceRef] = &[];
-        let allowed_empty = check_evidence_gate(truth, no_evidence);
-        if truth.requires_strong_evidence() {
-            assert!(!allowed_empty);
-        } else {
-            assert!(allowed_empty);
+    #[test]
+    fn only_the_current_contract_version_or_its_default_is_accepted() {
+        for version in [None, Some(""), Some("  "), Some("v1.5"), Some(" v1.5 ")] {
+            assert_eq!(validate_contract_version(version).unwrap(), "v1.5");
         }
-
-        // Weak agent observation never satisfies strong evidence gate for objective truth.
-        let weak = [EvidenceRef {
-            source_ref: String::from("session:1"),
-            authority: Some(SourceAuthority::AgentObservation),
-            metadata: BTreeMap::new(),
-        }];
-        if truth.requires_strong_evidence() {
-            assert!(!check_evidence_gate(truth, &weak));
+        for version in ["v1.4", "v2.0", "v1.50"] {
+            assert!(matches!(
+                validate_contract_version(Some(version)),
+                Err(MutationValidationError::UnsupportedContractVersion(_))
+            ));
         }
     }
 
-    #[kani::proof]
-    #[kani::unwind(32)]
-    fn prove_mut3_entity_prefix_mismatch_rejected() {
-        let a: usize = kani::any();
-        let b: usize = kani::any();
-        kani::assume(a < EntityLabel::ALL.len() && b < EntityLabel::ALL.len() && a != b);
-        let label_a = EntityLabel::ALL[a];
-        let label_b = EntityLabel::ALL[b];
-        let p = label_b.spec().key_prefix.as_bytes();
-        let mut buf = [0u8; 32];
-        let n = p.len();
-        buf[..n].copy_from_slice(p);
-        buf[n] = b':';
-        buf[n + 1] = b'x';
-        let key_bytes = &buf[..n + 2];
-        assert!(!crate::identity::entity_key_bytes_match_label(
-            key_bytes, label_a
-        ));
-        assert!(crate::identity::entity_key_bytes_match_label(
-            key_bytes, label_b
-        ));
+    #[test]
+    fn objective_claims_need_evidence_and_warn_on_weak_authority() {
+        use SourceAuthority::*;
+        for truth in TruthClass::ALL {
+            let objective = truth.requires_strong_evidence();
+            assert_eq!(check_evidence_gate(truth, &[]), !objective);
+            let mut req = sample_request(truth, true);
+            let op = &mut req.operations[0];
+            for authority in [
+                None,
+                Some(AgentObservation),
+                Some(RepositoryMetadata),
+                Some(AuthoritativeCode),
+                Some(ExternalSystem),
+                Some(CiRun),
+                Some(UserStatement),
+            ] {
+                op.evidence[0].authority = authority;
+                let warn = objective && matches!(authority, None | Some(AgentObservation));
+                let (issues, _) = check_operation(0, op);
+                assert_eq!(issues.len(), usize::from(warn), "{truth:?} {authority:?}");
+                if warn {
+                    assert_eq!(issues[0].code, "weak_evidence");
+                    assert!(!issues[0].is_error());
+                }
+            }
+            op.evidence.clear();
+            assert_eq!(validate_semantic_request(&req).is_err(), objective);
+        }
+    }
+
+    #[test]
+    fn a_declared_label_accepts_only_its_own_prefix() {
+        for label in EntityLabel::ALL {
+            let key = format!("{}:x", label.spec().key_prefix);
+            for declared in EntityLabel::ALL {
+                let req = request(json!([{
+                    "op": "upsert_entity", "subject": {"key": key, "type": declared}
+                }]));
+                let result = validate_semantic_request(&req);
+                if declared == label {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(MutationValidationError::OperationInvalid {
+                            code: "key_prefix_mismatch",
+                            ..
+                        })
+                    ));
+                }
+            }
+        }
     }
 }

@@ -221,8 +221,7 @@ pub fn unscored_similarity_for_pool<T>(pool: &[Candidate<T>]) -> f64 {
 }
 
 /// Compute the numerator `weighted`, denominator `weight_sum`, and per-factor breakdown.
-/// Factored so Kani can verify IEEE-754 bounds and tier monotonicity over the full
-/// floating-point domain without chaining multiple 64-bit symbolic divisions in one SAT query.
+/// RNK-1 checks the weighted sum separately from normalization.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn weighted_sum_and_denom(
     strength_tier: Option<EvidenceStrength>,
@@ -284,18 +283,23 @@ pub(crate) fn weighted_sum_and_denom(
     (weighted, weight_sum, breakdown)
 }
 
-/// Normalize `(weighted, weight_sum)` into `[0.0, 1.0]` with invalidated discount.
+/// Normalize before applying the discount, so both paths share one division.
 #[inline]
-pub(crate) fn finalize_score(weighted: f64, weight_sum: f64, invalidated: bool) -> f64 {
-    let mut score = if weight_sum > 0.0 && weighted.is_finite() && weight_sum.is_finite() {
+fn normalized_score(weighted: f64, weight_sum: f64) -> f64 {
+    if weight_sum > 0.0 && weighted.is_finite() && weight_sum.is_finite() {
         (weighted / weight_sum).clamp(0.0, 1.0)
     } else {
         0.0
-    };
-    if invalidated {
-        score = (score * INVALIDATED_SCORE_FACTOR).clamp(0.0, 1.0);
     }
-    score
+}
+
+#[inline]
+fn finalize_score(score: f64, invalidated: bool) -> f64 {
+    if invalidated {
+        (score * INVALIDATED_SCORE_FACTOR).clamp(0.0, 1.0)
+    } else {
+        score
+    }
 }
 
 /// Where one piece of evidence belongs among all others (RET-3, RNK-5).
@@ -345,7 +349,7 @@ pub fn combine_factors(
         weights,
         invalidated,
     );
-    let score = finalize_score(weighted, weight_sum, invalidated);
+    let score = finalize_score(normalized_score(weighted, weight_sum), invalidated);
     (score, breakdown)
 }
 
@@ -523,52 +527,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn higher_strength_tier_beats_newer_lower_tier_under_balanced() {
-        let context = ctx(None, FreshnessPreference::Balanced);
-        let old = UtcMicros::from_secs(1_700_000_000 - 365 * 10 * 86_400); // 10 years old
-        let fresh = context.now;
-
-        let pairs = [
-            (EvidenceStrength::Deterministic, EvidenceStrength::Attested),
-            (EvidenceStrength::Attested, EvidenceStrength::Stated),
-            (EvidenceStrength::Stated, EvidenceStrength::Inferred),
-            (EvidenceStrength::Inferred, EvidenceStrength::Speculative),
-        ];
-
-        for (higher, lower) in pairs {
-            let ranked = rank_candidates(
-                vec![
-                    Candidate {
-                        candidate_key: "a-lower".into(),
-                        payload: (),
-                        strength: Some(lower),
-                        valid_at: Some(fresh),
-                        corroboration_count: 1,
-                        scope_overlap: Some(0.5),
-                        semantic_similarity: Some(0.5),
-                        coverage_status: Some(CoverageStatus::Complete),
-                        confidence: Some(1.0),
-                        invalid_at: None,
-                    },
-                    Candidate {
-                        candidate_key: "z-higher".into(),
-                        payload: (),
-                        strength: Some(higher),
-                        valid_at: Some(old),
-                        corroboration_count: 1,
-                        scope_overlap: Some(0.5),
-                        semantic_similarity: Some(0.5),
-                        coverage_status: Some(CoverageStatus::Complete),
-                        confidence: Some(1.0),
-                        invalid_at: None,
-                    },
-                ],
-                &context,
-                DEFAULT_HALF_LIFE_SECS,
-            );
-            assert_eq!(ranked[0].candidate.candidate_key, "z-higher");
-            assert!(ranked[0].score > ranked[1].score);
+    proptest! {
+        /// RNK-2 and RNK-3 through ranking, varying the factors held fixed in Kani.
+        #[test]
+        fn strength_wins_until_invalidation_discounts_the_score(
+            query in any::<bool>(),
+            pref in prop::sample::select(vec![FreshnessPreference::Balanced, FreshnessPreference::Historical]),
+            confidence in 0.01..=1.0,
+            scope in 0.0..=1.0,
+            similarity in 0.0..=1.0,
+            count in any::<u32>(),
+            coverage in prop::sample::select(vec![
+                CoverageStatus::Complete, CoverageStatus::Partial,
+                CoverageStatus::Sparse, CoverageStatus::Empty,
+            ]),
+        ) {
+            let context = ctx(query.then_some("q"), pref);
+            let rank = |pool| rank_candidates(pool, &context, DEFAULT_HALF_LIFE_SECS);
+            for pair in EvidenceStrength::ALL.windows(2) {
+                let lower = Candidate {
+                    candidate_key: "a-lower".into(),
+                    payload: (),
+                    strength: Some(pair[0]),
+                    valid_at: Some(context.now),
+                    corroboration_count: count,
+                    scope_overlap: Some(scope),
+                    semantic_similarity: Some(similarity),
+                    coverage_status: Some(coverage),
+                    confidence: Some(confidence),
+                    invalid_at: None,
+                };
+                let mut higher = Candidate {
+                    candidate_key: "z-higher".into(),
+                    strength: Some(pair[1]),
+                    valid_at: Some(UtcMicros(i64::MIN)),
+                    ..lower.clone()
+                };
+                let ranked = rank(vec![lower, higher.clone()]);
+                prop_assert_eq!(&ranked[0].candidate.candidate_key, "z-higher");
+                prop_assert_eq!(ranked[0].breakdown.recency, 0.0);
+                prop_assert_eq!(ranked[1].breakdown.recency, 1.0);
+                prop_assert!(ranked[0].score > ranked[1].score);
+                higher.invalid_at = Some(UtcMicros(context.now.0 + 1));
+                prop_assert_eq!(rank(vec![higher.clone()])[0].score, ranked[0].score);
+                higher.invalid_at = Some(context.now);
+                prop_assert_eq!(rank(vec![higher])[0].score, 0.5 * ranked[0].score);
+            }
         }
     }
 
@@ -791,45 +795,24 @@ mod kani_proofs {
         assert!(weighted <= weight_sum + 1e-12);
     }
 
-    /// Prove RNK-3: `finalize_score` stays finite in `[0, 1]` (and `[0, 0.5]` when
-    /// `invalidated == true`) for all arbitrary IEEE-754 inputs, and discounting an
-    /// active score by `INVALIDATED_SCORE_FACTOR` preserves `0 <= invalid <= active <= 1`.
+    /// RNK-3: compare both paths of the scorer on the same inputs.
     #[kani::proof]
     fn prove_rnk3_finalize_bounded_and_invalidated_discount() {
-        let weighted: f64 = kani::any();
-        let denom_idx: u8 = kani::any();
-        let invalidated: bool = kani::any();
-        let weight_sum = match denom_idx {
-            0 => 4.9,
-            1 => 5.0,
-            2 => 5.3,
-            _ => 5.9,
-        };
-        let score = finalize_score(weighted, weight_sum, invalidated);
-        assert!(score.is_finite() && score >= 0.0 && score <= 1.0);
-        if invalidated {
-            assert!(score <= 0.5);
-        }
-
-        let active: f64 = kani::any();
-        kani::assume(active.is_finite() && active >= 0.0 && active <= 1.0);
-        let discounted = (active * INVALIDATED_SCORE_FACTOR).clamp(0.0, 1.0);
-        assert!(discounted.is_finite());
+        let normalized = normalized_score(kani::any(), kani::any());
+        let active = finalize_score(normalized, false);
+        let discounted = finalize_score(normalized, true);
+        assert!(active == normalized);
+        assert!(active.is_finite() && active >= 0.0 && active <= 1.0);
+        assert!(discounted == 0.5 * active);
         assert!(discounted >= 0.0 && discounted <= 0.5);
-        assert!(discounted <= active);
+        assert!(active == 0.0 || discounted < active);
+        kani::cover!(active > 0.0 && active < 1.0);
     }
 
-    /// Prove RNK-2: At equal confidence (`c in [0.01, 1.0]`) and equal non-strength
-    /// factors under Balanced/Historical, the oldest possible claim (`recency = 0.0`)
-    /// of a higher strength tier strictly outscores the newest possible claim
-    /// (`recency = 1.0`) of the tier immediately below it.
-    ///
-    /// Compositional IEEE-754 proof:
-    /// 1. `w_strength * oldest_higher_strength - w_strength * newest_lower_strength > 2.5e-4`
-    ///    across all adjacent tiers, all `conf in [0.01, 1.0]`, and both Standing/Query profiles.
-    /// 2. Adding any identical non-strength weighted sum `other in [0.0, 4.4]` preserves strict
-    ///    order `(other + higher_term) > (other + lower_term)` even after IEEE-754 rounding.
+    /// RNK-2: compare adjacent tiers at opposite recency extremes. Keep the
+    /// other factors fixed. Tiny positive confidences can round to a tie.
     #[kani::proof]
+    #[kani::unwind(7)]
     fn prove_rnk2_strength_tier_monotonicity() {
         let tier_idx: usize = kani::any();
         kani::assume(tier_idx < EvidenceStrength::ALL.len() - 1);
@@ -837,21 +820,31 @@ mod kani_proofs {
         let higher = EvidenceStrength::ALL[tier_idx + 1];
 
         let conf: f64 = kani::any();
-        kani::assume(conf.is_finite() && conf >= 0.01 && conf <= 1.0);
-        let has_query: bool = kani::any();
-        let weights = RankingWeights::for_context(has_query, FreshnessPreference::Balanced);
-
-        let oldest_higher_strength =
-            (higher.score() * conf * RECENCY_STRENGTH_FLOOR).clamp(0.0, 1.0);
-        let newest_lower_strength = (lower.score() * conf).clamp(0.0, 1.0);
-        assert!(oldest_higher_strength > newest_lower_strength);
-
-        let higher_term = weights.strength * oldest_higher_strength;
-        let lower_term = weights.strength * newest_lower_strength;
-        assert!(higher_term - lower_term > 2.5e-4);
-
-        let other: f64 = kani::any();
-        kani::assume(other.is_finite() && other >= 0.0 && other <= 4.4);
-        assert!((other + higher_term) > (other + lower_term));
+        kani::assume(conf.is_finite() && conf >= 0.0 && conf <= 1.0);
+        let preference = if kani::any() {
+            FreshnessPreference::Balanced
+        } else {
+            FreshnessPreference::Historical
+        };
+        let weights = RankingWeights::for_context(kani::any(), preference);
+        let score = |tier, recency| {
+            combine_factors(
+                Some(tier),
+                Some(conf),
+                recency,
+                None,
+                1,
+                None,
+                0.5,
+                None,
+                weights,
+                false,
+            )
+            .0
+        };
+        let (old, new) = (score(higher, 0.0), score(lower, 1.0));
+        assert!(old >= new);
+        assert!(conf < 0.01 || old > new);
+        kani::cover!(conf > 0.0 && old == new);
     }
 }

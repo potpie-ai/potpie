@@ -1163,31 +1163,35 @@ const _: () = {
     }
 };
 
-#[cfg(kani)]
-mod kani_proofs {
+#[cfg(test)]
+mod tests {
     use super::*;
 
-    #[kani::proof]
-    fn prove_truth_to_strength_totality() {
-        let idx: usize = kani::any();
-        kani::assume(idx < TruthClass::ALL.len());
-        let truth = TruthClass::ALL[idx];
-        let strength = truth.evidence_strength();
-        let score = strength.score();
-        assert!(score > 0.0 && score <= 1.0);
-        if truth.requires_strong_evidence() {
-            assert!(strength == EvidenceStrength::Deterministic);
+    #[test]
+    fn every_truth_has_its_contract_strength() {
+        use TruthClass::*;
+        for truth in TruthClass::ALL {
+            let (strength, score) = match truth {
+                AuthoritativeFact | SourceObservation => (EvidenceStrength::Deterministic, 1.0),
+                UserDecision | Preference | TimelineEvent => (EvidenceStrength::Attested, 0.8),
+                AgentClaim => (EvidenceStrength::Stated, 0.6),
+                QualityFinding => (EvidenceStrength::Inferred, 0.45),
+            };
+            assert_eq!(truth.evidence_strength(), strength);
+            assert_eq!(strength.score(), score);
+            assert_eq!(
+                truth.requires_strong_evidence(),
+                strength == EvidenceStrength::Deterministic
+            );
         }
     }
 
-    #[kani::proof]
-    #[kani::unwind(28)]
-    fn prove_entity_prefix_roundtrip() {
-        let idx: usize = kani::any();
-        kani::assume(idx < EntityLabel::ALL.len());
-        let label = EntityLabel::ALL[idx];
-        let spec = label.spec();
-        assert!(EntityLabel::from_prefix(spec.key_prefix) == Some(label));
-        assert!(EntityLabel::from_name(spec.name) == Some(label));
+    #[test]
+    fn every_entity_round_trips_by_prefix_and_name() {
+        for label in EntityLabel::ALL {
+            let spec = label.spec();
+            assert_eq!(EntityLabel::from_prefix(spec.key_prefix), Some(label));
+            assert_eq!(EntityLabel::from_name(spec.name), Some(label));
+        }
     }
 }

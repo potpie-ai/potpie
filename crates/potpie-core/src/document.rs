@@ -730,6 +730,7 @@ fn read_revision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn files(sections: Value, texts: &[(&str, &str)]) -> BTreeMap<String, String> {
         let meta = json!({ "source_ref": "https://x/q3", "sections": sections });
@@ -745,6 +746,24 @@ mod tests {
         ]);
         let texts = [("intro/0000.txt", intro), ("costs/0000.txt", "10 \r\n EUR")];
         Source::read(&files(sections, &texts), false).unwrap()
+    }
+
+    proptest! {
+        #[test]
+        fn chunk_ids_round_trip_without_numeric_aliases(
+            doc in "[a-z0-9]{1,12}", section in "[a-z]+-[0-9]+",
+            seq in prop_oneof![0u32..=10_000, any::<u32>()],
+            revision in prop::option::of(1u32..=u32::MAX),
+        ) {
+            let id = ResourceId { doc, section, seq, revision };
+            let text = id.to_string();
+            prop_assert_eq!(ResourceId::parse(&text).unwrap(), id);
+            let (path, number) = text.rsplit_once('/').unwrap();
+            let padded = format!("{path}/0{number}");
+            prop_assert!(ResourceId::parse(&padded).is_err());
+            let overflow = format!("{path}/{}", u64::from(u32::MAX) + 1 + u64::from(seq));
+            prop_assert!(ResourceId::parse(&overflow).is_err());
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use potpie_core::protocol::{
     BoundaryError, Call, ErrorCategory, Operation, OperationRequest, OperationResult, OperationSet,
     Payload, Request, RequestBody, ResponseValue, Selector, Served,
 };
+use proptest::prelude::*;
 use serde_json::{json, Value};
 
 const ENGINE: Served = Served::catalog(OperationSet::ENGINE);
@@ -35,6 +36,44 @@ fn request(payload: Payload) -> Request {
             compatibility_ticket: None,
         }),
     )
+}
+
+proptest! {
+    #[test]
+    fn integers_after_escaped_strings_must_fit_their_field(
+        prefix in "(?s:.{0,40})", delta in -1024i128..=1024,
+    ) {
+        // The wide integer inside the quoted text is data, not a number.
+        let text = serde_json::to_string(&format!("{prefix}\"18446744073709551616\\")).unwrap();
+        for edge in [i128::from(i64::MIN), i128::from(i64::MAX), i128::from(u64::MAX)] {
+            let id = edge + delta;
+            let typed = format!(r#"{{"query":{text},"max_items":{id}}}"#);
+            let free = format!(r#"{{"scope":{{"ids":[{text},{id}]}}}}"#);
+            let signed = i64::try_from(id).is_ok();
+            for (payload, fits) in [(typed, signed), (free, signed || u64::try_from(id).is_ok())] {
+                let decoded = decode_request(&body("search", &payload), &ENGINE);
+                if fits {
+                    let encoded = serde_json::to_value(decoded.unwrap()).unwrap();
+                    prop_assert_eq!(&encoded["payload"], &serde_json::from_str::<Value>(&payload).unwrap());
+                } else {
+                    prop_assert_eq!(code(decoded), "operation_payload_malformed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_compact_request_round_trips_but_a_truncated_one_does_not(
+        query in "(?s:.{0,100})", limit in any::<i64>(), cut in any::<usize>(),
+    ) {
+        let original = request(Payload::Search(SearchRequest {
+            query, max_items: limit, ..Default::default()
+        }));
+        let encoded = serde_json::to_vec(&original).unwrap();
+        prop_assert_eq!(decode_request(&encoded, &ENGINE).unwrap(), original);
+        let truncated = &encoded[..cut % encoded.len()];
+        prop_assert_eq!(code(decode_request(truncated, &ENGINE)), "request_envelope_malformed");
+    }
 }
 
 #[test]

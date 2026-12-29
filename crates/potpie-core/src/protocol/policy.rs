@@ -72,79 +72,75 @@ impl ProtocolRange {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_host_and_protocol_errors_change_the_http_status() {
+        use ErrorCategory::*;
+        for &category in ErrorCategory::ALL {
+            let expected = match category {
+                Authentication => 401,
+                Authorization => 403,
+                Protocol => 400,
+                ProtocolTransport => 503,
+                DaemonInternal => 500,
+                _ => 200,
+            };
+            assert_eq!(http_status(category), expected, "{category:?}");
+        }
+    }
+
+    /// PRO-9: every operation pair, selector kind, and equal or unequal text.
+    #[test]
+    fn only_destructive_operations_need_their_own_confirmed_intent() {
+        let selectors = [
+            Selector::Active,
+            Selector::Explicit("a".into()),
+            Selector::Explicit("b".into()),
+            Selector::Repository("a".into()),
+            Selector::Repository("b".into()),
+        ];
+        for &operation in Operation::ALL {
+            let free = !operation.spec().destructive;
+            assert_eq!(is_confirmed(operation, &Selector::Active, "r", None), free);
+            for &named in Operation::ALL {
+                for selector in &selectors {
+                    for confirmed in [false, true] {
+                        let intent = DestructiveIntent {
+                            confirmed,
+                            operation: named.as_str().into(),
+                            selector: selector.clone(),
+                            request_id: "r".into(),
+                        };
+                        for target in &selectors {
+                            let same = confirmed && named == operation && selector == target;
+                            let runs = |id| is_confirmed(operation, target, id, Some(&intent));
+                            assert_eq!(runs("r"), free || same);
+                            assert_eq!(runs("other"), free);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
 
     #[kani::proof]
-    fn a_refusal_about_a_pot_is_an_answer_and_a_host_failure_is_not() {
-        let category: ErrorCategory = kani::any();
-        let answered = matches!(
-            category,
-            ErrorCategory::Selection
-                | ErrorCategory::ResourceLifecycle
-                | ErrorCategory::Domain
-                | ErrorCategory::Dependency
-                | ErrorCategory::EngineLifecycle
-        );
-        let status = http_status(category);
-        assert!((status == 200) == answered);
-        assert!(answered || (400..600).contains(&status));
-        // 409 and 413 belong to the endpoint.
-        assert!(status != 409 && status != 413);
-    }
-
-    fn text() -> String {
-        let byte: u8 = kani::any();
-        kani::assume(byte.is_ascii_alphabetic());
-        String::from(byte as char)
-    }
-
-    fn selector() -> Selector {
-        match kani::any::<u8>() % 3 {
-            0 => Selector::Active,
-            1 => Selector::Explicit(text()),
-            _ => Selector::Repository(text()),
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(18)]
-    fn a_destructive_operation_needs_its_own_confirmed_intent() {
-        let operation: Operation = kani::any();
-        let named: Operation = kani::any();
-        kani::assume(named.spec().destructive && operation.spec().destructive);
-        let (target, request_id) = (selector(), text());
-        let intent = DestructiveIntent {
-            confirmed: kani::any(),
-            operation: named.as_str().to_owned(),
-            selector: selector(),
-            request_id: text(),
-        };
-        let same = intent.confirmed
-            && named == operation
-            && intent.selector == target
-            && intent.request_id == request_id;
-        assert!(is_confirmed(operation, &target, &request_id, Some(&intent)) == same);
-        kani::cover!(same);
-    }
-
-    #[kani::proof]
-    fn no_intent_runs_only_what_is_not_destructive() {
-        let operation: Operation = kani::any();
-        assert!(
-            is_confirmed(operation, &Selector::Active, "", None) != operation.spec().destructive
-        );
-    }
-
-    #[kani::proof]
     fn ranges_overlap_exactly_when_they_share_a_version() {
-        let client = ProtocolRange::new(kani::any(), kani::any());
-        let host = ProtocolRange::new(kani::any(), kani::any());
-        let (Some(client), Some(host)) = (client, host) else {
-            return;
-        };
+        let (low, high) = (kani::any(), kani::any());
+        let client = ProtocolRange::new(low, high);
+        assert!(client.is_some() == (low > 0 && low <= high));
+        let Some(client) = client else { return };
         let version: i64 = kani::any();
+        assert!(client.contains(version) == (low..=high).contains(&version));
+        let host = ProtocolRange::new(kani::any(), kani::any());
+        let Some(host) = host else { return };
         if client.contains(version) && host.contains(version) {
             assert!(client.overlaps(host));
         }
