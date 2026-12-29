@@ -1,45 +1,34 @@
-# `potpie-core` Formal Invariant Specification (Phase 0)
+# Rust core contracts
 
-Every invariant below MUST be enforced by `#![forbid(unsafe_code)]` Rust code in `potpie-core` and verified by Kani harnesses (`cargo kani`) and `proptest` suites before moving to Phase 2.
+These IDs name requirements. See the [executable checks](README.md#executable-checks) for model bounds, proofs and tests. A requirement alone is not evidence that it holds.
 
 ## 1. Ontology Coherence (`potpie_core::ontology`)
 
 The catalog defines exactly 25 `EntityLabel`s, 28 `EdgeType`s (27 public plus private `RELATED_TO`, with 2 singletons: `OWNED_BY` and `SECTION_OF`), and 15 `RecordType`s matching `potpie_context_engine/core/ontology.py`.
 
-- **ONT-1 (Unique Prefixes):** Every `EntityLabel` maps to a unique, non-empty, ASCII lowercase `key_prefix` containing only `[a-z0-9_]`. Verified at compile time (`const fn` assertion) and Kani.
+- **ONT-1 (Unique Prefixes):** The compile-time assertions in `ontology.rs` require unique, nonempty `[a-z0-9_]` prefixes. `every_entity_round_trips_by_prefix_and_name` checks the inverse lookup for every label.
 - **ONT-2 (Endpoint Totality):** Every `allowed_pairs` entry on every `EdgeType` references either a valid `EntityLabel`, `@Scope` (resolving to the 6 scope-flagged entities: `Repository`, `Service`, `Environment`, `DataStore`, `Cluster`, `DeploymentTarget`), `@Activity` (resolving to `Activity`), or `*`.
 - **ONT-3 (Record Coherence):** Every `RecordType` maps to a valid `anchor_label: EntityLabel` and, when `emits_predicate` is `Some(p)`, `p` is a valid public `EdgeType` whose allowed subjects include `anchor_label`.
-- **ONT-4 (Truth-to-Strength Totality):** Every `TruthClass` maps deterministically to an `EvidenceStrength`:
-  - `authoritative_fact`, `source_observation` -> `deterministic` (1.00)
-  - `user_decision`, `preference`, `timeline_event` -> `attested` (0.80)
-  - `agent_claim` -> `stated` (0.60)
-  - `quality_finding` -> `inferred` (0.45)
+- **ONT-4 (Truth to strength):** [The exhaustive table in `every_truth_has_its_contract_strength`](../../crates/potpie-core/src/ontology.rs) specifies the tier, score and evidence requirement for every truth class.
 
 ## 2. Entity Identity & Path Safety (`potpie_core::identity`)
 
-- **ID-1 (Strict Slug Grammar):** `is_valid_slug_body(s)` returns `true` iff `s` is non-empty ASCII matching `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` with NO trailing newline (`\n` / `\r`).
-- **ID-2 (Slugify Idempotency & Validity):** For any byte/string input `s`, if `slugify(s) == Ok(slug)`, then:
-  1. `is_valid_slug_body(&slug) == true`
-  2. `slugify(&slug) == Ok(slug)` (idempotent)
-  3. `slug` contains no leading hyphen, trailing hyphen, consecutive `--`, uppercase ASCII, or whitespace.
+- **ID-1 (Strict slug grammar):** [The identity proofs](../../crates/potpie-core/src/identity.rs) check both acceptance and rejection against the byte grammar through length six.
+- **ID-2 (Slugification):** `prove_id2_slugify_valid_and_idempotent` checks that normalization produces a valid slug without repeated hyphens and leaves that slug unchanged. `prop_slugify_valid_and_idempotent` samples longer Unicode inputs.
 - **ID-3 (External-ID Normalization):** `normalize_external_id(s)` trims, lowercases, replaces `' '` with `'-'`, preserves `[a-z0-9._/-]` when every byte is in that set, and falls back to `slugify` otherwise. Never returns empty or whitespace.
 - **ID-4 (Mint-Validate Round-Trip):** For every `EntityLabel` and valid input, `validate_entity_key(label, &mint_entity_key(label, input)?) == true`.
-- **ID-5 (Path-Safe `pot_dir_name`):** For any non-empty `pot_id`, `pot_dir_name(pot_id)` produces `<sanitized-body>-<sha256-16hex>` containing ONLY `[a-z0-9-]`, never empty, never containing `/`, `\`, `\0`, or `..`, and bounded in length (`<= 48 + 1 + 16 = 65` bytes).
+- **ID-5 (Path-Safe `pot_dir_name`):** `prop_pot_dir_name_path_safe` checks the 65-byte limit and `[a-z0-9-]` alphabet. If no body remains, only the digest appears. Kani checks inputs up to six bytes with a three-byte body cap so truncation is reachable. The production cap is 48.
 - **ID-6 (Deterministic `make_claim_key`):** `make_claim_key` produces a deterministic string prefixed with `claim:<pot>:<subgraph>:<subject>:<PREDICATE>:...` where `environment`, when non-empty, is lowercased and folded as `@<env>` so cross-environment claims never collide.
 - **ID-7 (Canonical Stored Key):** An entity is stored under its key in lowercase, with `_` for each run of whitespace. `service:Web` and `service:web` are therefore one entity. A claim key keeps the spelling it was given, as in the reference.
 
 ## 3. Claim Lifecycle, Intervals & Frozen Closures (`potpie_core::claims`)
 
-Timestamps are represented as UTC epoch microseconds (`UtcMicros(i64)`), avoiding timezone ambiguity and floating-point drift.
+[The interval proofs](../../crates/potpie-core/src/claims.rs) check all `i64` microsecond values. The reference intervals use `i128` bounds so a missing endpoint differs from either extreme timestamp.
 
-- **CLM-1 (Positive Interval Duration):** For any valid `ClaimInterval { valid_at, invalid_at, valid_until }`, whenever `valid_at = Some(start)`, every present bound `end` in `{invalid_at, valid_until}` satisfies `end > start`. `interval_end` is `min(invalid_at, valid_until)` over present bounds.
+- **CLM-1 (Positive duration):** An interval is valid exactly when it starts before the earlier of its two ends.
 - **CLM-2 (No Self-Supersession or Duplicate Predecessors):** A `ClaimWriteResolution` MUST have a non-empty `record_id`, unique `superseded_record_ids`, `record_id ∉ superseded_record_ids`, and when `existing == false`, `valid_at == Some(effective_at)`.
-- **CLM-3 (Overlap Symmetry & Correctness):** Two intervals `A` and `B` overlap iff NOT (`end(A) <= start(B)` or `end(B) <= start(A)`). Half-open `[start, end)` semantics: touching intervals (`end(A) == start(B)`) do NOT overlap. Proven symmetric (`overlaps(A, B) == overlaps(B, A)`).
-- **CLM-4 (Soft Closure Safety):** `close_claim_at(row, point, anchor)`:
-  - If `row.retired` or `interval_end(row) <= Some(point)` -> returns `row` unchanged (idempotent).
-  - If `interval_end(row) <= Some(anchor)` -> returns `Err(AlreadyClosedRequiresCorrection)`.
-  - If `row.valid_at >= Some(point)` -> returns `Err(ClosureBeforeStart)`.
-  - Otherwise sets `invalid_at = Some(point)`, preserving `valid_at` and guaranteeing CLM-1 on the result.
+- **CLM-3 (Overlap):** Two valid intervals overlap exactly when their intersection has positive duration. Touching does not count.
+- **CLM-4 (Soft closure):** `prove_clm4_close_interval_preserves_validity_and_is_idempotent` checks the two refusal cases, unchanged rows and the exact new endpoint. A second close at the same point changes nothing.
 - **CLM-5 (Non-Overlapping History):** `validate_incarnation_history` rejects any pair of rows sharing logical claim identity with overlapping intervals, and rejects any pair of active different-object deterministic/stable-source singleton claims in the same scope with overlapping intervals.
 - **CLM-6 (A Claim Said Again):** A claim that is stored and still open is extended when the same source makes it again. It keeps its record and its interval, and it takes the new evidence. An earlier start, another end or another meaning (fact, description, truth, confidence, or a field that readers rank) needs an explicit correction. So does a claim about a time that has already ended.
 - **CLM-7 (One Value at a Time):** A deterministic claim with a singleton predicate ends every other open value from the same source at its own start. A claim that was said before starts where its record does. It is refused if such a value started at the same time or later.
@@ -68,8 +57,8 @@ Matches `potpie_context_engine/domain/ranking.py` exactly:
   - `freshness_preference == Fresh` adds `recency` weight `1.0` (standing) or `0.3` (query-driven).
 - Constants: `RECENCY_STRENGTH_FLOOR = 0.85`, `INVALIDATED_SCORE_FACTOR = 0.5`, `FUTURE_SKEW_SECS = 300`, `DEFAULT_HALF_LIFE_SECS = 30 * 86400`.
 - **RNK-1 (Finite Bounded Output):** For EVERY finite or non-finite (`NaN`, `±Inf`) input factor and ANY timestamp `valid_at`, `invalid_at`, `now`, `score` is finite (`!score.is_nan() && !score.is_infinite()`) and strictly `0.0 <= score <= 1.0`.
-- **RNK-2 (Strength Tier Monotonicity):** Because `RECENCY_STRENGTH_FLOOR = 0.85` removes at most 15% of strength while adjacent tiers differ by at least 20% (`1.00 * 0.85 = 0.85 > 0.80`; `0.80 * 0.85 = 0.68 > 0.60`; `0.60 * 0.85 = 0.51 > 0.45`; `0.45 * 0.85 = 0.3825 > 0.20`), at equal confidence `c > 0` and equal non-strength factors under `Balanced` or `Historical` freshness, the oldest possible claim (`recency = 0.0`) of a higher tier strictly outscores the newest possible claim (`recency = 1.0`) of the tier immediately below it.
-- **RNK-3 (Invalidated Discount):** An invalidated claim (`invalid_at <= now`) receives exactly `0.5 * active_score`, staying strictly `<= 0.5` and below an identical active claim.
+- **RNK-2 (Strength Tier Monotonicity):** `prove_rnk2_strength_tier_monotonicity` compares the oldest stronger tier to the newest adjacent weaker tier under Balanced and Historical freshness. With the other factors fixed as in the harness, the stronger score never falls below the weaker one at equal confidence in `[0,1]` and strictly wins in `[0.01,1]`. A strict win at every positive confidence fails: `1e-20` can round to a tie. A cover goal checks that a positive-confidence tie exists.
+- **RNK-3 (Invalidated Discount):** `prove_rnk3_finalize_bounded_and_invalidated_discount` checks exact halving and a strict decrease for positive scores. `strength_wins_until_invalidation_discounts_the_score` varies the other factors and crosses the `invalid_at <= now` boundary.
 - **RNK-4 (Unscored Similarity Cap):** In a pool with measured finite similarities, `unscored_similarity = clamp(min(measured), 0.0, 0.5)`; when no candidate has a measured similarity, `unscored_similarity = 0.5`.
 - **RNK-5 (Total Deterministic Ordering):** Ranking breaks equal scores lexicographically by `candidate_key` ascending (never by hash-map or scan order).
 - **RNK-6 (Family Share Cap & RRF):** `weighted_rrf` and `family_max_share` enforce that no capped family exceeds `floor(max_items * share)` (when other families also contribute) and all fused scores remain finite and non-negative.
@@ -88,7 +77,7 @@ Matches `potpie_context_engine/domain/ranking.py` exactly:
 - **JRN-7 (Disabled for Good):** Once rollback is disabled for a pot, it stays disabled. The journal still records every commit.
 - **JRN-8 (Stable Pages):** A commit has a small header, stored apart from the records that it changed, and a page of commits reads headers only. Commits are listed newest first. A cursor is bound to the pot, the journal generation, the filters and the head of the first page. Commits that are made while a caller pages through the list do not repeat or move a line. A page looks at no more than 10,000 commits, so a page with a filter can be short while more follow. A page for a restricted reader (VIS-6) looks at up to eight such pages of the store, so it can be short or empty too. Its cursor then goes on at the first commit that it did not look at.
 
-`JournalRestore.tla` checks JRN-5 to JRN-7. Three weakened versions, without the owner, the deadline or the replay, must fail.
+`undo_composes_across_absence` checks the per-record inverse step. Kani checks both directions of write and replay eligibility for all 64 inputs to `PreviewCheck::admit`. `JournalRestore.tla` checks JRN-5 to JRN-7 across calls.
 
 ## 7. Inbox Claims (`potpie_core::inbox`)
 
@@ -111,7 +100,7 @@ Kani proves INB-1 to INB-3 on `refuse_change`, which every store calls. The stor
 - **REC-4 (Occurrences):** Two bugs with one summary are two entities if their target, scope or source refs differ. The order and the repetition of source refs do not matter.
 - **REC-5 (Long Texts):** If the slug of a text would make an entity key longer than 511 bytes, the key has the first 48 characters of the slug and 16 hex digits of the SHA-256 over all of it. A shorter key stays as REC-3 says. The reference has no such limit.
 
-`tests/contracts/record_cases.json` holds inputs with the reference's operations and writes. A Python test keeps the answers true, and a Rust test reads the same file. The rules build strings and JSON, which Kani cannot bound usefully, so random comparison with the reference covers them instead of a proof.
+`record_reference.rs` compares IDs, operations, writes and refusals against `tests/contracts/record_cases.json` and the seeded Python answers from `tests.contracts.generate_rust_cases`.
 
 Two differences are deliberate:
 
@@ -138,7 +127,7 @@ Kani proves the coverage of INC-2 for every count. `tests/contracts/include_fami
 - **INS-4 (Honest Cut):** `truncated` is true exactly when a bound or the limit left out something that the request asked for. A walk that the 4-hop bound stopped is truncated only if one more hop would add a claim.
 - **INS-5 (Stable Cut):** Claims order by subject, object, predicate, claim key and record ID, so the same cut keeps the same claims on every store. A walk applies the order within each hop. The whole pot puts the sections of documents after everything else.
 
-Kani proves INS-2 for every depth and limit. The store conformance suite checks the other rules on each store, and random comparison with the reference covers both drawings. FalkorDB reads the outgoing claims of a hop before the incoming ones, so a limited walk in both directions can keep other claims there than the in-memory reference and the Rust stores do.
+Kani proves INS-2 for every depth and limit. `verify_inspection_contract` checks the Rust stores. FalkorDB reads outgoing claims first, so a limited walk in both directions can select different claims.
 
 ## 11. The Workbench Contract (`potpie_core::workbench`)
 
@@ -159,7 +148,7 @@ A Python test compares the file with the reference, and Rust tests compare it wi
 - **FND-4 (Bounded Pool):** Any other query considers the best `max(10 * limit, 100)` claims that pass every filter, without overflow for any `limit`. Claims order by similarity, or by newest start without a query. Equal claims order by claim key, predicate, subject, object and record ID.
 - **FND-5 (Honest Status):** `match_status` is `exact_match`, `no_exact_match` or `ambiguous_exact_match` for an exact lookup, and it is ambiguous if the matches name more than one repository. For any other query it is `exact_match` for FND-3, and otherwise `possible_matches` or `no_matches`.
 
-Kani proves the pool of FND-4 for every limit. Tests with near-miss numbers and keys check the matcher, and random comparison with the reference covers whole answers.
+Kani proves the pool of FND-4 for every limit. `exact_numbers_require_a_word_boundary` checks the matcher against Unicode suffixes.
 
 Three differences from the reference are deliberate:
 
@@ -177,7 +166,7 @@ Three differences from the reference are deliberate:
 - **QLT-4 (Honest Status):** A report is `degraded` with an error, `watch` with only warnings, `partial` if it could not check something, and otherwise `ok`. The summary of an empty pot is `empty`.
 - **QLT-5 (One Read):** The summary runs its seven reports over one read of the claims.
 
-Kani proves the bounds of QLT-1 for every limit, and that the outcome of QLT-3 does not depend on the order of the two claims. Random comparison with the reference covers the reports.
+Kani checks the bounds of QLT-1 for every limit and the symmetry of QLT-3.
 
 Two differences from the reference are deliberate. The reference reports `projection-drift` for a claim that is due to end later, because it leaves that claim out on one side of the comparison. The Rust stores draw the graph from the claims themselves, so this report checks only the types of both ends. The reference also reads a subgraph name with the space around it, and finds nothing. Rust trims the name.
 
@@ -189,7 +178,7 @@ A claim can carry the settings or the payload that someone pasted into a record.
 - **RED-2 (JSON in Text):** The same holds for JSON inside a text, even if the text holds only a fragment of it.
 - **RED-3 (Untouched Prose):** Any other text is unchanged, so documentation about tokens stays readable. The stored claim never changes. JSON that fills a whole text is written again without spaces if it held a credential.
 
-The rules match the reference on 60,000 random texts.
+`generated_python_answers` compares parsed JSON values and exact fragment text against Python on 60,000 seeded examples per full run.
 
 ## 15. Reading a View (`potpie_engine::view`)
 
@@ -250,7 +239,7 @@ Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
 
 The status and the change of a plan are separate records. The change is written once, so a step of the status costs the same for every size of change.
 
-`tla/DurablePlan.tla` checks PLN-2 to PLN-6, PLN-8 and PLN-9 with callers that can stop at every step, lose the answer of the store and lose their grant. Five weaker versions must fail: a started plan that expires, a revision that is compared before the receipt, a comparison outside the transaction of the write, a caller who sends the request again after an unknown outcome, and a grant that only the proposal checks.
+[`DurablePlan`](tla/DurablePlan.tla) and [`IdempotencyKeyV2`](tla/IdempotencyKeyV2.tla) check crashes, lost replies, grants and reservations. [`lost_answers.rs`](../../crates/potpie-engine/tests/lost_answers.rs) forces the races in Rust, including a key reserved between lookup and refusal.
 
 ## 19. Documents (`potpie_core::document`)
 
@@ -304,11 +293,11 @@ The claims of a pot are in LMDB. Their vectors are in files beside it, because a
 
 A vector has the ordinal of its claim in LMDB, which no other claim ever gets. A vector that is left behind is therefore never measured.
 
-`tla/ClaimIndex.tla` checks IDX-1 and IDX-3 to IDX-7 with two processes, a claim that changes, processes that die at every step and a power failure. Seven weaker versions must fail: a mark that is set after the commit, a drain that does not look again under the lock, one that clears every mark, one that does not sync, a process that keeps its old slots, a search that waits inside its LMDB read, and a lock without the turnstile.
+[`ClaimIndex`](tla/ClaimIndex.tla) checks IDX-1 and IDX-3 to IDX-7 for two processes. [The model runner](../../scripts/check-specs.sh) removes each of seven guards and requires the corresponding failure.
 
 ### Two processes on one pot
 
-- **MAP-1 (Growth):** A process that needs more room grows the map of the pot. Another process that finds the map larger than its own takes over the new size and runs its transaction again. The caller of either sees no error.
+- **MAP-1 (Growth):** On `MapFull`, retry the whole transaction with a larger map. On `MapResized`, adopt the larger committed map. `growth_never_wraps_or_stalls` checks doubling. `MapResize.tla` checks exclusive remapping, stale attempts and refusal after a remap error. Growth can fail if the size cannot double or the OS or LMDB refuses it.
 - **MAP-2 (Cached Bitmaps):** A cached bitmap belongs to the revision of the transaction that reads it. A write that changes a bitmap always changes the revision, so a process never answers from a bitmap that another process has replaced.
 - **MAP-3 (Claim Ends):** `claim_ends` lists every claim that has an end, in the order of the ends, with its start. The transaction that writes a claim moves its entry. A question at a moment reads only the ends after it, and finds the claims that CLM-9 allows. If that takes longer than to read the claims it asks about, it reads those. The mark `ends_revision` equals the revision of the pot while the table is complete. A build that does not know the table moves the revision and not the mark. From then on every question reads the claims, until a process opens the pot again and makes the table from them. If a claim cannot be read then, the pot still opens, and its questions go on reading the claims.
 
@@ -456,7 +445,7 @@ Python releases wrote homes in format 1, 2 and 3. The native release writes form
 
 A home can hold the data of several backends. The upgrade converts the one that its settings name. The others go to the backup, and the answer names each that has data.
 
-`tla/HomeUpgrade.tla` checks UPG-4, UPG-5, UPG-8 and UPG-10 with an old writer that takes no lock, an upgrade that stops at every step, power failures, and files that get lost. Eight weaker versions must fail: a switch before the sync, a switch without the comparison, old stores that move before the switch, a restore after a new write, an upgrade that removes stores in use, a restore from a damaged backup, a restore that trusts the catalog, and an upgrade that leaves a late write in the backup.
+`HomeUpgrade.tla` checks UPG-4, UPG-5, UPG-8 and UPG-10 with old writes, damage and power failures. `HomeRecovery.tla` splits the switch and restore into steps that can stop repeatedly. `scripts/check-upgrade-crashes.py` kills and retries the Linux CLI on a released home and compares restored files byte for byte.
 
 ## 30. Embedding Model Files (`potpie_engine::embed`, `potpie-cli/src/model.rs`)
 

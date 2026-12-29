@@ -284,9 +284,23 @@ pub const fn pool_size(limit: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn parse(query: &str) -> Option<(RecordKind, String)> {
         ExactIdentity::parse(query).map(|one| (one.kind, one.value))
+    }
+
+    proptest! {
+        /// FND-2: a record number stops at punctuation, not inside a Unicode word.
+        #[test]
+        fn exact_numbers_require_a_word_boundary(number in "[0-9]{1,24}", next in any::<char>()) {
+            for label in ["PR #", "issue ", "ENG-"] {
+                let query = format!("{label}{number}");
+                let wanted = ExactIdentity::parse(&query).unwrap();
+                let text = format!("{query}{next}");
+                prop_assert_eq!(wanted.is_in(&text), !(next.is_alphanumeric() || next == '_'));
+            }
+        }
     }
 
     /// RET-3: whole words in any order, so `12` is not in `123`.

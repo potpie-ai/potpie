@@ -471,20 +471,11 @@ pub fn close_claim_at(
     point: UtcMicros,
     anchor: UtcMicros,
 ) -> Result<ClaimRow, ClaimLifecycleError> {
-    let end = row.interval.end();
-    if row.retired || end.is_some_and(|e| e <= point) {
-        return Ok(row.clone());
-    }
-    if end.is_some_and(|e| e <= anchor) {
-        return Err(ClaimLifecycleError::AlreadyClosedRequiresCorrection);
-    }
-    if row.interval.valid_at.is_some_and(|start| point <= start) {
-        return Err(ClaimLifecycleError::ClosureBeforeStart);
-    }
-    let mut closed = row.clone();
-    closed.interval.invalid_at = Some(point);
-    debug_assert!(closed.interval.validate().is_ok());
-    Ok(closed)
+    let interval = close_interval_at(row.interval, row.retired, point, anchor)?;
+    Ok(ClaimRow {
+        interval,
+        ..row.clone()
+    })
 }
 
 /// Pure interval-level helper for CLM-4, enabling direct Kani proof over arbitrary timestamps.
@@ -504,11 +495,12 @@ pub fn close_interval_at(
     if interval.valid_at.is_some_and(|start| point <= start) {
         return Err(ClaimLifecycleError::ClosureBeforeStart);
     }
-    Ok(ClaimInterval {
-        valid_at: interval.valid_at,
+    let closed = ClaimInterval {
         invalid_at: Some(point),
-        valid_until: interval.valid_until,
-    })
+        ..interval
+    };
+    debug_assert!(closed.validate().is_ok());
+    Ok(closed)
 }
 
 /// Orders claims that are otherwise equal, the same on every store.
@@ -624,7 +616,6 @@ pub fn apply_claim_to_rows(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use proptest::prelude::*;
 
     pub(crate) fn sample_row(
         record_id: &str,
@@ -757,30 +748,6 @@ pub(crate) mod tests {
             Err(ClaimLifecycleError::AlreadyClosedRequiresCorrection)
         ));
     }
-
-    proptest! {
-        #[test]
-        fn prop_overlap_symmetric(
-            a_start in prop::option::of(-10_000i64..10_000),
-            a_inv in prop::option::of(-10_000i64..10_000),
-            a_until in prop::option::of(-10_000i64..10_000),
-            b_start in prop::option::of(-10_000i64..10_000),
-            b_inv in prop::option::of(-10_000i64..10_000),
-            b_until in prop::option::of(-10_000i64..10_000),
-        ) {
-            let a = ClaimInterval {
-                valid_at: a_start.map(UtcMicros),
-                invalid_at: a_inv.map(UtcMicros),
-                valid_until: a_until.map(UtcMicros),
-            };
-            let b = ClaimInterval {
-                valid_at: b_start.map(UtcMicros),
-                invalid_at: b_inv.map(UtcMicros),
-                valid_until: b_until.map(UtcMicros),
-            };
-            prop_assert_eq!(a.overlaps(b), b.overlaps(a));
-        }
-    }
 }
 
 #[cfg(kani)]
@@ -803,14 +770,21 @@ mod kani_proofs {
         }
     }
 
+    // Keep both infinities outside the i64 time domain. In particular,
+    // i64::MIN is a real end, not an alias for an unbounded start.
+    fn bounds(row: ClaimInterval) -> (i128, i128) {
+        let start = row.valid_at.map_or(i128::MIN, |t| i128::from(t.0));
+        let until = row.valid_until.map_or(i128::MAX, |t| i128::from(t.0));
+        let closed = row.invalid_at.map_or(i128::MAX, |t| i128::from(t.0));
+        (start, until.min(closed))
+    }
+
     #[kani::proof]
     fn prove_clm1_valid_interval_end_strictly_after_start() {
         let interval = any_interval();
-        if interval.validate().is_ok() {
-            if let (Some(start), Some(end)) = (interval.valid_at, interval.end()) {
-                assert!(end.0 > start.0);
-            }
-        }
+        let (start, end) = bounds(interval);
+        assert!(interval.validate().is_ok() == (start < end));
+        assert!(interval.end().map_or(i128::MAX, |t| i128::from(t.0)) == end);
     }
 
     #[kani::proof]
@@ -818,24 +792,13 @@ mod kani_proofs {
         let a = any_interval();
         let b = any_interval();
         assert_eq!(a.overlaps(b), b.overlaps(a));
-
-        // Half-open touching intervals never overlap.
-        let t1: i64 = kani::any();
-        let t2: i64 = kani::any();
-        let t3: i64 = kani::any();
-        kani::assume(t1 < t2 && t2 < t3);
-        let left = ClaimInterval {
-            valid_at: Some(UtcMicros(t1)),
-            invalid_at: Some(UtcMicros(t2)),
-            valid_until: None,
-        };
-        let right = ClaimInterval {
-            valid_at: Some(UtcMicros(t2)),
-            invalid_at: Some(UtcMicros(t3)),
-            valid_until: None,
-        };
-        assert!(!left.overlaps(right));
-        assert!(!right.overlaps(left));
+        let (lo, hi) = bounds(a);
+        let (other_lo, other_hi) = bounds(b);
+        if lo < hi && other_lo < other_hi {
+            assert!(a.overlaps(b) == (lo.max(other_lo) < hi.min(other_hi)));
+            kani::cover!(hi == other_lo);
+            kani::cover!(lo < other_lo && other_lo < hi && hi < other_hi);
+        }
     }
 
     #[kani::proof]
@@ -846,16 +809,36 @@ mod kani_proofs {
         let point = UtcMicros(kani::any());
         let anchor = UtcMicros(kani::any());
 
-        if let Ok(closed) = close_interval_at(interval, retired, point, anchor) {
+        let result = close_interval_at(interval, retired, point, anchor);
+        let unchanged = retired || interval.end().is_some_and(|end| end <= point);
+        if !unchanged && interval.end().is_some_and(|end| end <= anchor) {
+            assert!(matches!(
+                result,
+                Err(ClaimLifecycleError::AlreadyClosedRequiresCorrection)
+            ));
+        } else if !unchanged && interval.valid_at >= Some(point) {
+            assert!(matches!(
+                result,
+                Err(ClaimLifecycleError::ClosureBeforeStart)
+            ));
+        } else {
+            let Ok(closed) = result else { unreachable!() };
+            kani::cover!(closed != interval);
+            kani::cover!(closed == interval);
             assert!(closed.validate().is_ok());
             assert!(closed.valid_at == interval.valid_at);
-            // Closing again at the same point is idempotent.
-            match close_interval_at(closed, retired, point, anchor) {
-                Ok(second) => {
-                    assert!(second == closed);
-                }
-                Err(_) => unreachable!(),
-            }
+            assert!(closed.valid_until == interval.valid_until);
+            assert!(
+                closed.invalid_at
+                    == if unchanged {
+                        interval.invalid_at
+                    } else {
+                        Some(point)
+                    }
+            );
+            assert!(
+                matches!(close_interval_at(closed, retired, point, anchor), Ok(next) if next == closed)
+            );
         }
     }
 }

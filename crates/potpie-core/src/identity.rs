@@ -392,31 +392,14 @@ pub fn entity_key_matches_label(key: &str, label: EntityLabel) -> bool {
 }
 
 /// Stack-buffered formatter for path-safe pot directory names (max 65 bytes).
-/// Zero heap allocations; directly verifiable in Kani.
-pub(crate) fn format_pot_dir_name_bytes(pot_id: &[u8], digest_bytes: [u8; 8]) -> ([u8; 65], usize) {
+/// A smaller body limit lets Kani exercise truncation on short inputs.
+fn format_pot_dir_name_bytes(
+    pot_id: &[u8],
+    digest_bytes: [u8; 8],
+    body_max: usize,
+) -> ([u8; 65], usize) {
     let mut buf = [0u8; 65];
-    let mut len = 0usize;
-    let mut prev_hyphen = true;
-
-    for &b in pot_id {
-        let lower = b.to_ascii_lowercase();
-        if is_lower_alnum(lower) {
-            if len < POT_DIR_BODY_MAX {
-                buf[len] = lower;
-                len += 1;
-                prev_hyphen = false;
-            }
-        } else if !prev_hyphen && len < POT_DIR_BODY_MAX {
-            buf[len] = b'-';
-            len += 1;
-            prev_hyphen = true;
-        }
-    }
-
-    while len > 0 && buf[len - 1] == b'-' {
-        len -= 1;
-    }
-
+    let mut len = slugify_into_buf(pot_id, &mut buf[..body_max]).unwrap_or(0);
     if len > 0 {
         buf[len] = b'-';
         len += 1;
@@ -431,7 +414,7 @@ pub(crate) fn format_pot_dir_name_bytes(pot_id: &[u8], digest_bytes: [u8; 8]) ->
 }
 
 fn format_pot_dir_name(pot_id: &str, digest_bytes: [u8; 8]) -> String {
-    let (buf, len) = format_pot_dir_name_bytes(pot_id.as_bytes(), digest_bytes);
+    let (buf, len) = format_pot_dir_name_bytes(pot_id.as_bytes(), digest_bytes, POT_DIR_BODY_MAX);
     String::from_utf8(buf[..len].to_vec()).expect("ASCII pot dir name is valid UTF-8")
 }
 
@@ -645,6 +628,14 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn pot_directory_truncates_only_the_body_and_trims_a_cut_separator() {
+        for (id, kept) in [("A".repeat(49), 48), (format!("{} B", "A".repeat(47)), 47)] {
+            let digest = sha256_hex_prefix(id.as_bytes(), 16);
+            assert_eq!(pot_dir_name(&id), format!("{}-{digest}", "a".repeat(kept)));
+        }
+    }
+
     proptest! {
         #[test]
         fn prop_slugify_valid_and_idempotent(input in "\\PC{0,80}") {
@@ -722,15 +713,18 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(10)]
-    fn prove_id1_slug_body_rejects_trailing_newline() {
+    fn prove_id1_slug_grammar() {
+        let buf: [u8; 6] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len >= 1 && len <= 5);
-        let mut buf = [0u8; 6];
-        for i in 0..len {
-            buf[i] = kani::any();
-        }
-        buf[len] = b'\n';
-        assert!(!is_valid_slug_bytes(&buf[..=len]));
+        kani::assume(len <= buf.len());
+        let body = &buf[..len];
+        let valid = !body.is_empty()
+            && body.first() != Some(&b'-')
+            && body.last() != Some(&b'-')
+            && body
+                .iter()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'));
+        assert!(is_valid_slug_bytes(body) == valid);
     }
 
     #[kani::proof]
@@ -738,13 +732,13 @@ mod kani_proofs {
     fn prove_id2_slugify_valid_and_idempotent() {
         let len: usize = kani::any();
         kani::assume(len <= 6);
-        let mut input = [0u8; 6];
-        for i in 0..len {
-            input[i] = kani::any();
-        }
+        let input: [u8; 6] = kani::any();
         let mut out1 = [0u8; 6];
-        if let Some(n1) = slugify_into_buf(&input[..len], &mut out1) {
+        let slug = slugify_into_buf(&input[..len], &mut out1);
+        assert!(slug.is_some() == input[..len].iter().any(u8::is_ascii_alphanumeric));
+        if let Some(n1) = slug {
             let s1 = &out1[..n1];
+            kani::cover!(n1 >= 3 && s1[1] == b'-' && n1 < len);
             assert!(is_valid_slug_bytes(s1));
             let mut i = 0;
             while i + 1 < n1 {
@@ -771,15 +765,18 @@ mod kani_proofs {
     fn prove_id3_normalize_external_id_safe() {
         let len: usize = kani::any();
         kani::assume(len <= 6);
-        let mut input = [0u8; 6];
-        for i in 0..len {
-            input[i] = kani::any();
-        }
+        let input: [u8; 6] = kani::any();
         let mut out = [0u8; 6];
-        if let Some(n) = normalize_external_id_into_buf(&input[..len], &mut out) {
+        let normalized = normalize_external_id_into_buf(&input[..len], &mut out);
+        if input[..len].iter().any(u8::is_ascii_alphanumeric) {
+            assert!(normalized.is_some());
+        }
+        if let Some(n) = normalized {
             let norm = &out[..n];
+            kani::cover!(n >= 3 && norm[1] == b'/');
+            kani::cover!(len >= 3 && input[1] == b':' && n >= 3 && norm[1] == b'-');
             assert!(n > 0);
-            assert!(is_external_id_safe_bytes(norm) || is_valid_slug_bytes(norm));
+            assert!(is_external_id_safe_bytes(norm));
             let mut i = 0;
             while i < n {
                 assert!(!norm[i].is_ascii_whitespace());
@@ -791,21 +788,30 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(26)]
     fn prove_id5_pot_dir_name_path_safe() {
+        const CAP: usize = 3;
         let len: usize = kani::any();
         kani::assume(len <= 6);
-        let mut input = [0u8; 6];
-        for i in 0..len {
-            input[i] = kani::any();
-        }
+        let input: [u8; 6] = kani::any();
         let digest: [u8; 8] = kani::any();
-        let (buf, n) = format_pot_dir_name_bytes(&input[..len], digest);
+        let (buf, n) = format_pot_dir_name_bytes(&input[..len], digest, CAP);
         assert!(n >= POT_DIR_DIGEST_HEX_LEN);
-        assert!(n <= POT_DIR_BODY_MAX + 1 + POT_DIR_DIGEST_HEX_LEN);
+        assert!(n <= CAP + 1 + POT_DIR_DIGEST_HEX_LEN);
+        if len > CAP && input[..=CAP].iter().all(u8::is_ascii_alphanumeric) {
+            kani::cover!();
+            assert!(n == CAP + 1 + POT_DIR_DIGEST_HEX_LEN);
+        }
+        if n > POT_DIR_DIGEST_HEX_LEN {
+            let separator = n - POT_DIR_DIGEST_HEX_LEN - 1;
+            assert!(buf[separator] == b'-');
+            assert!(is_valid_slug_bytes(&buf[..separator]));
+        }
         let mut i = 0;
         while i < n {
             let b = buf[i];
             assert!(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-            assert!(b != b'/' && b != b'\\' && b != 0 && b != b'.');
+            if i >= n - POT_DIR_DIGEST_HEX_LEN {
+                assert!(b.is_ascii_hexdigit());
+            }
             i += 1;
         }
     }

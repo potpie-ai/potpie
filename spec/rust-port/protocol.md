@@ -41,7 +41,7 @@ An extension is named `ext.<vendor>.<operation>`, in lower case. The crate defin
 - **PRO-13 (Mixed catalogs).** Peers with overlapping ranges work together although their catalogs differ. The catalog fingerprint is information for released clients and decides nothing. A host refuses an operation (PRO-7) or a field (PRO-3) that it does not know, by name and before it runs anything. A client does not send an operation that the handshake does not list in `capabilities`. In each of these cases it reports `not_implemented` with exit code 2 and names what the host lacks.
 - **PRO-14 (Lost reply).** A client sends a request once. After a lost reply, a request that may have changed something is **unknown**, and the client never sends it again by itself. Only `compatibility_ticket_invalid`, `daemon_authentication_failed` and a connection that never opened prove that nothing ran, so only then may a client handshake and send again. HTTP 413 also proves that nothing ran, and the client reports `request_too_large` without a second attempt.
 
-PRO-8 to PRO-10 are pure functions, and Kani proves them on the real code. `HostTicket.tla` checks PRO-11, PRO-13 and PRO-14 while the daemon restarts as another version.
+`protocol/policy.rs` tests the status categories (PRO-8) and every operation pair with matching and mismatched intents (PRO-9). Kani checks range overlap (PRO-10). `HostTicket.tla` checks PRO-11, PRO-13 and PRO-14 while the daemon restarts as another version.
 
 ## Pot selection
 

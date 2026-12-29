@@ -1,5 +1,4 @@
-//! Pure, Kani-verified FTS5 query escaping and UTF-8-safe embedding chunk
-//! windowing (`potpie-core::fts`).
+//! FTS5 query escaping and UTF-8-safe embedding windows.
 //!
 //! Guarantees:
 //! - FTS-1: `tokenize_fts_query` preserves identifier underscores (`ERR_QUOTA_EXCEEDED`,
@@ -87,9 +86,8 @@ pub fn build_fts5_match_expression(query: &str) -> Option<String> {
     Some(out)
 }
 
-/// Pure single-pass byte-slice sanitizer checked directly by Kani (FTS-1 / FTS-2):
-/// writes a safe quoted FTS5 expression for ASCII/raw byte input into `out` and
-/// returns the number of bytes written.
+/// Writes a quoted FTS5 expression for ASCII/raw byte input into `out` and
+/// returns the number of bytes written. For text queries, use [`build_fts5_match_expression`].
 pub fn sanitize_ascii_fts_into(input: &[u8], out: &mut [u8]) -> usize {
     let mut pos = 0usize;
     let mut emitted_tokens = 0usize;
@@ -157,6 +155,18 @@ pub fn sanitize_ascii_fts_into(input: &[u8], out: &mut [u8]) -> usize {
     pos
 }
 
+/// Return the exclusive end and the next start. The last window advances
+/// straight to the end, even when the overlap covers the entire tail.
+fn window_step(start: usize, total: usize, width: usize, overlap: usize) -> (usize, usize) {
+    let end = start.saturating_add(width).min(total);
+    let next = if end == total {
+        total
+    } else {
+        end - overlap.min(width - 1)
+    };
+    (end, next)
+}
+
 /// Pure index arithmetic for overlapping windows over a sequence of length `total_len`.
 /// Returns `(start, end)` pairs satisfying `start < end <= total_len` and strict
 /// forward progress (`next_start > prev_start`).
@@ -168,18 +178,12 @@ pub fn compute_window_ranges(
     if total_len == 0 || window_len == 0 {
         return Vec::new();
     }
-    let effective_overlap = overlap_len.min(window_len.saturating_sub(1));
-    let step = window_len - effective_overlap; // Guaranteed >= 1
-
     let mut ranges = Vec::new();
     let mut start = 0usize;
     while start < total_len {
-        let end = start.saturating_add(window_len).min(total_len);
+        let (end, next) = window_step(start, total_len, window_len, overlap_len);
         ranges.push((start, end));
-        if end == total_len {
-            break;
-        }
-        start = start.saturating_add(step);
+        start = next;
     }
     ranges
 }
@@ -215,6 +219,23 @@ pub fn split_embedding_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// FTS-1 and FTS-2: only complete identifiers, with prefix matching by byte length.
+        #[test]
+        fn unicode_queries_emit_only_quoted_tokens(query in "(?s:.{0,192})") {
+            let tokens: Vec<_> = query.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|part| !part.is_empty()).take(32).collect();
+            prop_assert_eq!(tokenize_fts_query(&query), tokens.as_slice());
+            let quoted: Vec<_> = tokens.iter().map(|token| {
+                let suffix = if token.len() >= 4 { "*" } else { "" };
+                format!("\"{token}\"{suffix}")
+            }).collect();
+            let expected = (!quoted.is_empty()).then(|| quoted.join(" OR "));
+            prop_assert_eq!(build_fts5_match_expression(&query), expected);
+        }
+    }
 
     #[test]
     fn preserves_underscored_identifiers_and_escapes_fts5_hazards() {
@@ -225,6 +246,7 @@ mod tests {
             r#""ERR_QUOTA_EXCEEDED"* OR "NOT" OR "unclosed"* OR "foo" OR "bar""#
         );
         assert!(build_fts5_match_expression("   :::**\"\"\"---\0  ").is_none());
+        assert_eq!(tokenize_fts_query(&"é ".repeat(33)), ["é"; 32]);
     }
 
     #[test]
@@ -240,40 +262,24 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// FTS-1 & FTS-2: For ANY 16-byte input (including NUL, quotes, colons, stars,
-    /// control chars, non-ASCII), `sanitize_ascii_fts_into` never panics, writes
-    /// balanced double quotes, emits zero NUL or colon bytes, and never allows
-    /// an unquoted token or operator.
+    /// FTS-3: at every reachable start, the distance to the end strictly
+    /// decreases and no byte is skipped. Includes overflow of start + width.
     #[kani::proof]
-    #[kani::unwind(26)]
-    fn prove_fts5_sanitizer_safe_and_balanced() {
-        let input: [u8; 8] = kani::any();
-        let mut out = [0u8; 24];
-        let written = sanitize_ascii_fts_into(&input, &mut out);
-        assert!(written <= out.len());
-
-        let mut in_quotes = false;
-        for idx in 0..written {
-            let b = out[idx];
-            assert!(b != 0, "FTS5 expression must never contain NUL");
-            assert!(b != b':', "FTS5 expression must never contain raw colon");
-            if b == b'"' {
-                in_quotes = !in_quotes;
-            } else if in_quotes {
-                assert!(
-                    is_ascii_fts_token_byte(b),
-                    "quoted span may only hold safe identifier bytes"
-                );
-            } else {
-                // Outside quotes, only ` `, `O`, `R`, or `*` may appear.
-                assert!(b == b' ' || b == b'O' || b == b'R' || b == b'*');
-            }
+    fn every_window_step_progresses_without_a_gap() {
+        let (start, total, width, overlap): (usize, usize, usize, usize) = kani::any();
+        kani::assume(start < total && width > 0);
+        let (end, next) = window_step(start, total, width, overlap);
+        assert!(start < next && next <= end && end <= total);
+        assert!(end - start == width.min(total - start));
+        if end == total {
+            assert!(next == total);
+        } else {
+            assert!(end - next == overlap.min(width - 1));
         }
-        assert!(!in_quotes, "quotes must always be balanced");
+        kani::cover!(start.checked_add(width).is_none());
     }
 
-    /// FTS-3: Window index arithmetic terminates, makes strict forward progress,
-    /// stays in-bounds, and covers the entire sequence `[0, total_len]`.
+    /// Check the complete sequence as well on small inputs.
     #[kani::proof]
     #[kani::unwind(12)]
     fn prove_window_ranges_progress_and_coverage() {

@@ -33,6 +33,8 @@ pub const FORMAT: u64 = 4;
 const FORMAT_FILE: &str = "format.json";
 const STORES: &str = "stores";
 const PARTIAL: &str = "stores.partial";
+const STAGED_SETTINGS: &str = "upgrade-settings";
+const STAGED_FENCE: &str = "upgrade-fence";
 /// The stores that a late write made old, while their successor takes their place.
 const STALE: &str = "stores.stale";
 /// A file in the new stores while nobody has opened them for work. Stores
@@ -728,17 +730,23 @@ impl<'a> Attempt<'a> {
             mut report,
             ..
         } = self;
-        let backup = home.join("backups").join(&switched.backup);
-        fs::create_dir_all(&backup).map_err(|error| io(&backup, error))?;
-        restrict(&home.join("backups"))?;
-        restrict(&backup)?;
+        let backups = home.join("backups");
+        let backup = backups.join(&switched.backup);
+        fs::create_dir_all(&backups).map_err(|error| io(&backups, error))?;
+        restrict(&backups)?;
+        // Until the marker names this backup, retry discards these copies
+        // along with the unused stores. Never guess which backups are ours.
+        let partial = home.join(PARTIAL);
+        let staged = partial.join(STAGED_SETTINGS);
+        fs::create_dir(&staged).map_err(|error| io(&staged, error))?;
+        restrict(&staged)?;
         for name in SETTINGS {
-            sources::copy(&home.join(name), &backup.join(name))?;
+            sources::copy(&home.join(name), &staged.join(name))?;
         }
-        sync_all(&backup)?;
-        sync_folder(&home.join("backups"))?;
+        sync_all(&staged)?;
+        sync_folder(&partial)?;
         let stores = home.join(STORES);
-        fs::rename(home.join(PARTIAL), &stores).map_err(|error| io(&stores, error))?;
+        fs::rename(partial, &stores).map_err(|error| io(&stores, error))?;
         sync_folder(home)?;
 
         let old: Marker = read_json(&home.join(FORMAT_FILE))?.unwrap_or_default();
@@ -784,25 +792,45 @@ fn finish(
     }
     remove(&home.join(STALE))?;
     let backup = home.join("backups").join(&switched.backup);
+    let staged = stores.join(STAGED_SETTINGS);
+    if is_there(&staged)? {
+        fs::rename(&staged, &backup).map_err(|error| io(&backup, error))?;
+    }
+    // A retry can see the rename before either directory was synced.
+    sync_folder(&home.join("backups"))?;
+    sync_folder(&stores)?;
+    let staged = stores.join(STAGED_FENCE);
+    remove(&staged)?;
     for (name, _, fence) in OLD {
         let (here, there) = (home.join(name), backup.join(name));
-        if fs::symlink_metadata(&here).is_ok() && !is_fence(&here) {
-            // An old release can have made it again before the fence was there.
-            let there = match fs::symlink_metadata(&there) {
-                Ok(_) => sources::beside(&there, ".late"),
-                Err(_) => there,
-            };
-            move_away(&here, &there)?;
-        }
-        let made = match fence {
-            Fence::None => Ok(()),
-            _ if here.exists() => Ok(()),
-            Fence::File => fs::write(&here, FENCE),
-            Fence::Folder => {
-                fs::create_dir_all(&here).and_then(|()| fs::write(here.join(FENCE_FILE), FENCE))
+        if is_there(&here)? {
+            if is_fence(&here) {
+                continue;
             }
-        };
-        made.map_err(|error| io(&here, error))?;
+            // An old release can have made it again before the fence was there.
+            let there = if is_there(&there)? {
+                let late = sources::beside(&there, ".late");
+                if is_there(&late)? {
+                    let message = format!("cannot move {name} over {}", late.display());
+                    return Err(UpgradeError::new("home_in_use", message));
+                }
+                late
+            } else {
+                there
+            };
+            move_away(&here, &there, &staged)?;
+        }
+        // A partial fence at the old name would look like a late write.
+        match fence {
+            Fence::None => continue,
+            Fence::File => fs::write(&staged, FENCE),
+            Fence::Folder => {
+                fs::create_dir(&staged).and_then(|()| fs::write(staged.join(FENCE_FILE), FENCE))
+            }
+        }
+        .map_err(|error| io(&staged, error))?;
+        sync_all(&staged)?;
+        fs::rename(&staged, &here).map_err(|error| io(&here, error))?;
     }
     sync_folder(&backup)?;
     sync_folder(home)?;
@@ -947,14 +975,23 @@ fn is_fence(path: &Path) -> bool {
 }
 
 /// Moves a file, a folder or a link. A link keeps its target.
-fn move_away(from: &Path, to: &Path) -> Result<(), UpgradeError> {
+fn move_away(from: &Path, to: &Path, _staged: &Path) -> Result<(), UpgradeError> {
     #[cfg(unix)]
-    if let Ok(target) = fs::read_link(from) {
-        let folder = from.parent().unwrap_or(from);
-        let made = std::os::unix::fs::symlink(folder.join(target), to);
-        return made
-            .and_then(|()| fs::remove_file(from))
-            .map_err(|error| io(from, error));
+    if fs::symlink_metadata(from)
+        .map_err(|error| io(from, error))?
+        .is_symlink()
+    {
+        let target = fs::read_link(from).map_err(|error| io(from, error))?;
+        if target.is_relative() {
+            // Rebase in place. Creating the destination then unlinking the
+            // source can leave two names that look like separate writes.
+            let target = std::path::absolute(from.with_file_name(target))
+                .map_err(|error| io(from, error))?;
+            remove(_staged)?;
+            std::os::unix::fs::symlink(target, _staged)
+                .and_then(|()| fs::rename(_staged, from))
+                .map_err(|error| io(from, error))?;
+        }
     }
     fs::rename(from, to).map_err(|error| io(from, error))
 }
@@ -1047,13 +1084,17 @@ pub fn restore(home: &Path) -> Result<Restored, UpgradeError> {
         }
         marker.write(home)?;
     }
+    let staged = home.join(STORES).join(STAGED_FENCE);
     for (name, ..) in OLD {
         let (here, there) = (home.join(name), backup.join(name));
         if is_there(&there)? {
             remove(&here)?;
-            move_away(&there, &here)?;
+            move_away(&there, &here, &staged)?;
         } else if is_fence(&here) {
-            remove(&here)?;
+            // No original will replace this fence. A kill inside remove_dir_all
+            // must not leave an unrecognisable directory in the old home.
+            remove(&staged)?;
+            fs::rename(&here, &staged).map_err(|error| io(&here, error))?;
         }
     }
     let mut set_aside = Vec::new();
@@ -1063,6 +1104,7 @@ pub fn restore(home: &Path) -> Result<Restored, UpgradeError> {
     // The new stores stay until the old home is whole and current.
     check_backup(home, &backup, &switched)?;
     sync_folder(&backup)?;
+    sync_folder(home)?;
     mark_unused(&home.join(STORES))?;
     // Last, because it says which home is the current one.
     match read_file(&backup.join(FORMAT_FILE))? {

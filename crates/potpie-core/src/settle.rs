@@ -351,12 +351,19 @@ mod kani_proofs {
     fn prove_clm6_repeating_a_claim_keeps_its_interval() {
         let (asked, stored) = (any_interval(), any_interval());
         let now = UtcMicros(kani::any());
-        if let Ok(kept) = extend(asked, stored, now) {
+        let result = extend(asked, stored, now);
+        let allowed = stored.end().is_none_or(|end| end > now)
+            && (asked.valid_at.is_none() || asked.valid_at >= stored.valid_at)
+            && (asked.invalid_at.is_none() || asked.invalid_at == stored.invalid_at)
+            && (asked.valid_until.is_none() || asked.valid_until == stored.valid_until);
+        assert!(result.is_ok() == allowed);
+        if let Ok(kept) = result {
+            kani::cover!(
+                stored.valid_at.is_some()
+                    && asked.valid_at > stored.valid_at
+                    && asked.overlaps(stored)
+            );
             assert!(kept == stored);
-            assert!(stored.end().is_none_or(|end| end > now));
-            assert!(asked.valid_at.is_none() || asked.valid_at >= stored.valid_at);
-            assert!(asked.invalid_at.is_none() || asked.invalid_at == stored.invalid_at);
-            assert!(asked.valid_until.is_none() || asked.valid_until == stored.valid_until);
         }
     }
 
@@ -368,14 +375,18 @@ mod kani_proofs {
         let now = UtcMicros(kani::any());
         let Some(start) = new.valid_at else { return };
         kani::assume(stored.overlaps(new));
-        if refuse_supersession(stored, start, now).is_ok() {
+        let allowed = refuse_supersession(stored, start, now).is_ok();
+        assert!(
+            allowed == (stored.end().is_none_or(|end| end > now) && stored.valid_at < Some(start))
+        );
+        if allowed {
+            kani::cover!(stored.valid_at.is_some() && stored.end().is_some());
             let closed = ClaimInterval {
                 invalid_at: Some(start),
                 ..stored
             };
             assert!(closed.validate().is_ok());
             assert!(!closed.overlaps(new));
-            assert!(stored.end().is_none_or(|end| end > now));
         }
     }
 }

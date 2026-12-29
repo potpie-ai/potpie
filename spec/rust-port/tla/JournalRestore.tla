@@ -166,4 +166,6 @@ ReceiptsNeverLost == [][receipts \subseteq receipts']_vars
 \* JRN-7
 DisabledForGood == [][enabled' => enabled]_vars
 
+NeverReplayedAfterExpiry == last.kind # "replayed" \/ last.live
+
 =============================================================================

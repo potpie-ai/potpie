@@ -268,9 +268,89 @@ impl WireType for Timestamp {
     }
 }
 
+/// All offset spellings, plus one byte beyond the longest valid suffix.
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn offsets_accept_exactly_the_wire_grammar() {
+    fn pair(a: u8, b: u8) -> Option<i32> {
+        if !a.is_ascii_digit() || !b.is_ascii_digit() {
+            return None;
+        }
+        Some(10 * i32::from(a - b'0') + i32::from(b - b'0'))
+    }
+    fn signed(bytes: &[u8]) -> Option<i32> {
+        let (&sign, body) = bytes.split_first()?;
+        let (hours, minutes, seconds) = match *body {
+            [a, b] => (pair(a, b)?, 0, 0),
+            [a, b, c, d] | [a, b, b':', c, d] => (pair(a, b)?, pair(c, d)?, 0),
+            [a, b, c, d, e, f] | [a, b, b':', c, d, b':', e, f] => {
+                (pair(a, b)?, pair(c, d)?, pair(e, f)?)
+            }
+            _ => return None,
+        };
+        if hours >= 24 || minutes >= 60 || seconds >= 60 {
+            return None;
+        }
+        let value = (hours * 60 + minutes) * 60 + seconds;
+        match sign {
+            b'+' => Some(value),
+            b'-' => Some(-value),
+            _ => None,
+        }
+    }
+    let bytes: [u8; 10] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= bytes.len());
+    let suffix = &bytes[..len];
+    let expected = match suffix {
+        [] => Some(None),
+        [b'Z'] => Some(Some(0)),
+        _ => signed(suffix).map(Some),
+    };
+    assert!(Digits(suffix).offset() == expected);
+    kani::cover!(len == 9 && expected == Some(Some(-86399)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claims::UtcMicros;
+    use proptest::prelude::*;
+
+    // The common four-digit calendar of claim timestamps and the wire codec.
+    const FIRST: i64 = -62_135_596_800_000_000;
+    const LAST: i64 = 253_402_300_799_999_999;
+
+    #[test]
+    fn utc_range_includes_the_first_and_last_microseconds() {
+        assert!(Timestamp::from_utc_micros(FIRST - 1).is_none());
+        assert!(Timestamp::from_utc_micros(LAST + 1).is_none());
+        for micros in [FIRST, -1, 0, 1, LAST] {
+            let text = UtcMicros(micros).to_iso8601();
+            assert_eq!(
+                Timestamp::parse(&text).unwrap(),
+                Timestamp::from_utc_micros(micros).unwrap()
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn wire_and_claim_clocks_agree_across_offsets(
+            local in FIRST..=LAST, minutes in -1439i32..=1439,
+        ) {
+            let stamp = Timestamp { local_micros: local, offset_seconds: Some(minutes * 60) };
+            let text = stamp.to_string();
+            let expected = local - i64::from(minutes) * 60 * MICROS;
+            prop_assert_eq!(Timestamp::parse(&text), Some(stamp));
+            prop_assert_eq!(stamp.utc_micros(), expected);
+            prop_assert_eq!(UtcMicros::parse_iso8601(&text), Ok(UtcMicros(expected)));
+            let canonical = UtcMicros(local).to_iso8601();
+            prop_assert_eq!(Timestamp::parse(&canonical), Timestamp::from_utc_micros(local));
+            prop_assert_eq!(UtcMicros::parse_iso8601(&canonical), Ok(UtcMicros(local)));
+        }
+    }
 
     /// Walks the calendar by hand, so it checks every date there is.
     #[test]
@@ -282,6 +362,10 @@ mod tests {
                 for day in 1..=days_in(year, month) {
                     assert_eq!(days_from_civil(year, month, day), count);
                     assert_eq!(civil_from_days(count), (year, month, day));
+                    let midnight = UtcMicros(count * DAY * MICROS);
+                    let text = format!("{year:04}-{month:02}-{day:02}T00:00:00+00:00");
+                    assert_eq!(midnight.to_iso8601(), text);
+                    assert_eq!(UtcMicros::parse_iso8601(&text), Ok(midnight));
                     count += 1;
                 }
             }

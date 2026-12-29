@@ -6,8 +6,8 @@ Every crate in the Rust workspace is built **spec-first and proof-first**:
 
 1. Specifications here define the contracts before Rust code is written.
 2. TLA+ models under `tla/` verify concurrency, recovery, lock ordering, and journal/restore protocols with TLC before implementation.
-3. Kani harnesses and `proptest` suites inside each crate prove the pure invariants defined in `core-invariants.md`.
-4. Shared backend conformance tests in `potpie-store` enforce identical behavior across every swappable database implementation.
+3. Kani checks symbolic inputs to Rust functions. `proptest` samples larger inputs and histories.
+4. The conformance suite in `potpie-store` checks memory and LMDB against the same contracts.
 
 ## Decisions
 
@@ -42,20 +42,32 @@ Each crate's `lib.rs` says what it owns, which Potpie crates it may depend on an
 
 - `interfaces.md`: The CLI, the home directory, the engine and the rules for a store.
 - `protocol.md`: The frozen v3 wire contract, its serving rules, and the recorded reference decisions behind them.
-- `core-invariants.md` — Formal algebraic and edge-case invariants for `potpie-core` (mapped 1:1 to Kani harnesses and `proptest` properties).
-- `tla/IdempotencyKeyV2.tla` — Resolves the two open findings in `spec/graph-write/IdempotencyKey.tla` (`FailedRequestCanBeRetried` for content-derived keys and `RecordedOnce` via `WriteDisposition::Applied | Replayed`), and frees the key of a write that a reset or a restore took back (`DuplicateMeansPresent`).
-- `tla/OperationCoordinator.tla` — Deadlock freedom, mutual exclusion, writer progress, and graceful shutdown drain for `OperationCoordinator`.
-- `tla/ClaimIndex.tla` — Claim vectors that stay true to their claims through process death, power failure and a second process.
-- `tla/Retrieval.tla`: An answer whose claims were all true and allowed at one moment, while claims change.
-- `tla/JournalRestore.tla` — Commit chain integrity, active resource guard blocking resets, and server-only `RestorePlan` verification.
-- `tla/DurablePlan.tla`: The commit of a stored plan by several callers and across crashes, with three weakened versions that must fail.
-- `tla/LedgerFollow.tla`: A follower that copies a ledger stream into a pot across crashes, replays and expired history.
-- `tla/HomeUpgrade.tla`: The switch from a Python home to a native one, which leaves one of the two whole at every moment.
+- `core-invariants.md`: Rule IDs used by the checks below.
 
-## Verification Command
+## Executable checks
+
+From the repository root, with Java, Kani 0.69 and Rust installed:
 
 ```bash
 ./scripts/check-specs.sh
+./scripts/check-kani.sh
+cargo build --locked -p potpie-cli
+cargo test --locked --workspace
+python3 scripts/check-upgrade-crashes.py  # Linux with strace
 ```
 
-Runs the existing `spec/graph-write/` suite (`GraphWrite`, `PlanCommit`, `IdempotencyKey`) plus every TLA+ model under `spec/rust-port/tla/`.
+Kani checks the conditions in each `#[kani::proof]`, including its assumptions and loop bounds. A missing cover witness fails CI. TLC checks the models in `tla/` and the separate Python contracts under `spec/graph-write/`. Set `POTPIE_FULL_SPECS=1` to check three plans instead of two in `IdempotencyKeyV2`. The other bounds are in the `.cfg` files. The runner also requires specific counterexamples when guards are removed and witnesses for paths such as a successful replay.
+
+| Model | Rust steps to compare with the model | Executable counterpart |
+| --- | --- | --- |
+| `HomeUpgrade`, `HomeRecovery` | `Attempt::switch`, `finish`, `carry`, `restore` | `runtime::upgrade::tests`, `check-upgrade-crashes.py` |
+| `MapResize` | `PotDb::{read_txn,write_txn,resize_map,force_sync}` | `db::tests`, `two_processes.rs` |
+| `JournalRestore` | `PreviewCheck::admit`, `Delta::undoing`, `apply_restore_preview` | `verify_journal_restore_contract`, `compare_history` |
+| `IdempotencyKeyV2`, `DurablePlan` | `Plans::{prepare,known,commit_change}`, `PlanStore::add`, `compare_and_apply` | `lost_answers.rs`, `saved_again.rs`, `visibility.rs`, `verify_plan_store_contract` |
+| `OperationCoordinator` | `acquire`, `OperationPermit::drop`, `drain_and_stop` | `coordinator::tests` |
+| `HostTicket` | `Daemon::{shake_hands,exchange,send}` | `protocol_exchange.rs`, `cli_e2e.rs` |
+| `LedgerFollow` | `Journal::{save,route}`, `Follower::apply` | `ledger.rs`, `test_daemon_ledger_ingestion.py` |
+| `DocumentHalf` | `import_document`, `delete_document`, `import_snapshot` then `publish`, `reset_context` with `reset_pot` then `purge` | `a_late_retry_of_a_reset_or_an_import_leaves_newer_documents_alone` |
+| `ClaimIndex`, `Retrieval` | `embed_claims`, `store_vectors`, `find_similar_claims`, `find_candidates` | `two_processes.rs`, `verify_candidates_contract`, `recall.rs` |
+
+The Rust tests exercise these steps independently. TLC does not read Rust. Recheck the abstraction when a lock, transaction, write, retry or cancellation point moves.

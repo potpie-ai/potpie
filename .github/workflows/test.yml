@@ -2,9 +2,11 @@ name: Tests
 
 on:
   pull_request:
-    branches: [main, master]
+    branches: [main, master, rust-port]
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main, master]
+  workflow_dispatch:
   schedule:
     - cron: "30 21 * * *"
 
@@ -12,8 +14,12 @@ permissions:
   contents: read
 
 concurrency:
-  # A shared group cancels a pending run even without cancel-in-progress.
-  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # Only a replacement test run for this PR may displace pending work. Even
+  # with cancel-in-progress off, GitHub keeps just one pending run per group.
+  group: >-
+    tests-${{ github.event_name == 'pull_request' &&
+    (github.event.action != 'labeled' || github.event.label.name == 'full-ci') &&
+    github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -22,11 +28,18 @@ env:
 
 jobs:
   changes:
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     outputs:
+      full: ${{ steps.select.outputs.full }}
       rust: ${{ steps.select.outputs.rust }}
       python: ${{ steps.select.outputs.python }}
       engine: ${{ steps.select.outputs.engine }}
+      native: ${{ steps.select.outputs.native }}
+      upgrades: ${{ steps.select.outputs.upgrades }}
+      crashes: ${{ steps.select.outputs.crashes }}
+      specs: ${{ steps.select.outputs.specs }}
+      kani: ${{ steps.select.outputs.kani }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,19 +47,30 @@ jobs:
       - name: Select the jobs the changed files can affect
         id: select
         env:
+          FULL_CI: >-
+            ${{ github.event_name != 'pull_request' || github.event.label.name == 'full-ci' ||
+            contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | tee /dev/stderr \
-              | python3 scripts/ci_changes.py >> "$GITHUB_OUTPUT"
+          if [ "$FULL_CI" != true ]; then
+            base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+            # Test changes to the workflow and selector on every runner.
+            if ! git diff --quiet "$base" "$HEAD_SHA" -- .github/workflows/test.yml scripts/ci_changes.py; then
+              FULL_CI=true
+            fi
+          fi
+          echo "full=$FULL_CI" >> "$GITHUB_OUTPUT"
+          if [ "$FULL_CI" = true ]; then
+            python3 scripts/ci_changes.py --full >> "$GITHUB_OUTPUT"
           else
-            python3 scripts/ci_changes.py --full < /dev/null >> "$GITHUB_OUTPUT"
+            python3 scripts/ci_changes.py --diff "$base" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
           fi
           cat "$GITHUB_OUTPUT"
 
   pre-commit:
+    needs: changes
     runs-on: ubuntu-latest
 
     steps:
@@ -123,6 +147,13 @@ jobs:
         run: uv sync --frozen --all-packages --all-extras --no-extra embeddings-gpu
       - name: Build the native programs that the tests start
         run: cargo build -p potpie-cli --locked
+      - name: Compare records and redaction with the Python engine
+        if: needs.changes.outputs.full == 'true'
+        env:
+          POTPIE_REFERENCE_CASES: ${{ runner.temp }}/reference.json
+        run: |
+          uv run --no-sync python -m tests.contracts.generate_rust_cases "$GITHUB_RUN_NUMBER" "$POTPIE_REFERENCE_CASES"
+          cargo test --locked -p potpie-core --test record_reference -- --include-ignored
       - name: Enable certificate-verified connections to the test ledger
         env:
           POSTGRES_CONTAINER: ${{ job.services.ledger-postgres.id }}
@@ -233,11 +264,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'schedule' && matrix.runner == 'ubuntu-latest' && 180 || 60 }}
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        runner: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -256,9 +287,22 @@ jobs:
         run: python3 scripts/check-crate-boundaries.py
       # The CLI tests start the daemon beside the CLI, which `cargo test` does
       # not build.
+      - name: Build the CLI and daemon
+        run: cargo build -p potpie-cli --locked
+      - name: Check interrupted upgrades
+        if: matrix.runner == 'ubuntu-latest' && needs.changes.outputs.crashes == 'true'
+        run: |
+          if ! command -v strace; then
+            sudo apt-get update
+            sudo apt-get install -y strace
+          fi
+          python3 scripts/check-upgrade-crashes.py
       - name: Test the workspace
         run: |
-          cargo build -p potpie-cli --locked
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$RUNNER_ARCH" = X64 ]; then
+            export PROPTEST_CASES=5000 POTPIE_STORE_CASES=2000
+            export POTPIE_FUZZ_ROUNDS=300 POTPIE_FUZZ_SEED="$GITHUB_RUN_NUMBER"
+          fi
           cargo test --workspace --locked
       - name: Test the installers
         run: |
@@ -269,7 +313,6 @@ jobs:
           version: "0.10.7"
       - name: Test the Python SDK on the oldest and newest Python
         run: |
-          cargo build -p potpie-cli --locked
           # With its cache, uv would test the SDK of an earlier run.
           for python in 3.10 3.14; do
             uv run --no-cache --no-project --isolated --python "$python" --with pytest --with ./sdk/python \
@@ -280,16 +323,60 @@ jobs:
           cargo clippy -p potpie-engine -p potpie-cli --all-targets --locked
           --features potpie-cli/onnx-runtime -- -D warnings
 
+  # Both Linux architectures already run these tests in the workspace above.
+  platform-tests:
+    name: Native file and daemon tests (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && github.event_name != 'push'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-latest, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test file locks, mapping, growth and positional I/O
+        run: >-
+          cargo test --locked -p potpie-store-local --lib -- vector::tests db::tests
+          adopt_outgrows_the_eighth_map_and_survives_reopen
+      - name: Test shared maps across processes
+        run: cargo test --locked -p potpie-store-local --test two_processes
+      - name: Test upgrades, discovery and daemon startup
+        run: >-
+          cargo test --locked -p potpie-cli --lib -- runtime::config::tests
+          runtime::upgrade::tests
+          a_daemon_starts_only_with_state_that_it_can_read a_daemon_listens_only_on_this_machine
+      - name: Test stop, journal publication and migration
+        run: >-
+          cargo test --locked -p potpie-cli --bin potpie --test ledger --
+          stop_waits_for_the_runtime_lock_but_not_a_successor
+          a_new_journal_is_readable_as_soon_as_it_exists
+          a_failed_backfill_leaves_the_old_journal_intact_for_a_retry
+      - name: Test Unix socket limits and handoff
+        if: runner.os == 'macOS'
+        run: >-
+          cargo test --locked -p potpie-cli --lib -- the_socket_takes_what_the_protocol_allows
+          daemon_uds_roundtrip_and_ui_security_and_handoff
+      - name: Test opening and publishing documents without overwriting files
+        run: cargo test --locked -p potpie-parsing --test document_staging
+
   native:
     name: Native programs
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.native == 'true' || needs.changes.outputs.upgrades == 'true'
     uses: ./.github/workflows/build_native.yml
+    with:
+      linux_only: ${{ needs.changes.outputs.native != 'true' }}
 
   native-upgrades:
     name: Upgrade to the native release (${{ matrix.backend }})
     needs: [changes, native]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.upgrades == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -320,7 +407,7 @@ jobs:
   specs:
     name: TLA+ models
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.specs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -330,12 +417,14 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Check every model and its negative controls
+        env:
+          POTPIE_FULL_SPECS: ${{ needs.changes.outputs.full == 'true' && '1' || '0' }}
         run: ./scripts/check-specs.sh
 
   kani:
     name: Kani proofs
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.kani == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -356,21 +445,24 @@ jobs:
         run: |
           command -v cargo-kani || cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
-      - name: Prove the core rules
-        run: cargo kani -p potpie-core --output-format terse
+      - name: Prove the core and store rules
+        run: ./scripts/check-kani.sh
 
+  # A skipped job can satisfy a required check. Don't publish a second ci-ok
+  # for an unrelated label while the actual test run is still pending.
   ci-ok:
-    if: always()
-    needs: [changes, pre-commit, python, engine, rust, native, native-upgrades, specs, kani]
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && 'ignored-label' || 'ci-ok' }}
+    if: always() && needs.changes.result != 'skipped'
+    needs: [changes, pre-commit, python, engine, rust, platform-tests, native, native-upgrades, specs, kani]
     runs-on: ubuntu-latest
     steps:
       - name: Fail when a needed job failed or was cancelled
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        if: always() && (cancelled() || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
         run: exit 1
 
   report-branch-failure:
     needs: ci-ok
-    if: always() && github.event_name != 'pull_request' && needs.ci-ok.result == 'failure'
+    if: always() && (github.event_name == 'push' || github.event_name == 'schedule') && needs.ci-ok.result == 'failure'
     runs-on: ubuntu-latest
     permissions:
       issues: write

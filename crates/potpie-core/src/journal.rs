@@ -510,17 +510,14 @@ mod kani_proofs {
     #[kani::proof]
     fn prove_jrn5_jrn6_a_preview_writes_once_and_replays_for_its_owner() {
         let met: PreviewCheck = kani::any();
-        match met.admit() {
-            Admission::Write => assert!(
-                met.owned
-                    && !met.applied
-                    && met.rollback_enabled
-                    && !met.guarded
-                    && met.live
-                    && met.fresh
-            ),
-            Admission::Replay => assert!(met.owned && met.applied),
-            Admission::Refuse(..) => assert!(!(met.owned && met.applied)),
-        }
+        let admission = met.admit();
+        let may_write = met.owned
+            && !met.applied
+            && met.rollback_enabled
+            && !met.guarded
+            && met.live
+            && met.fresh;
+        assert!(matches!(admission, Admission::Write) == may_write);
+        assert!(matches!(admission, Admission::Replay) == (met.owned && met.applied));
     }
 }

@@ -4,9 +4,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use potpie_cli::daemon::{DaemonConfig, RunningDaemon};
 use tempfile::tempdir;
+use tokio::time::timeout;
 
 fn potpie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_potpie")
@@ -392,13 +394,24 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{got}");
     assert_eq!(got["chunks"][0]["text"], "Timeouts emit ERR_PAY_TIMEOUT.");
 
-    // 12. Graceful shutdown via `daemon stop`
-    let (code, stop_val) = run_cli(home, &["daemon", "stop"]);
-    assert_eq!(code, 0, "{stop_val}");
-    assert_eq!(stop_val["accepted"], true);
+    // 12. The endpoint accepts shutdown before the daemon finishes its work.
+    // Keep it alive to check that the CLI waits for more than the reply.
+    let folder = home.to_owned();
+    let mut stop = tokio::task::spawn_blocking(move || run_cli(&folder, &["daemon", "stop"]));
+    let limit = Duration::from_secs(5);
+    timeout(limit, daemon.shutdown_signal.wait()).await.unwrap();
+    assert!(timeout(Duration::from_millis(200), &mut stop)
+        .await
+        .is_err());
 
     daemon.wait_and_shutdown().await;
+    let (code, stop_val) = timeout(limit, stop).await.unwrap().unwrap();
+    assert_eq!(code, 0, "{stop_val}");
+    assert_eq!(stop_val["accepted"], true);
     assert!(!home.join("discovery.json").exists());
+    let (code, status) = run_cli(home, &["daemon", "status"]);
+    assert_eq!(code, 2, "{status}");
+    assert_eq!(status["code"], "daemon_not_running");
 }
 
 /// Writes the snapshot of `file` as `_write_folder_atomic` of Potpie 2.1.0 did.

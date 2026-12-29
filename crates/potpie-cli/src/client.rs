@@ -12,7 +12,8 @@ use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use potpie_cli::runtime::config::{
-    open_lock, read_daemon_connection, DaemonDiscovery, LocalStateError,
+    open_lock, read_daemon_connection, DaemonDiscovery, LocalStateError, DISCOVERY_FILENAME,
+    PID_FILENAME,
 };
 use potpie_cli::runtime::upgrade::{is_in_use, stores_folder, UpgradeError};
 use potpie_core::protocol::{
@@ -342,6 +343,20 @@ impl Daemon {
         match self.exchange(body).await? {
             ResponseValue::Shutdown(result) => Ok(result),
             _ => Err(wrong_answer()),
+        }
+    }
+
+    /// Another boot can take the home before we see it empty. Older Python
+    /// daemons have no runtime lock, so wait for their records to go too.
+    pub fn has_stopped(&self, home: &Path) -> bool {
+        match read_daemon_connection(home) {
+            Ok((current, _)) => current.instance_id != self.discovery.instance_id,
+            Err(_) => {
+                [DISCOVERY_FILENAME, PID_FILENAME]
+                    .iter()
+                    .all(|name| matches!(home.join(name).try_exists(), Ok(false)))
+                    && !is_in_use(home)
+            }
         }
     }
 

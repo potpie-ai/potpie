@@ -129,13 +129,15 @@ NoOwnerFor(c) == \A p \in Owners: Retirable(c, p)
 
 SetStatus(p, status) == plans' = [plans EXCEPT ![p].status = status]
 
+UndoOwner(c, p) == RetiresUndoneOwner /\ plans[p].body = Body(c) /\ p \in undone
+
 LookupKey(c) ==
   /\ pc[c] = "lookup"
   /\ IF NoOwnerFor(c)
      THEN /\ Goto(c, "lower")
           /\ UNCHANGED <<plans, local>>
      ELSE \E p \in Owners:
-            IF RetiresUndoneOwner /\ plans[p].body = Body(c) /\ p \in undone
+            IF UndoOwner(c, p)
             THEN /\ SetStatus(p, "undone")
                  /\ Goto(c, "lower")
                  /\ UNCHANGED local
@@ -165,10 +167,15 @@ Lower(c) ==
   /\ Goto(c, IF AtomicReserve THEN "reserve" ELSE "reserveCheck")
   /\ UNCHANGED <<store, graph, ttlPassed, recorded, seen, mine, answer, gone>>
 
+\* A concurrent owner can land and be undone between lookup and add.
+\* Retire it, then repeat the reservation with the same draft and revision.
 OwnerAnswers(c) ==
-  /\ \E p \in Owners:
-       IF plans[p].body = Body(c) THEN Proposed(c, p) ELSE Answer(c, "rejected")
-  /\ UNCHANGED store
+  \E p \in Owners:
+    IF UndoOwner(c, p)
+    THEN /\ SetStatus(p, "undone")
+         /\ UNCHANGED <<pc, local, nextPlan>>
+    ELSE /\ IF plans[p].body = Body(c) THEN Proposed(c, p) ELSE Answer(c, "rejected")
+         /\ UNCHANGED store
 
 Insert(c) ==
   /\ nextPlan <= MaxPlans
@@ -371,5 +378,8 @@ RecordedOnce == recorded <= 1 + Cardinality(undone)
 DuplicateMeansPresent ==
   [][\A c \in Callers:
        answer[c] # "duplicate" /\ answer'[c] = "duplicate" => mine[c] \notin gone[c]]_vars
+
+NeverReplayed == recorded = 0 \/ \A c \in Callers : answer[c] # "duplicate"
+NeverRecordedAgain == recorded < 2
 
 =============================================================================
