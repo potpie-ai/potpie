@@ -1,23 +1,17 @@
-//! Deadlock-free, starvation-free `OperationCoordinator` directly implementing
-//! the TLC-verified `spec/rust-port/tla/OperationCoordinator.tla` model.
+//! Admission, ordered locking and graceful shutdown.
 //!
-//! Guarantees proven by TLC (12,726 states, 0 failures):
-//! - `MutualExclusion`: overlapping write or read/write operations on the same
-//!   `ConflictKey` never execute concurrently.
-//! - Deadlock freedom: multiple keys are always acquired in strict total `Ord`
-//!   order (`Context < Resource < Daemon`, then lexicographic identity).
-//! - Writer starvation freedom: uses `tokio::sync::RwLock`, whose internal
-//!   semaphore enforces FIFO fairness.
-//! - `DrainBlocksNewEntries` + `CloseOnlyWhenEmpty` + `ShutdownCompletes`:
-//!   `begin_drain` rejects new admissions immediately and `wait_for_drain`
-//!   resolves only once `in_flight == 0`.
+//! `spec/rust-port/tla/OperationCoordinator.tla` checks a bounded model of
+//! admission, cancellation and drain with FIFO locks. A call counts from
+//! admission, even while queued. Dropping its acquisition future gives the
+//! count back, just like dropping a completed permit.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use potpie_core::protocol::{LifecycleState, Operation, Safety};
-use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConflictKey {
@@ -30,10 +24,6 @@ pub enum ConflictKey {
 pub enum LockMode {
     Read,
     Write,
-}
-
-fn state_from_u8(value: u8) -> LifecycleState {
-    LifecycleState::ALL[usize::from(value)]
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -49,54 +39,79 @@ enum HeldLock {
     Write(#[allow(dead_code)] OwnedRwLockWriteGuard<()>),
 }
 
-/// RAII permit holding all ordered `ConflictKey` locks and decrementing
-/// `in_flight` (notifying any draining waiter) on drop.
+struct State {
+    lifecycle: LifecycleState,
+    in_flight: usize,
+}
+
+/// Admission and drain must see the lifecycle and count together. No lock
+/// acquisition or other async work takes place under this mutex.
+struct Gate {
+    state: Mutex<State>,
+    drained: Notify,
+}
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// An admitted operation, holding the locks acquired so far.
 pub struct OperationPermit {
-    _locks: Vec<HeldLock>,
-    in_flight: Arc<AtomicUsize>,
-    drain_notify: Arc<Notify>,
+    locks: Vec<HeldLock>,
+    gate: Arc<Gate>,
 }
 
 impl Drop for OperationPermit {
     fn drop(&mut self) {
-        // Release locks first, then decrement in_flight so any waiter waking
-        // on in_flight == 0 is guaranteed all locks are already released.
-        self._locks.clear();
-        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.drain_notify.notify_waiters();
+        self.locks.clear();
+        let mut state = self.gate.lock();
+        state.in_flight -= 1;
+        if state.in_flight == 0 && state.lifecycle == LifecycleState::Draining {
+            drop(state);
+            self.gate.drained.notify_waiters();
         }
     }
 }
 
 /// Thread-safe, deadlock-free, FIFO-fair operation coordinator.
 pub struct OperationCoordinator {
-    locks: Mutex<BTreeMap<ConflictKey, Arc<RwLock<()>>>>,
-    state: AtomicU8,
-    in_flight: Arc<AtomicUsize>,
-    drain_notify: Arc<Notify>,
+    locks: AsyncMutex<BTreeMap<ConflictKey, Arc<RwLock<()>>>>,
+    gate: Arc<Gate>,
 }
 
 impl OperationCoordinator {
     pub fn new(initial_state: LifecycleState) -> Self {
         Self {
-            locks: Mutex::new(BTreeMap::new()),
-            state: AtomicU8::new(initial_state as u8),
-            in_flight: Arc::new(AtomicUsize::new(0)),
-            drain_notify: Arc::new(Notify::new()),
+            locks: AsyncMutex::new(BTreeMap::new()),
+            gate: Arc::new(Gate {
+                state: Mutex::new(State {
+                    lifecycle: initial_state,
+                    in_flight: 0,
+                }),
+                drained: Notify::new(),
+            }),
         }
     }
 
     pub fn lifecycle_state(&self) -> LifecycleState {
-        state_from_u8(self.state.load(Ordering::Acquire))
+        self.gate.lock().lifecycle
     }
 
+    /// Open admission unless shutdown has already started.
     pub fn set_ready(&self) {
-        self.state
-            .store(LifecycleState::Ready as u8, Ordering::Release);
+        let mut state = self.gate.lock();
+        if !matches!(
+            state.lifecycle,
+            LifecycleState::Draining | LifecycleState::Stopped
+        ) {
+            state.lifecycle = LifecycleState::Ready;
+        }
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
+        self.gate.lock().in_flight
     }
 
     /// Acquire a sorted set of `(ConflictKey, LockMode)` locks after verifying
@@ -106,28 +121,19 @@ impl OperationCoordinator {
         &self,
         requirements: &[(ConflictKey, LockMode)],
     ) -> Result<OperationPermit, CoordinatorError> {
-        // Optimistic check before bumping in_flight.
-        let st = self.lifecycle_state();
-        if st == LifecycleState::Draining {
-            return Err(CoordinatorError::Draining);
-        }
-        if st != LifecycleState::Ready {
-            return Err(CoordinatorError::NotReady(st));
-        }
-
-        // Increment in_flight and re-check state (prevents race with begin_drain).
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        let st_after = self.lifecycle_state();
-        if st_after != LifecycleState::Ready {
-            if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-                self.drain_notify.notify_waiters();
+        {
+            let mut state = self.gate.lock();
+            match state.lifecycle {
+                LifecycleState::Ready => state.in_flight += 1,
+                LifecycleState::Draining => return Err(CoordinatorError::Draining),
+                other => return Err(CoordinatorError::NotReady(other)),
             }
-            return if st_after == LifecycleState::Draining {
-                Err(CoordinatorError::Draining)
-            } else {
-                Err(CoordinatorError::NotReady(st_after))
-            };
         }
+        // Own the count before the first possible cancellation point.
+        let mut permit = OperationPermit {
+            locks: Vec::new(),
+            gate: Arc::clone(&self.gate),
+        };
 
         // Deduplicate and strictly sort by ConflictKey Ord (`BTreeMap`).
         let mut ordered: BTreeMap<ConflictKey, LockMode> = BTreeMap::new();
@@ -142,37 +148,36 @@ impl OperationCoordinator {
                 .or_insert(*mode);
         }
 
-        let mut held = Vec::with_capacity(ordered.len());
+        permit.locks.reserve(ordered.len());
         for (key, mode) in ordered {
             let rw = self.lock_for(key).await;
             let guard = match mode {
                 LockMode::Read => HeldLock::Read(rw.read_owned().await),
                 LockMode::Write => HeldLock::Write(rw.write_owned().await),
             };
-            held.push(guard);
+            permit.locks.push(guard);
         }
 
-        Ok(OperationPermit {
-            _locks: held,
-            in_flight: Arc::clone(&self.in_flight),
-            drain_notify: Arc::clone(&self.drain_notify),
-        })
+        Ok(permit)
     }
 
     /// Transition to `Draining` (blocking all new admissions) and wait until
     /// every active `OperationPermit` has been dropped (`CloseOnlyWhenEmpty`).
     pub async fn drain_and_stop(&self) {
-        self.state
-            .store(LifecycleState::Draining as u8, Ordering::Release);
         loop {
-            let notified = self.drain_notify.notified();
-            if self.in_flight.load(Ordering::Acquire) == 0 {
-                break;
+            // Register before checking the count so the last drop cannot
+            // notify between our check and the creation of this future.
+            let notified = self.gate.drained.notified();
+            {
+                let mut state = self.gate.lock();
+                if state.in_flight == 0 {
+                    state.lifecycle = LifecycleState::Stopped;
+                    return;
+                }
+                state.lifecycle = LifecycleState::Draining;
             }
             notified.await;
         }
-        self.state
-            .store(LifecycleState::Stopped as u8, Ordering::Release);
     }
 
     async fn lock_for(&self, key: ConflictKey) -> Arc<RwLock<()>> {
@@ -205,11 +210,13 @@ pub fn conflict_requirements(operation: Operation, pot_id: &str) -> Vec<(Conflic
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     #[tokio::test]
     async fn concurrent_reads_run_in_parallel_while_writes_exclude() {
-        let coord = Arc::new(OperationCoordinator::new(LifecycleState::Ready));
+        let coord = OperationCoordinator::new(LifecycleState::Ready);
         let key = ConflictKey::Context("pot-1".into());
 
         // Two reads acquire simultaneously without blocking.
@@ -223,49 +230,125 @@ mod tests {
             .unwrap();
         assert_eq!(coord.in_flight_count(), 2);
 
-        // Writer blocks until both reads drop.
-        let coord_w = Arc::clone(&coord);
-        let key_w = key.clone();
-        let writer = tokio::spawn(async move {
-            let _pw = coord_w.acquire(&[(key_w, LockMode::Write)]).await.unwrap();
-            true
-        });
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!writer.is_finished());
-
+        // The next reader cannot pass the queued writer.
+        let write = [(key.clone(), LockMode::Write)];
+        let read = [(key, LockMode::Read)];
+        let mut writer = Box::pin(coord.acquire(&write));
+        let mut reader = Box::pin(coord.acquire(&read));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        assert!(reader.as_mut().poll(&mut cx).is_pending());
         drop(p1);
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
         drop(p2);
-        assert!(writer.await.unwrap());
+        let held = writer.await.unwrap();
+        assert!(reader.as_mut().poll(&mut cx).is_pending());
+        drop(held);
+        drop(reader.await.unwrap());
         assert_eq!(coord.in_flight_count(), 0);
     }
 
     #[tokio::test]
-    async fn drain_blocks_new_entries_and_waits_for_in_flight() {
-        let coord = Arc::new(OperationCoordinator::new(LifecycleState::Ready));
-        let key = ConflictKey::Context("pot-1".into());
+    async fn cancelling_during_lock_lookup_wakes_every_drain() {
+        let coord = OperationCoordinator::new(LifecycleState::Ready);
+        let _map = coord.locks.lock().await;
+        let keys = [(ConflictKey::Context("pot".into()), LockMode::Write)];
+        let mut pending = Box::pin(coord.acquire(&keys));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        let mut drains = [
+            Box::pin(coord.drain_and_stop()),
+            Box::pin(coord.drain_and_stop()),
+        ];
+        for drain in &mut drains {
+            assert!(drain.as_mut().poll(&mut cx).is_pending());
+        }
+        drop(pending);
+        for drain in &mut drains {
+            assert!(drain.as_mut().poll(&mut cx).is_ready());
+        }
+        assert_eq!(coord.in_flight_count(), 0);
+        assert_eq!(coord.lifecycle_state(), LifecycleState::Stopped);
+    }
 
-        let permit = coord
-            .acquire(&[(key.clone(), LockMode::Read)])
+    #[tokio::test]
+    async fn abandoning_a_queued_acquisition_releases_its_locks_and_its_count() {
+        for partial in [false, true] {
+            let coord = OperationCoordinator::new(LifecycleState::Ready);
+            let context = ConflictKey::Context("pot".into());
+            let resource = ConflictKey::Resource("snapshot".into());
+            let blocked = if partial { &resource } else { &context };
+            let holder = coord
+                .acquire(&[(blocked.clone(), LockMode::Write)])
+                .await
+                .unwrap();
+            // Inverted input order and duplicate modes: the context must be
+            // held exclusively before the acquisition waits on the resource.
+            let keys = [
+                (resource, LockMode::Write),
+                (context.clone(), LockMode::Write),
+                (context.clone(), LockMode::Read),
+            ];
+            let mut pending = Box::pin(coord.acquire(&keys));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(coord.in_flight_count(), 2);
+            let first = coord.lock_for(context).await;
+            assert!(first.try_read().is_err());
+
+            let mut drain = Box::pin(coord.drain_and_stop());
+            assert!(drain.as_mut().poll(&mut cx).is_pending());
+            drop(holder);
+            assert!(drain.as_mut().poll(&mut cx).is_pending());
+            // Cancel even after the blocked lock woke its waiter.
+            drop(pending);
+            assert!(first.try_write().is_ok());
+            tokio::time::timeout(Duration::from_secs(1), drain)
+                .await
+                .expect("the cancelled acquisition must not hold the drain open");
+            assert_eq!(coord.in_flight_count(), 0);
+            assert_eq!(coord.lifecycle_state(), LifecycleState::Stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_blocks_new_entries_and_waits_for_in_flight() {
+        let coord = OperationCoordinator::new(LifecycleState::Starting);
+        let keys = [(ConflictKey::Context("pot-1".into()), LockMode::Write)];
+        assert_eq!(
+            coord.acquire(&keys).await.err(),
+            Some(CoordinatorError::NotReady(LifecycleState::Starting))
+        );
+        coord.set_ready();
+        let permit = coord.acquire(&keys).await.unwrap();
+        let mut queued = Box::pin(coord.acquire(&keys));
+        let mut drain = Box::pin(coord.drain_and_stop());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
+
+        // A late startup signal cannot reopen admission.
+        coord.set_ready();
+        assert_eq!(coord.lifecycle_state(), LifecycleState::Draining);
+        assert_eq!(
+            coord.acquire(&[]).await.err(),
+            Some(CoordinatorError::Draining)
+        );
+
+        // The waiter was admitted before the drain and can still finish.
+        drop(permit);
+        let last = queued.await.unwrap();
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
+        drop(last);
+        tokio::time::timeout(Duration::from_secs(1), drain)
             .await
             .unwrap();
-        let coord_d = Arc::clone(&coord);
-        let drain_task = tokio::spawn(async move {
-            coord_d.drain_and_stop().await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(coord.lifecycle_state(), LifecycleState::Draining);
-        assert!(!drain_task.is_finished());
-
-        // New entry is immediately rejected with Draining.
-        let err = coord.acquire(&[(key, LockMode::Read)]).await.err();
-        assert_eq!(err, Some(CoordinatorError::Draining));
-
-        // Dropping the last permit lets drain complete cleanly.
-        drop(permit);
-        drain_task.await.unwrap();
+        coord.set_ready();
         assert_eq!(coord.lifecycle_state(), LifecycleState::Stopped);
+        assert_eq!(
+            coord.acquire(&keys).await.err(),
+            Some(CoordinatorError::NotReady(LifecycleState::Stopped))
+        );
     }
 
     #[tokio::test]

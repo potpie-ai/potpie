@@ -221,35 +221,49 @@ impl Plans<'_> {
 
         let key = request.idempotency_key.as_deref();
         let fingerprint = Fingerprint(request_fingerprint(request));
-        // Looked up before the claims are settled: they can say already what
-        // the first attempt wrote.
-        if let Some(key) = key {
-            let owner = self.plans.owner_of(self.pot_id, key);
-            match owner.map_err(store_to_proto)? {
-                Some(owner) if owner.request_fingerprint != fingerprint => {
-                    return Ok(Err(key_reused(key)));
-                }
-                Some(owner) if !owner.status.has_failed() => {
-                    let change = self.change(&owner)?;
-                    let owner = self.unless_undone(owner, &change)?;
-                    if !owner.status.has_failed() {
-                        return self.known(owner, issues);
-                    }
-                }
-                _ => {}
+        // A successful draft checks the key again atomically in PlanStore::add.
+        // Before refusing a draft, check it again too: a concurrent owner may
+        // have moved the revision or closed the very claim we meant to close.
+        let lookup = |issues: &[Issue]| {
+            let Some(key) = key else { return Ok(None) };
+            let owner = self
+                .plans
+                .owner_of(self.pot_id, key)
+                .map_err(store_to_proto)?;
+            let Some(owner) = owner else { return Ok(None) };
+            if owner.request_fingerprint != fingerprint {
+                return Ok(Some(Err(key_reused(key))));
             }
+            if owner.status.has_failed() {
+                return Ok(None);
+            }
+            let warnings = issues
+                .iter()
+                .filter(|one| !one.is_error())
+                .cloned()
+                .collect();
+            let mut planned = match self.known(owner, warnings)? {
+                Ok(planned) => planned,
+                Err(refusal) => return Ok(Some(Err(refusal))),
+            };
+            planned.plan = self.unless_undone(planned.plan, &planned.change)?;
+            Ok((!planned.plan.status.has_failed()).then_some(Ok(planned)))
+        };
+        if let Some(answer) = lookup(&issues)? {
+            return Ok(answer);
         }
+        let refuse = |refusal: Refusal| Ok(lookup(&refusal.issues)?.unwrap_or(Err(refusal)));
 
         let revision = self.revision()?;
         let expected = request.expected_subgraph_versions.get("_global");
         if let Some(&expected) = expected.filter(|&&expected| expected != revision) {
-            return Ok(Err(Refusal {
+            return refuse(Refusal {
                 status: PlanStatus::Conflict.as_str(),
                 risk,
                 issues,
                 detail: moved(expected, revision),
                 next_action: REPLAN,
-            }));
+            });
         }
         let mut change = match lower_semantic_request(request, now) {
             Ok(change) => change,
@@ -282,14 +296,14 @@ impl Plans<'_> {
                 };
                 let code = "claim_lifecycle_conflict";
                 issues.push(Issue::error(code, message, None));
-                return Ok(Err(Refusal::invalid(issues, risk)));
+                return refuse(Refusal::invalid(issues, risk));
             }
             Err(error) => return Err(store_to_proto(error)),
         }
         // What `settle` ends belongs to the document that the write is about.
         let sees_ends = ask.settle.is_some() || self.sees_ends(&change)?;
         if !sees_ends {
-            return Ok(Err(hidden_end(risk)));
+            return refuse(hidden_end(risk));
         }
         self.mark_origin(&mut change).map_err(store_to_proto)?;
         for (one, is_named) in change.invalidations.iter().zip(named) {
@@ -303,7 +317,7 @@ impl Plans<'_> {
                     );
                     let code = "ambiguous_correction_target";
                     issues.push(Issue::error(code, message, None));
-                    return Ok(Err(Refusal::invalid(issues, risk)));
+                    return refuse(Refusal::invalid(issues, risk));
                 }
             }
         }
@@ -417,6 +431,16 @@ impl Plans<'_> {
         plan: PlanRecord,
         warnings: Vec<Issue>,
     ) -> Result<Result<Planned, Refusal>, BoundaryError> {
+        // Neither a lookup nor the winner of PlanStore::add can bypass the
+        // caller's grants by supplying the key instead of the ID (PLN-9).
+        if !self.seen.sees_origin(&plan) {
+            let message = "this caller cannot use the requested idempotency key";
+            return Ok(Err(Refusal::one(
+                SCOPE_RESTRICTED,
+                message.into(),
+                plan.risk,
+            )));
+        }
         let change = self.change(&plan)?;
         if !self.sees_ends(&change)? {
             return Ok(Err(hidden_end(plan.risk)));

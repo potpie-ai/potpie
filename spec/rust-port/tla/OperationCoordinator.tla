@@ -1,212 +1,188 @@
 ------------------------- MODULE OperationCoordinator -------------------------
-(***************************************************************************)
-(* Phase 0 Rust-port specification for potpie-engine OperationCoordinator *)
-(* and graceful daemon shutdown drain.                                     *)
-(*                                                                         *)
-(* Operations acquire read/write locks on one or two ConflictKeys in strict*)
-(* total order:                                                            *)
-(*   Key 1 = Context(pot)                                                  *)
-(*   Key 2 = Resource(export/index)                                        *)
-(*   Key 3 = Daemon(lifecycle)                                             *)
-(*                                                                         *)
-(* Models FIFO-fair RwLocks (matching tokio::sync::RwLock in Rust, which   *)
-(* prevents both writer starvation and reader starvation), multi-key       *)
-(* ordered acquisition (preventing deadlock), and shutdown drain (blocking *)
-(* new entries and closing only when active = 0).                          *)
-(***************************************************************************)
+\* crates/potpie-engine/src/coordinator.rs. Start with a ready coordinator.
+\* StartOp, BeginShutdown and ReturnPermit each run under the same gate.
+\* A worker may lose its acquire future at any await, including lock_for.
+\* This is not the caller dropping ScopedPot::call: the spawned turn in
+\* engine.rs still owns that acquisition and runs to completion.
 
 EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS
-  Workers,        \* e.g. {"w1", "w2", "w3"}
-  EnforceOrder    \* FALSE allows inverted lock acquisition to prove deadlock check
+  Workers,
+  EnforceOrder,    \* FALSE: a two-key writer takes the resource first
+  ReturnOnCancel   \* FALSE: only completed acquisitions return the count
 
-\* Conflict keys ordered 1 < 2:
-\*   1 = Context(pot)
-\*   2 = Resource(snapshot_or_index)
+\* Two ConflictKeys after deduplication, Context < Resource. The first
+\* three kinds come from conflict_requirements; acquire also accepts a
+\* caller-supplied pair of writes. The second lock is always exclusive.
 Keys == {1, 2}
-
-\* Operation kinds matching SafetyClass in potpie/runtime/operations.py:
-\*   "read"        : Shared(1)
-\*   "write"       : Exclusive(1)
-\*   "res_export"  : Shared(1) then Exclusive(2)
-\*   "res_mutate"  : Exclusive(1) then Exclusive(2)
 OpKinds == {"read", "write", "res_export", "res_mutate"}
+Pair(kind) == kind \in {"res_export", "res_mutate"}
+First(kind) == IF ~EnforceOrder /\ kind = "res_mutate" THEN 2 ELSE 1
+Second(kind) == IF First(kind) = 1 THEN 2 ELSE 1
 
-VARIABLES
-  readers,        \* [Keys -> SUBSET Workers]
-  writer,         \* [Keys -> Workers \cup {"none"}]
-  queue,          \* [Keys -> Seq(Workers)] FIFO fairness queue per lock
-  op,             \* [Workers -> OpKinds \cup {"none"}]
-  stage,          \* [Workers -> {"idle", "want1", "want2", "running", "rel2", "rel1"}]
-  shuttingDown,   \* BOOLEAN
-  closed          \* BOOLEAN
-
-vars == <<readers, writer, queue, op, stage, shuttingDown, closed>>
-
-ActiveWorkers == {w \in Workers : stage[w] # "idle"}
+VARIABLES readers, writers, queue, op, stage, inFlight, lifecycle
+vars == <<readers, writers, queue, op, stage, inFlight, lifecycle>>
+locks == <<readers, writers>>
+gate == <<inFlight, lifecycle>>
 
 Init ==
   /\ readers = [k \in Keys |-> {}]
-  /\ writer = [k \in Keys |-> "none"]
+  /\ writers = [k \in Keys |-> {}]
   /\ queue = [k \in Keys |-> <<>>]
   /\ op = [w \in Workers |-> "none"]
   /\ stage = [w \in Workers |-> "idle"]
-  /\ shuttingDown = FALSE
-  /\ closed = FALSE
+  /\ inFlight = 0
+  /\ lifecycle = "ready"
 
-FirstKey(kind) ==
-  IF ~EnforceOrder /\ kind = "res_mutate" THEN 2 ELSE 1
+Held(w) == {k \in Keys : w \in readers[k] \cup writers[k]}
+Active == {w \in Workers : stage[w] \notin {"idle", "gone"}}
+NextKey(w) == IF stage[w] \in {"lookup1", "want1"} THEN First(op[w]) ELSE Second(op[w])
+Goto(w, s) == stage' = [stage EXCEPT ![w] = s]
 
-SecondKey(kind) ==
-  IF kind \in {"res_export", "res_mutate"}
-  THEN (IF ~EnforceOrder /\ kind = "res_mutate" THEN 1 ELSE 2)
-  ELSE 0
-
-FirstMode(kind) ==
-  IF kind \in {"read", "res_export"} THEN "read" ELSE "write"
-
-\* Admit a new operation only while daemon is not shutting down, enqueueing
-\* the worker at the tail of its first lock's FIFO queue.
+\* Admission counts even an acquisition that hasn't queued yet.
 StartOp(w, kind) ==
-  /\ ~shuttingDown
-  /\ ~closed
+  /\ lifecycle = "ready"
   /\ stage[w] = "idle"
+  /\ inFlight' = inFlight + 1
   /\ op' = [op EXCEPT ![w] = kind]
-  /\ stage' = [stage EXCEPT ![w] = "want1"]
-  /\ LET k == FirstKey(kind) IN
-     queue' = [queue EXCEPT ![k] = Append(@, w)]
-  /\ UNCHANGED <<readers, writer, shuttingDown, closed>>
+  /\ Goto(w, "lookup1")
+  /\ UNCHANGED <<locks, queue, lifecycle>>
 
-\* Only the head of the FIFO queue can acquire the lock next (matching
-\* tokio::sync::RwLock fairness).
-AcquireFirst(w) ==
-  /\ stage[w] = "want1"
-  /\ LET k == FirstKey(op[w])
-         m == FirstMode(op[w])
-         k2 == SecondKey(op[w])
-         nextStage == IF k2 = 0 THEN "running" ELSE "want2"
-     IN
-     /\ Len(queue[k]) > 0
-     /\ Head(queue[k]) = w
-     /\ IF m = "read"
-        THEN /\ writer[k] = "none"
-             /\ readers' = [readers EXCEPT ![k] = @ \cup {w}]
-             /\ stage' = [stage EXCEPT ![w] = nextStage]
-             /\ queue' = IF nextStage = "want2"
-                         THEN [queue EXCEPT ![k] = Tail(@), ![k2] = Append(@, w)]
-                         ELSE [queue EXCEPT ![k] = Tail(@)]
-             /\ UNCHANGED <<writer, op, shuttingDown, closed>>
-        ELSE /\ writer[k] = "none"
-             /\ readers[k] = {}
-             /\ writer' = [writer EXCEPT ![k] = w]
-             /\ stage' = [stage EXCEPT ![w] = nextStage]
-             /\ queue' = IF nextStage = "want2"
-                         THEN [queue EXCEPT ![k] = Tail(@), ![k2] = Append(@, w)]
-                         ELSE [queue EXCEPT ![k] = Tail(@)]
-             /\ UNCHANGED <<readers, op, shuttingDown, closed>>
+\* The map mutex is never held over a lock wait. A lookup may delay
+\* arrival at either FIFO, so admission order need not be queue order.
+Enqueue(w) ==
+  /\ stage[w] \in {"lookup1", "lookup2"}
+  /\ queue' = [queue EXCEPT ![NextKey(w)] = Append(@, w)]
+  /\ Goto(w, IF stage[w] = "lookup1" THEN "want1" ELSE "want2")
+  /\ UNCHANGED <<locks, op, gate>>
 
-AcquireSecond(w) ==
-  /\ stage[w] = "want2"
-  /\ LET k == SecondKey(op[w]) IN
-     /\ Len(queue[k]) > 0
-     /\ Head(queue[k]) = w
-     /\ writer[k] = "none"
-     /\ readers[k] = {}
-     /\ writer' = [writer EXCEPT ![k] = w]
-     /\ queue' = [queue EXCEPT ![k] = Tail(@)]
-     /\ stage' = [stage EXCEPT ![w] = "running"]
-     /\ UNCHANGED <<readers, op, shuttingDown, closed>>
+Acquire(w) ==
+  /\ stage[w] \in {"want1", "want2"}
+  /\ LET k == NextKey(w)
+         first == stage[w] = "want1"
+     IN /\ queue[k] # <<>>
+        /\ Head(queue[k]) = w
+        /\ writers[k] = {}
+        /\ IF first /\ op[w] \in {"read", "res_export"}
+           THEN /\ readers' = [readers EXCEPT ![k] = @ \cup {w}]
+                /\ UNCHANGED writers
+           ELSE /\ readers[k] = {}
+                /\ writers' = [writers EXCEPT ![k] = @ \cup {w}]
+                /\ UNCHANGED readers
+        /\ queue' = [queue EXCEPT ![k] = Tail(@)]
+        /\ Goto(w, IF first /\ Pair(op[w]) THEN "lookup2" ELSE "running")
+  /\ UNCHANGED <<op, gate>>
+
+\* Dropping a pending Tokio lock future unlinks just that waiter. Its
+\* permit still owns any earlier lock until the guard itself drops.
+Abandon(w) ==
+  /\ stage[w] \in {"lookup1", "lookup2", "want1", "want2"}
+  /\ queue' = [queue EXCEPT ![NextKey(w)] = SelectSeq(@, LAMBDA v : v # w)]
+  /\ Goto(w, "abandoned")
+  /\ op' = [op EXCEPT ![w] = "none"]
+  /\ UNCHANGED <<locks, gate>>
 
 FinishWork(w) ==
   /\ stage[w] = "running"
-  /\ stage' = [stage EXCEPT ![w] = IF SecondKey(op[w]) = 0 THEN "rel1" ELSE "rel2"]
-  /\ UNCHANGED <<readers, writer, queue, op, shuttingDown, closed>>
+  /\ Goto(w, "dropping")
+  /\ op' = [op EXCEPT ![w] = "none"]
+  /\ UNCHANGED <<locks, queue, gate>>
 
-ReleaseSecond(w) ==
-  /\ stage[w] = "rel2"
-  /\ LET k == SecondKey(op[w]) IN
-     /\ writer' = [writer EXCEPT ![k] = "none"]
-     /\ stage' = [stage EXCEPT ![w] = "rel1"]
-     /\ UNCHANGED <<readers, queue, op, shuttingDown, closed>>
+\* OperationPermit::drop clears the Vec before returning the count. Do
+\* not assume the guards release together or in any particular order.
+Release(w) ==
+  /\ stage[w] \in {"dropping", "abandoned"}
+  /\ \E k \in Held(w):
+       /\ readers' = [readers EXCEPT ![k] = @ \ {w}]
+       /\ writers' = [writers EXCEPT ![k] = @ \ {w}]
+  /\ UNCHANGED <<queue, stage, op, gate>>
 
-ReleaseFirst(w) ==
-  /\ stage[w] = "rel1"
-  /\ LET k == FirstKey(op[w])
-         m == FirstMode(op[w])
-     IN
-     /\ IF m = "read"
-        THEN /\ readers' = [readers EXCEPT ![k] = @ \ {w}]
-             /\ UNCHANGED writer
-        ELSE /\ writer' = [writer EXCEPT ![k] = "none"]
-             /\ UNCHANGED readers
-     /\ stage' = [stage EXCEPT ![w] = "idle"]
-     /\ op' = [op EXCEPT ![w] = "none"]
-     /\ UNCHANGED <<queue, shuttingDown, closed>>
+ReturnPermit(w) ==
+  /\ stage[w] \in {"dropping", "abandoned"}
+  /\ Held(w) = {}
+  /\ IF stage[w] = "abandoned" /\ ~ReturnOnCancel
+     THEN /\ Goto(w, "gone")  \* bound the broken version to one leak per worker
+          /\ UNCHANGED inFlight
+     ELSE /\ Goto(w, "idle")
+          /\ inFlight' = inFlight - 1
+  /\ UNCHANGED <<locks, queue, op, lifecycle>>
 
 BeginShutdown ==
-  /\ ~shuttingDown
-  /\ shuttingDown' = TRUE
-  /\ UNCHANGED <<readers, writer, queue, op, stage, closed>>
+  /\ lifecycle = "ready"
+  /\ lifecycle' = IF inFlight = 0 THEN "stopped" ELSE "draining"
+  /\ UNCHANGED <<locks, queue, op, stage, inFlight>>
 
+\* The drain creates its Notified future before checking the count. Assume
+\* notify_waiters wakes it on the last drop; no Tokio internals modeled.
 CloseStores ==
-  /\ shuttingDown
-  /\ ~closed
-  /\ ActiveWorkers = {}
-  /\ closed' = TRUE
-  /\ UNCHANGED <<readers, writer, queue, op, stage, shuttingDown>>
+  /\ lifecycle = "draining"
+  /\ inFlight = 0
+  /\ lifecycle' = "stopped"
+  /\ UNCHANGED <<locks, queue, op, stage, inFlight>>
+
+Progress(w) == Enqueue(w) \/ Acquire(w) \/ FinishWork(w) \/ Release(w) \/ ReturnPermit(w)
 
 Next ==
   \/ \E w \in Workers:
        \/ \E kind \in OpKinds: StartOp(w, kind)
-       \/ AcquireFirst(w)
-       \/ AcquireSecond(w)
-       \/ FinishWork(w)
-       \/ ReleaseSecond(w)
-       \/ ReleaseFirst(w)
+       \/ Progress(w)
+       \/ Abandon(w)
   \/ BeginShutdown
   \/ CloseStores
+  \/ lifecycle = "stopped" /\ UNCHANGED vars
 
+\* A continuously enabled worker gets polled, and work eventually ends.
+\* Never require cancellation: that would hide a circular wait.
 FairSpec ==
   /\ Init
   /\ [][Next]_vars
-  /\ \A w \in Workers:
-       /\ WF_vars(AcquireFirst(w))
-       /\ WF_vars(AcquireSecond(w))
-       /\ WF_vars(FinishWork(w))
-       /\ WF_vars(ReleaseSecond(w))
-       /\ WF_vars(ReleaseFirst(w))
+  /\ \A w \in Workers: WF_vars(Progress(w))
   /\ WF_vars(CloseStores)
 
 -----------------------------------------------------------------------------
 TypeOK ==
   /\ readers \in [Keys -> SUBSET Workers]
-  /\ writer \in [Keys -> Workers \cup {"none"}]
-  /\ \A k \in Keys: Len(queue[k]) <= Cardinality(Workers)
+  /\ writers \in [Keys -> SUBSET Workers]
   /\ op \in [Workers -> OpKinds \cup {"none"}]
-  /\ stage \in [Workers -> {"idle", "want1", "want2", "running", "rel2", "rel1"}]
-  /\ shuttingDown \in BOOLEAN
-  /\ closed \in BOOLEAN
+  /\ stage \in [Workers -> {"idle", "lookup1", "want1", "lookup2", "want2",
+                          "running", "abandoned", "dropping", "gone"}]
+  /\ inFlight \in 0..Cardinality(Workers)
+  /\ lifecycle \in {"ready", "draining", "stopped"}
 
-\* Never a writer alongside readers on the same ConflictKey.
+PermitAccounting == inFlight = Cardinality(Active)
+
+QueuesMatchWaiters ==
+  \A k \in Keys:
+    LET waiting == {w \in Workers : stage[w] \in {"want1", "want2"} /\ NextKey(w) = k}
+    IN /\ Len(queue[k]) = Cardinality(waiting)
+       /\ {queue[k][i] : i \in DOMAIN queue[k]} = waiting
+
 MutualExclusion ==
-  \A k \in Keys: writer[k] # "none" => readers[k] = {}
+  \A k \in Keys: writers[k] # {} => (Cardinality(writers[k]) = 1 /\ readers[k] = {})
 
-\* No worker may hold both locks illegally or remain active once stores close.
+\* No duplicate or lower key can follow a key we already hold.
+OrderedAcquisition ==
+  \A w \in Workers: stage[w] \in {"lookup2", "want2"} =>
+    (Held(w) = {First(op[w])} /\ First(op[w]) < NextKey(w))
+
+\* Both workers hold the other's next lock. With two keys both waits
+\* must be for a second, exclusive lock.
+NoCircularWait ==
+  ~\E a, b \in Workers:
+      /\ stage[a] = "want2" /\ stage[b] = "want2"
+      /\ NextKey(a) \in Held(b) /\ NextKey(b) \in Held(a)
+
 CloseOnlyWhenEmpty ==
-  closed => (ActiveWorkers = {} /\ \A k \in Keys: readers[k] = {} /\ writer[k] = "none")
+  lifecycle = "stopped" =>
+    /\ Active = {} /\ inFlight = 0
+    /\ \A k \in Keys: readers[k] = {} /\ writers[k] = {} /\ queue[k] = <<>>
 
-\* Once shutdown starts, no idle worker enters a new operation.
+\* Previously admitted workers may still acquire locks during the drain.
 DrainBlocksNewEntries ==
-  [][shuttingDown => \A w \in Workers: stage[w] = "idle" => stage'[w] = "idle"]_vars
+  [][lifecycle # "ready" => (lifecycle' # "ready" /\ Active' \subseteq Active)]_vars
 
-\* Liveness: every admitted operation eventually completes and returns to idle
-\* (this simultaneously proves deadlock-freedom and writer starvation freedom).
-AllOpsTerminate ==
-  \A w \in Workers: (stage[w] # "idle") ~> (stage[w] = "idle")
-
-\* Liveness: once shutdown begins, stores eventually close cleanly.
-ShutdownCompletes ==
-  shuttingDown ~> closed
+AllOpsTerminate == \A w \in Workers: (w \in Active) ~> (w \notin Active)
+ShutdownCompletes == (lifecycle = "draining") ~> (lifecycle = "stopped")
 
 =============================================================================
