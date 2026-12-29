@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/potpie-parsing",
+    "crates/potpie-integrations",
+    "crates/potpie-core",
+    "crates/potpie-store",
+    "crates/potpie-engine",
+    "crates/potpie-store-local",
+    "crates/potpie-store-postgres",
+    "crates/potpie-store-falkordb",
+    "crates/potpie-cli",
+]
+
+[workspace.package]
+version = "2.2.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[workspace.dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+fs4 = { version = "0.13", default-features = false, features = ["sync"] }
+http = "1"
+http-body-util = "0.1"
+indexmap = { version = "2", features = ["serde"] }
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+roaring = "0.11"
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+proptest = "1"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

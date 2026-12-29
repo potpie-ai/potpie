@@ -1,7 +1,7 @@
 # Contributing to Potpie
 
-This guide covers development of the Potpie CLI, local daemon, and workspace
-packages. Run the commands from the repository root unless a step changes
+This guide covers development of the Potpie CLI, the local daemon, the Python
+SDK, and the Python packages that a managed host still uses. Run the commands from the repository root unless a step changes
 directories.
 
 ## Table of contents
@@ -34,16 +34,13 @@ behavior in an issue before starting a large implementation.
 Install these tools for a full development checkout:
 
 - [Git](https://git-scm.com/).
-- Python 3.12 or 3.13. The root package supports Python 3.12 through 3.14, but
-  the global CLI installation target currently defaults to 3.12 or 3.13.
-- [uv](https://docs.astral.sh/uv/) to manage Python environments and dependencies.
-- Node.js 24 and npm to build and test the graph explorer UI.
-- Stable Rust, Cargo, and system C/C++ build tools to compile the native parsing
-  package.
+- [Rust](https://rustup.rs/) and system C/C++ build tools. `Cargo.toml` names the
+  oldest supported version, and CI uses 1.100.1.
+- [uv](https://docs.astral.sh/uv/) to run the Python tests and `pre-commit`.
+- Node.js 22 or newer and npm to build and test the graph explorer.
+- Java 17 or newer, only to check the TLA+ models.
 
-Docker is optional for local CLI development and root unit tests. Context Engine
-recovery tests use database containers. See
-[database recovery tests](#database-recovery-tests).
+Docker is needed only for the [database tests](#database-tests).
 
 ### Fork and clone the repository
 
@@ -55,65 +52,26 @@ cd potpie
 git remote add upstream https://github.com/potpie-ai/potpie.git
 ```
 
-### Set up your environment
+### Build and run
 
-Install the workspace packages and development dependencies using the same sync
-command as the regression workflow. This includes every optional feature except
-`embeddings-gpu`, which conflicts with the CPU `embeddings` extra.
+Build both programs, and run the CLI from the checkout:
 
 ```bash
-uv sync --frozen --all-packages --all-extras --no-extra embeddings-gpu
-uv run pre-commit install
+uvx pre-commit install
+cargo build -p potpie-cli
+target/debug/potpie --help
 ```
 
-Build the graph explorer assets:
+The CLI starts the `potpie-daemon` that is in its own folder. `potpie-cli` builds both. To
+work with the graph explorer and the embedding model too, build a release:
 
 ```bash
-(
-  cd potpie/daemon/http/ui/frontend
-  npm ci
-  npm run build
-)
-```
-
-Run the CLI from the checkout:
-
-```bash
-uv run potpie --help
-uv run potpie setup
-uv run potpie doctor
+make programs
+target/release/potpie setup
 ```
 
 Local state defaults to `~/.potpie`. Set `CONTEXT_ENGINE_HOME` to use a separate
-directory for development. You do not need a `.env` file or a Potpie account for
-the local CLI. Operations that call external providers need that provider's
-credentials.
-
-Potpie defaults to Ladybug on Windows and on macOS with `x86_64` Python
-(including under Rosetta). It defaults to FalkorDBLite on Linux and on macOS
-with `arm64` Python. Neither backend needs Docker. On Linux, the
-[prebuilt FalkorDBLite wheels](../docs/installation.md#platform-notes)
-require glibc 2.34 or newer.
-
-If you need a different backend, set `CONTEXT_ENGINE_BACKEND=embedded` for
-file-backed storage or configure a FalkorDB server.
-
-### Install the development CLI globally
-
-To use this checkout's `potpie` command outside the repository, use the optional
-Make targets:
-
-```bash
-make cli-install
-make cli-status
-```
-
-`make cli-install` builds the UI, stops an existing detached Potpie daemon, and
-replaces the global `uv` tool installation with an editable install of this
-checkout. It includes all optional features. Use `make cli-install CLI_EXTRAS=`
-for a base installation without those extras. The root package is editable; use
-the checkout environment above when changing workspace packages. Rerun the target
-after dependency or entrypoint changes.
+directory for development. The local CLI needs no account.
 
 ## Development workflow
 
@@ -126,7 +84,7 @@ git switch -c feature/your-feature-name
 Restart a running daemon after changing daemon or runtime code:
 
 ```bash
-uv run potpie daemon restart
+target/debug/potpie daemon restart
 ```
 
 Keep related behavior and its tests in the same change. The main development
@@ -134,89 +92,70 @@ locations are:
 
 | Area | Location |
 | --- | --- |
-| CLI and local daemon | [`potpie/cli/`](../potpie/cli/) and [`potpie/daemon/`](../potpie/daemon/) |
-| Context Engine | [`potpie/context-engine/`](../potpie/context-engine/) |
-| Native parser | [`potpie/parsing/`](../potpie/parsing/) |
-| Graph explorer UI | [`potpie/daemon/http/ui/frontend/`](../potpie/daemon/http/ui/frontend/) |
-| Root Python tests | [`tests/`](../tests/) |
+| CLI, local daemon and local runtime | [`crates/potpie-cli/`](../crates/potpie-cli/) |
+| Engine, rules, protocol, and stores | [`crates/`](../crates/), one crate each, with its boundary at the top of its `lib.rs` |
+| Specifications and models | [`spec/rust-port/`](../spec/rust-port/) |
+| Agent skills | [`crates/potpie-cli/templates/`](../crates/potpie-cli/templates/) |
+| Native parser | [`crates/potpie-parsing/`](../crates/potpie-parsing/), and its Python module in [`potpie/parsing/`](../potpie/parsing/) |
+| Graph explorer | [`ui/`](../ui/) |
+| Python SDK | [`sdk/python/`](../sdk/python/) |
+| Python that a managed host imports | [`potpie/runtime/`](../potpie/runtime/) and [`potpie/context-engine/`](../potpie/context-engine/) |
+
+Do not add features to the Python runtime and engine. They stay only until the
+managed host runs the native engine.
 
 Run the relevant tests below, then run the repository checks:
 
 ```bash
-uv run pre-commit run --all-files --show-diff-on-failure
+uvx pre-commit run --all-files --show-diff-on-failure
 ```
 
 The hooks run Ruff linting and formatting, validate the lockfile and configuration
-files, and check workflows. Rust changes also trigger `cargo fmt`. If a hook edits
-a file, review the edit and rerun the checks.
+files, and check workflows. For Rust, also run `cargo fmt --all` and
+`cargo clippy --workspace --all-targets`. If a hook edits a file, review the edit
+and rerun the checks.
 
 Update the lockfile when changing dependency manifests.
 
 ## Testing
 
-Tests have two owners: the root product and the context engine. The root suite
-includes CLI, authentication, daemon, UI, documentation, parsing, and
-integration-package checks. The engine suite owns graph semantics, ingestion,
-retrieval, persistence, and recovery.
+Start with the native programs and the SDK:
 
 ```bash
-make test-root
-make test-context-engine
+make test
 ```
 
-Each Python package runs in a separate process so its `tests` package cannot
-shadow another suite. Parsing also runs its Rust tests; docs and UI use their
-Node test runners. Focused package commands remain available:
+Then run the suites that your change can affect:
 
 ```bash
-make test-product TEST_CHECKS=python
-make test-parsing
-make test-integrations
-make test-context-engine TEST_TIER=graph
-make test-context-engine TEST_TIER=restart
+make check-specs          # TLA+ models, after a change to spec/ or a protocol
+make test-python          # Python contracts, the parser, and the hosted ledger
+make test-context-engine  # the Python engine
 ```
 
-Use shared fixtures for stable interfaces and named parameter rows for input,
-provider, platform, or backend variations. Keep recovery scenarios explicit when
-they require ordered actions and intermediate assertions. Source-layout and
-packaging assertions use the `source_contract` marker; runtime behavior belongs
-in tests that can run against installed distributions.
+A rule in `spec/rust-port/core-invariants.md` has a name, such as `SCP-5`. If you
+change what a rule says, change the rule, its proof or model, and its test
+together. The Kani proofs run in CI. To run them yourself, install
+[Kani](https://model-checking.github.io/kani/) and run
+`cargo kani -p potpie-core`.
 
-CI builds all four product distributions before test jobs begin: product,
-engine, integrations, and native parsing wheels and source archives, plus the
-repaired Linux ARM64 FalkorDB Lite wheel. A manifest records the commit, package
-version, wheel tags, and checksum. Smoke jobs install those exact artifacts in
-clean environments outside the checkout. Root and engine wheels are installed
-together when testing the product, and the engine is also installed independently.
+CI also builds the programs for each platform, installs them on a machine without
+Python, and upgrades the home of each released Python version with
+`scripts/test_upgrades.py`.
 
-Deeper suites run on selected targets, with separate graph-acceptance and serial
-restart profiles. Required native acceptance cases fail if skipped. Source
-contracts run separately from installed runtime tests so source imports cannot
-mask missing files or dependency errors in a wheel.
+### Database tests
 
-Live authentication tests are opt-in and need `RUN_CLI_AUTH_E2E=1` plus the
-provider credentials described in their test files. Backend and recovery tests
-need the isolated services configured in the [regression workflow](workflows/test.yml).
-
-### Database recovery tests
-
-Context Engine recovery tests kill and restart disposable FalkorDB
-containers. Install Docker and start its daemon before running these tests:
-
-```bash
-docker info
-```
-
-The [regression workflow](workflows/test.yml) creates the containers and passes
-their names and endpoints to the tests. Follow that workflow for the service
-configuration and environment variables. The [journal crash tests](../potpie/context-engine/tests/conformance/durability/test_journal_crash.py)
-exercise the crash-recovery path.
+Tests of the Python engine and of the hosted ledger use FalkorDB, PostgreSQL,
+Qdrant, and an SQS emulator, and are skipped without them. The
+[test workflow](workflows/test.yml) shows the containers and the environment
+variables. Some of these tests stop and restart their container, so never point
+them at one that you need.
 
 ### Graph explorer UI
 
 ```bash
 (
-  cd potpie/daemon/http/ui/frontend
+  cd ui
   npm ci
   npm test
   npm run build
