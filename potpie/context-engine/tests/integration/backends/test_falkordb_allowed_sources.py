@@ -1,5 +1,6 @@
 """FalkorDB shows only knowledge from allowed sources, inside its own queries."""
 
+import json
 import os
 import uuid
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ from potpie_context_engine.core.ports.claim_query import (
 from potpie_context_engine.core.repository_visibility import (
     NoteAuthor,
     is_hidden,
+    noting_sources,
     provenance_of,
 )
 from potpie_context_engine.core.runtime import build_graph_runtime_with_sources
@@ -458,6 +460,57 @@ def test_falkordb_shows_a_notes_values_on_a_shared_entity_only_to_its_author(gra
     write(None, name="the name", description="the words")
     write("alice", name="her name")
     assert shown("alice") == shown("bob") == ("the name", "the words", "the words")
+
+
+def test_a_path_names_the_source_of_each_step(graph):
+    """Two entities of one source may be linked by another alone, so an answer
+    made from the path rests on both."""
+    backend = FalkorDBGraphBackend(
+        Settings(), graph_provider=lambda _pot: graph, embedder=_Embedder()
+    )
+    ensure_pot_indexes(
+        graph, vector_dimensions=_Embedder.dimensions, vector_min_facts=0
+    )
+    host: dict = {"ids": None, "opened": None}
+    runtime = build_graph_runtime_with_sources(
+        backend,
+        InMemoryGraphPlanStore(),
+        InMemoryGraphInboxStore(),
+        source_id=lambda pot_id: 2,
+        allowed_source_ids=lambda pot_id: host["ids"],
+        opened=lambda pot_id: host["opened"],
+    )
+    operation = {
+        "op": "link_entities",
+        "subgraph": "infra_topology",
+        "subject": {"key": "service:a", "type": "Service"},
+        "predicate": "DEPENDS_ON",
+        "object": {"key": "service:b", "type": "Service"},
+        "truth": "source_observation",
+        "evidence": [{"source_ref": "repo:manifest"}],
+        "description": "since the outage",
+    }
+    proposal = runtime.propose({"operations": [operation]}, pot_id=POT)
+    assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok, proposal
+    graph.query("MATCH (e:Entity) SET e.prov_sources = [1]")
+
+    def path():
+        return runtime.backend.inspection.path(
+            pot_id=POT, from_key="service:b", to_key="service:a"
+        )
+
+    host["ids"] = [1, 2]
+    with noting_sources() as shown_by:
+        (edge,) = path().edges
+        assert shown_by(json.dumps([edge.from_key, edge.to_key])) == [1, 2]
+    around = runtime.backend.inspection.neighborhood(pot_id=POT, entity_key="service:a")
+    assert (edge,) == around.edges
+    host["ids"] = [1]
+    assert path().edges == ()
+    # Opened by its source, the step still tells only that it is there.
+    host["opened"] = [(2, "github.com/acme/b", ["DEPENDS_ON"])]
+    (edge,) = path().edges
+    assert edge.properties["opened"] is True and "outage" not in repr(edge)
 
 
 def test_an_opened_predicate_passes_the_in_query_rule_only_on_claim_edges(graph):
