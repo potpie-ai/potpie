@@ -237,17 +237,7 @@ impl Plans<'_> {
             if owner.status.has_failed() {
                 return Ok(None);
             }
-            let warnings = issues
-                .iter()
-                .filter(|one| !one.is_error())
-                .cloned()
-                .collect();
-            let mut planned = match self.known(owner, warnings)? {
-                Ok(planned) => planned,
-                Err(refusal) => return Ok(Some(Err(refusal))),
-            };
-            planned.plan = self.unless_undone(planned.plan, &planned.change)?;
-            Ok((!planned.plan.status.has_failed()).then_some(Ok(planned)))
+            self.known(owner, issues)
         };
         if let Some(answer) = lookup(&issues)? {
             return Ok(answer);
@@ -363,21 +353,29 @@ impl Plans<'_> {
             expires_at: UtcMicros(now.0 + life * 1_000_000),
             updated_at: now,
         };
-        match self.plans.add(&plan, &change) {
-            Ok(None) => Ok(Ok(Planned {
-                plan,
-                change,
-                warnings: issues,
-                is_known: false,
-            })),
-            Ok(Some(owner)) => self.known(owner, issues),
-            Err(StoreError::IdempotencyConflict { key }) => Ok(Err(key_reused(&key))),
-            Err(StoreError::Validation(message)) => {
-                let code = "invalid_mutation_payload";
-                Ok(Err(Refusal::one(code, message, risk)))
+        loop {
+            match self.plans.add(&plan, &change) {
+                Ok(None) => break,
+                Ok(Some(owner)) => {
+                    if let Some(answer) = self.known(owner, &issues)? {
+                        return Ok(answer);
+                    }
+                    // We retired a concurrent owner. Reserve the key again.
+                }
+                Err(StoreError::IdempotencyConflict { key }) => return Ok(Err(key_reused(&key))),
+                Err(StoreError::Validation(message)) => {
+                    let code = "invalid_mutation_payload";
+                    return Ok(Err(Refusal::one(code, message, risk)));
+                }
+                Err(error) => return Err(store_to_proto(error)),
             }
-            Err(error) => Err(store_to_proto(error)),
         }
+        Ok(Ok(Planned {
+            plan,
+            change,
+            warnings: issues,
+            is_known: false,
+        }))
     }
 
     /// Says on each record that the change writes where it comes from.
@@ -425,32 +423,43 @@ impl Plans<'_> {
         self.seen.sees_ends(change).map_err(store_to_proto)
     }
 
-    /// The plan that an earlier request with the same key and content made.
+    /// The plan that an earlier request with the same key and content made,
+    /// or `None` if a reset or restore freed its key.
     fn known(
         &self,
         plan: PlanRecord,
-        warnings: Vec<Issue>,
-    ) -> Result<Result<Planned, Refusal>, BoundaryError> {
+        issues: &[Issue],
+    ) -> Result<Option<Result<Planned, Refusal>>, BoundaryError> {
         // Neither a lookup nor the winner of PlanStore::add can bypass the
         // caller's grants by supplying the key instead of the ID (PLN-9).
         if !self.seen.sees_origin(&plan) {
             let message = "this caller cannot use the requested idempotency key";
-            return Ok(Err(Refusal::one(
+            return Ok(Some(Err(Refusal::one(
                 SCOPE_RESTRICTED,
                 message.into(),
                 plan.risk,
-            )));
+            ))));
         }
         let change = self.change(&plan)?;
-        if !self.sees_ends(&change)? {
-            return Ok(Err(hidden_end(plan.risk)));
+        // A reset can remove the frozen targets. A new draft checks its own
+        // targets instead of treating a vanished claim as a hidden one.
+        let plan = self.unless_undone(plan, &change)?;
+        if plan.status.has_failed() {
+            return Ok(None);
         }
-        Ok(Ok(Planned {
+        if !self.sees_ends(&change)? {
+            return Ok(Some(Err(hidden_end(plan.risk))));
+        }
+        Ok(Some(Ok(Planned {
             change,
             plan,
-            warnings,
+            warnings: issues
+                .iter()
+                .filter(|one| !one.is_error())
+                .cloned()
+                .collect(),
             is_known: true,
-        }))
+        })))
     }
 
     /// A plan that whoever asks sees (`VIS-6`).

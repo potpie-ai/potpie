@@ -363,6 +363,44 @@ fn a_restricted_writer_cannot_overrule_what_they_cannot_read() {
     assert_eq!(status["counts"]["claims"], 0);
 }
 
+/// PLN-7 and VIS-8: after reset, check the replacement claim, not the vanished one.
+#[test]
+fn a_restricted_retraction_can_retry_after_a_reset() {
+    let engine = engine();
+    let writer = restricted(&engine, 1);
+    let link = link("service:web", "service:cache", &[]);
+    let mut retract = link.clone();
+    retract["op"] = json!("retract_claim");
+    retract["idempotency_key"] = json!("remove-cache");
+    let request = json!({ "mutation": retract, "approved_by": "me" });
+    let retry = || get(&writer, "propose", request.clone());
+    let commit = |plan: &Value| {
+        assert_eq!(plan["ok"], true, "{plan}");
+        let result = get(&writer, "commit", json!({ "plan_id": plan["plan_id"] }));
+        assert_eq!(result["status"], "committed", "{result}");
+    };
+    write(&writer, link.clone());
+    let first = retry();
+    commit(&first);
+
+    let reset = || get(&from(&engine, 1), "reset_context", json!({}));
+    reset();
+    write(&writer, link.clone());
+    let next = retry();
+    commit(&next);
+    assert_ne!(next["plan_id"], first["plan_id"]);
+    assert_eq!(retry()["plan_id"], next["plan_id"]);
+
+    reset();
+    write(&from(&engine, 2), link);
+    let refused = retry();
+    assert_eq!(
+        refused["rejected_operations"][0]["code"], "scope_restricted",
+        "{refused}"
+    );
+    assert_eq!(refused["claim_keys"], json!([]));
+}
+
 /// Follows every cursor, and returns the sequences in the order of the pages.
 fn follow(pot: &ScopedPot, mut request: Value) -> Vec<u64> {
     let mut sequences = Vec::new();

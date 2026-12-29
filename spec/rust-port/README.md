@@ -63,11 +63,11 @@ Kani checks the conditions in each `#[kani::proof]`, including its assumptions a
 | `HomeUpgrade`, `HomeRecovery` | `Attempt::switch`, `finish`, `carry`, `restore` | `runtime::upgrade::tests`, `check-upgrade-crashes.py` |
 | `MapResize` | `PotDb::{read_txn,write_txn,resize_map,force_sync}` | `db::tests`, `two_processes.rs` |
 | `JournalRestore` | `PreviewCheck::admit`, `Delta::undoing`, `apply_restore_preview` | `verify_journal_restore_contract`, `compare_history` |
-| `IdempotencyKeyV2`, `DurablePlan` | `Plans::{prepare,known,commit_change}`, `PlanStore::add`, `compare_and_apply` | `lost_answers.rs`, `verify_plan_store_contract` |
+| `IdempotencyKeyV2`, `DurablePlan` | `Plans::{prepare,known,commit_change}`, `PlanStore::add`, `compare_and_apply` | `lost_answers.rs`, `saved_again.rs`, `visibility.rs`, `verify_plan_store_contract` |
 | `OperationCoordinator` | `acquire`, `OperationPermit::drop`, `drain_and_stop` | `coordinator::tests` |
 | `HostTicket` | `Daemon::{shake_hands,exchange,send}` | `protocol_exchange.rs`, `cli_e2e.rs` |
 | `LedgerFollow` | `Journal::{save,route}`, `Follower::apply` | `ledger.rs`, `test_daemon_ledger_ingestion.py` |
-| `DocumentHalf` | `import_document`, `reset_pot`, `set_resource_guard` | `a_late_retry_of_a_reset_or_an_import_leaves_newer_documents_alone` |
+| `DocumentHalf` | `import_document`, `delete_document`, `import_snapshot` then `publish`, `reset_context` with `reset_pot` then `purge` | `a_late_retry_of_a_reset_or_an_import_leaves_newer_documents_alone` |
 | `ClaimIndex`, `Retrieval` | `embed_claims`, `store_vectors`, `find_similar_claims`, `find_candidates` | `two_processes.rs`, `verify_candidates_contract`, `recall.rs` |
 
 The Rust tests exercise these steps independently. TLC does not read Rust. Recheck the abstraction when a lock, transaction, write, retry or cancellation point moves.
