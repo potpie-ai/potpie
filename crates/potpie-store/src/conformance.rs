@@ -1499,17 +1499,12 @@ where
     }
 }
 
-/// Verify that `InboxStore` stores items whole, filters and orders them, and
-/// changes each one by the rules INB-1 to INB-4.
-pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {
-    use crate::{InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStatus, InboxStep};
-
-    let pot = PotId::from("pot-inbox");
-    let at = |secs| UtcMicros::from_secs(1_700_000_000 + secs);
-    let item = |id: &str, created: i64| InboxItem {
+/// A pending item for store conformance and cross-store history tests.
+pub fn pending_item(pot: &PotId, id: &str, created_at: UtcMicros) -> crate::InboxItem {
+    crate::InboxItem {
         item_id: id.to_owned(),
         pot_id: pot.clone(),
-        status: InboxStatus::Pending,
+        status: crate::InboxStatus::Pending,
         summary: format!("summary of {id}"),
         details: Some("Verify the timeout policy".to_owned()),
         evidence: vec!["github:pr:848".to_owned()],
@@ -1518,7 +1513,7 @@ pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {
         created_by: [("actor".to_owned(), serde_json::json!({"tags": ["x", 1.5]}))]
             .into_iter()
             .collect(),
-        created_at: at(created),
+        created_at,
         claimed_by: None,
         claimed_at: None,
         claim_expires_at: None,
@@ -1527,7 +1522,17 @@ pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {
         linked_plan_id: None,
         linked_mutation_id: None,
         rejection_reason: None,
-    };
+    }
+}
+
+/// Verify that `InboxStore` stores items whole, filters and orders them, and
+/// changes each one by the rules INB-1 to INB-4.
+pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {
+    use crate::{InboxChange, InboxFilter, InboxRefusal, InboxStatus, InboxStep};
+
+    let pot = PotId::from("pot-inbox");
+    let at = |secs| UtcMicros::from_secs(1_700_000_000 + secs);
+    let item = |id: &str, created| pending_item(&pot, id, at(created));
     let change = |id: &str, actor: &str, now: i64, step: InboxStep| {
         let change = InboxChange {
             actor: actor.to_owned(),

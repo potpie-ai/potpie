@@ -92,6 +92,19 @@ fn dot_f32_le_bytes(query_unit: &[f32], raw_le: &[u8]) -> f32 {
     acc as f32
 }
 
+fn stream_scan(size: u64, memory_budget_mb: Option<usize>) -> bool {
+    memory_budget_mb.is_some_and(|budget| size > (budget as u64).saturating_mul(1 << 20))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn only_stream_above_the_mapping_budget() {
+    let bytes: u64 = kani::any();
+    let budget: Option<usize> = kani::any();
+    let needed = bytes.div_ceil(1 << 20);
+    assert!(stream_scan(bytes, budget) == budget.is_some_and(|mb| needed > mb as u64));
+}
+
 fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
@@ -430,8 +443,7 @@ impl PotVectors {
         let dims = query.len();
         let (unit, quantized) = normalize_and_quantize_sq8(query);
         let size = u64::from(self.slots) * dims as u64;
-        let stream = memory_budget_mb.is_some_and(|budget| size > budget as u64 * 1024 * 1024);
-        let mut coarse: Vec<(u32, u32, i32)> = if stream {
+        let mut coarse: Vec<(u32, u32, i32)> = if stream_scan(size, memory_budget_mb) {
             self.scan_chunks(&quantized, &found)?
         } else {
             let map = if let Some(map) = self.map.get() {

@@ -2240,6 +2240,7 @@ impl InboxStore for LmdbStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use potpie_core::journal::RestoreMode;
     use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
     use potpie_store::memory::MemoryGraphStore;
     use potpie_store::HashEmbedder;
@@ -2251,6 +2252,29 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn adopt_outgrows_the_eighth_map_and_survives_reopen() {
+        let (dir, store) = temp_store();
+        let id = PotId::from("large");
+        let db = store.pool.get_or_open(&id).unwrap();
+        // Scale down the starting map, not the number of real MapFull retries.
+        // SAFETY: this test alone owns the store and no transaction is open.
+        unsafe { db.env.resize(64 * 1024) }.unwrap();
+        let eighth = db.env.info().map_size << 7;
+        drop(db);
+        let pot = adopt::WholePot {
+            revision: Revision(42),
+            legacy: (0..128)
+                .map(|i| (format!("record/{i}"), "x".repeat(eighth / 128).into()))
+                .collect(),
+            ..Default::default()
+        };
+        store.adopt(&id, &pot).unwrap();
+        drop(store);
+        let reopened = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        assert_eq!(reopened.whole(&id).unwrap(), pot);
     }
 
     #[test]
@@ -2660,28 +2684,42 @@ reviews: vec![],
         .unwrap();
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
+    // `proptest!` reapplies PROPTEST_CASES after reading its config. Use the
+    // runner directly so a scheduled run can give disk tests their own budget.
+    fn store_runner(default: u32, name: &'static str) -> proptest::test_runner::TestRunner {
+        let cases = std::env::var("POTPIE_STORE_CASES")
+            .or_else(|_| std::env::var("PROPTEST_CASES"))
+            .map_or(default, |value| {
+                value.parse().expect("expected a case count")
+            });
+        proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: cases.max(default),
+            source_file: Some(file!()),
+            test_name: Some(name),
+            ..Default::default()
+        })
+    }
 
-        /// MAP-3: whatever happens to the times of claims, also to impossible
-        /// ones, and whichever build writes them, the filter allows what the
-        /// times allow. A pot that is opened again has every end.
-        #[test]
-        fn the_filter_follows_every_change_of_an_end(
-            steps in prop::collection::vec(
-                (
-                    prop::collection::vec(
-                        (0usize..24, prop::option::weighted(0.9, prop::array::uniform3(
-                            prop::option::weighted(0.8, -3i64..4),
-                        ))),
-                        1..24,
-                    ),
-                    prop::bool::weighted(0.2),
-                    prop::bool::weighted(0.2),
-                ),
-                1..8,
-            )
-        ) {
+    /// MAP-3: whatever happens to the times of claims, also to impossible
+    /// ones, and whichever build writes them, the filter allows what the
+    /// times allow. A pot that is opened again has every end.
+    #[test]
+    fn the_filter_follows_every_change_of_an_end() {
+        let name = concat!(
+            module_path!(),
+            "::the_filter_follows_every_change_of_an_end"
+        );
+        let times = prop::array::uniform3(prop::option::weighted(0.8, -3i64..4));
+        let change = (0usize..24, prop::option::weighted(0.9, times));
+        let steps = prop::collection::vec(
+            (
+                prop::collection::vec(change, 1..24),
+                prop::bool::weighted(0.2),
+                prop::bool::weighted(0.2),
+            ),
+            1..8,
+        );
+        let result = store_runner(64, name).run(&steps, |steps| {
             let dir = TempDir::new().unwrap();
             let open = || LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
             let mut store = open();
@@ -2692,7 +2730,9 @@ reviews: vec![],
                 let new: BTreeMap<usize, Times> = changes.into_iter().collect();
                 let changes: Vec<_> = new
                     .into_iter()
-                    .map(|(number, after)| (number, std::mem::replace(&mut now[number], after), after))
+                    .map(|(number, after)| {
+                        (number, std::mem::replace(&mut now[number], after), after)
+                    })
                     .collect();
                 set_times(&store, &pot, &changes, older);
                 is_behind |= older;
@@ -2706,11 +2746,16 @@ reviews: vec![],
                     assert_eq!(db.has_every_end(rtxn)?, !is_behind);
                     if !is_behind {
                         assert_eq!(Broken::find(&db, rtxn)?.count(), BTreeMap::new());
-                        let ends = now.iter().flatten().filter(|one| one[1].or(one[2]).is_some());
+                        let ends = now
+                            .iter()
+                            .flatten()
+                            .filter(|one| one[1].or(one[2]).is_some());
                         assert_eq!(db.claim_ends.len(rtxn).unwrap(), ends.count() as u64);
                     }
                     for at in -4..=4 {
-                        let ends = |times: &[Option<i64>; 3]| times[1..].iter().flatten().any(|end| *end <= at);
+                        let ends = |times: &[Option<i64>; 3]| {
+                            times[1..].iter().flatten().any(|end| *end <= at)
+                        };
                         let open = now.iter().flatten().filter(|times| !ends(times)).count();
                         let counts = store.counts(&Reader::whole(&pot), UtcMicros(at))?;
                         assert_eq!(counts.active_claim_count, open, "at {at}");
@@ -2734,7 +2779,8 @@ reviews: vec![],
                             };
                             let mut wanted = RoaringBitmap::new();
                             for (number, times) in now.iter().enumerate() {
-                                let is_asked = predicate.is_none_or(|one| (one == "USES") == (number == 0));
+                                let is_asked =
+                                    predicate.is_none_or(|one| (one == "USES") == (number == 0));
                                 if is_asked && times.is_some_and(allows) {
                                     let id = format!("r{number}");
                                     wanted.insert(claim_ordinal(&db, rtxn, &id)?.unwrap());
@@ -2744,10 +2790,11 @@ reviews: vec![],
                         }
                     }
                     Ok(())
-                })
-                .unwrap();
+                })?;
             }
-        }
+            Ok(())
+        });
+        result.unwrap();
     }
 
     /// MAP-3: a claim that cannot be read keeps the table from being made, and
@@ -2835,98 +2882,222 @@ reviews: vec![],
     #[derive(Debug, Clone)]
     enum DiffOp {
         Write { svc_idx: u8, mid: u8, stale: bool },
-        Reset { mid: u8 },
+        Reset(u8),
+        Save,
+        Import,
+        Claim(bool),
+        Preview(RestoreMode, usize),
+        Apply,
+        Reopen,
     }
 
-    proptest! {
-            #![proptest_config(ProptestConfig::with_cases(32))]
-
-            #[test]
-            fn differential_parity_lmdb_matches_memory_oracle(
-                ops in prop::collection::vec(
-                    prop_oneof![
-                        (0u8..5, 0u8..6, any::<bool>()).prop_map(|(s, m, stale)| DiffOp::Write { svc_idx: s, mid: m, stale }),
-                        (10u8..13).prop_map(|m| DiffOp::Reset { mid: m }),
-                    ],
-                    1..12
-                )
-            ) {
-                let dir = TempDir::new().unwrap();
-                let lmdb = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
-                let mem = MemoryGraphStore::new();
-                let pot = PotId::from("pot-diff");
-
-                for (step, op) in ops.into_iter().enumerate() {
-                    match op {
-                        DiffOp::Write { svc_idx, mid, stale } => {
-                            let rev = mem.current_version(&pot).unwrap();
-                            prop_assert_eq!(lmdb.current_version(&pot).unwrap(), rev);
-                            let expected = if stale && rev.0 > 0 { Revision(rev.0 - 1) } else { rev };
-                            let svc = format!("service:s{svc_idx}");
-                            let env_key = format!("environment:e{svc_idx}");
-                            let ts = UtcMicros::from_secs(1_700_000_000 + (step as i64) * 10);
-                            let batch = MutationBatch {
-                                entity_upserts: vec![
-                                    EntityUpsert {
-                                        entity_key: svc.clone(),
-                                        labels: vec![EntityLabel::Service],
-                                        properties: BTreeMap::new(),
-                                    },
-                                    EntityUpsert {
-                                        entity_key: env_key.clone(),
-                                        labels: vec![EntityLabel::Environment],
-                                        properties: BTreeMap::new(),
-                                    },
-                                ],
-                                edge_upserts: vec![EdgeUpsert {
-                                    edge_type: "DEPLOYED_TO".into(),
-                                    from_entity_key: svc.clone(),
-                                    to_entity_key: env_key.clone(),
-                                    properties: BTreeMap::from([
-                                        ("claim_key".into(), serde_json::json!(format!("claim:pot-diff:infra:{svc}:DEPLOYED_TO:{env_key}:m{mid}"))),
-                                        ("subgraph".into(), serde_json::json!("infra_topology")),
-                                        ("truth".into(), serde_json::json!("agent_claim")),
-                                        ("evidence_strength".into(), serde_json::json!("stated")),
-                                        ("valid_at".into(), serde_json::json!(ts.to_iso8601())),
-                                    ]),
-                                }],
-                                invalidations: vec![],
-                                claim_resolutions: vec![],
-    reviews: vec![],
-                            };
-                            let prepared = PreparedMutation::from_batch(Some(MutationId(format!("m-{mid}"))), batch);
-                            let r_mem = mem.compare_and_apply(&pot, expected, &prepared, None);
-                            let r_lmdb = lmdb.compare_and_apply(&pot, expected, &prepared, None);
-                            match (r_mem, r_lmdb) {
-                                (Ok(a), Ok(b)) => {
-                                    prop_assert_eq!(a.disposition, b.disposition);
-                                    prop_assert_eq!(a.revision, b.revision);
-                                }
-                                (Err(e1), Err(e2)) => {
-                                    prop_assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
-                                }
-                                (a, b) => prop_assert!(false, "oracle mismatch: mem={a:?} vs lmdb={b:?}"),
-                            }
-                        }
-                        DiffOp::Reset { mid } => {
-                            let m = MutationId(format!("m-{mid}"));
-                            let r_mem = mem.reset_pot(&pot, Some(&m), None);
-                            let r_lmdb = lmdb.reset_pot(&pot, Some(&m), None);
-                            match (r_mem, r_lmdb) {
-                                (Ok(a), Ok(b)) => {
-                                    prop_assert_eq!(a.disposition, b.disposition);
-                                    prop_assert_eq!(a.revision, b.revision);
-                                }
-                                (Err(e1), Err(e2)) => {
-                                    prop_assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
-                                }
-                                (a, b) => prop_assert!(false, "reset mismatch: mem={a:?} vs lmdb={b:?}"),
-                            }
-                        }
+    fn compare_history(ops: impl IntoIterator<Item = DiffOp>) -> Result<CommitPage, TestCaseError> {
+        let (dir, mut lmdb) = temp_store();
+        let mem = MemoryGraphStore::new();
+        let pot = PotId::from("pot-diff");
+        let reader = Reader::whole(&pot);
+        let inbox = potpie_store::memory::MemoryInboxStore::new();
+        let item = conformance::pending_item(&pot, "task", UtcMicros::from_secs(1_700_000_000));
+        inbox.add_inbox_item(&item)?;
+        lmdb.add_inbox_item(&item)?;
+        let mut saved = mem.export_snapshot(&pot)?;
+        let all = CommitFilter {
+            limit: usize::MAX,
+            ..Default::default()
+        };
+        let mut history = CommitPage::default();
+        let mut preview = String::from("missing");
+        for (step, op) in ops.into_iter().enumerate() {
+            let now = UtcMicros::from_secs(1_700_000_000 + step as i64);
+            match op {
+                DiffOp::Write {
+                    svc_idx,
+                    mid,
+                    stale,
+                } => {
+                    let rev = mem.current_version(&pot)?;
+                    let expected = Revision(rev.0.saturating_sub(u64::from(stale)));
+                    let svc = format!("service:s{svc_idx}");
+                    let env = format!("environment:e{svc_idx}");
+                    let entity = |key, label| EntityUpsert {
+                        entity_key: key,
+                        labels: vec![label],
+                        properties: BTreeMap::new(),
+                    };
+                    // Repeating a pair replays a receipt. Reusing just the ID conflicts.
+                    let ts = UtcMicros::from_secs(1_700_000_000 + i64::from(mid));
+                    let key = format!("claim:pot-diff:infra:{svc}:DEPLOYED_TO:{env}:m{mid}");
+                    let batch = MutationBatch {
+                        entity_upserts: vec![
+                            entity(svc.clone(), EntityLabel::Service),
+                            entity(env.clone(), EntityLabel::Environment),
+                        ],
+                        edge_upserts: vec![EdgeUpsert {
+                            edge_type: "DEPLOYED_TO".into(),
+                            from_entity_key: svc,
+                            to_entity_key: env,
+                            properties: BTreeMap::from([
+                                ("claim_key".into(), key.into()),
+                                ("subgraph".into(), "infra_topology".into()),
+                                ("truth".into(), "agent_claim".into()),
+                                ("evidence_strength".into(), "stated".into()),
+                                ("valid_at".into(), ts.to_iso8601().into()),
+                            ]),
+                        }],
+                        ..Default::default()
+                    };
+                    let id = MutationId(format!("m-{mid}"));
+                    let write = PreparedMutation::from_batch(Some(id), batch);
+                    prop_assert_eq!(
+                        lmdb.compare_and_apply(&pot, expected, &write, None),
+                        mem.compare_and_apply(&pot, expected, &write, None)
+                    );
+                }
+                DiffOp::Reset(mid) => {
+                    let id = MutationId(format!("m-{mid}"));
+                    prop_assert_eq!(
+                        lmdb.reset_pot(&pot, Some(&id), None),
+                        mem.reset_pot(&pot, Some(&id), None)
+                    );
+                }
+                DiffOp::Save => saved = mem.export_snapshot(&pot)?,
+                DiffOp::Import => {
+                    let revision = mem.current_version(&pot)?;
+                    prop_assert_eq!(
+                        lmdb.import_snapshot(&pot, &saved, revision, None, None),
+                        mem.import_snapshot(&pot, &saved, revision, None, None)
+                    );
+                }
+                DiffOp::Claim(other) => {
+                    let lease_end = UtcMicros::from_secs(1_700_000_003 + step as i64);
+                    let change = InboxChange {
+                        actor: if other { "bob" } else { "ada" }.to_owned(),
+                        now,
+                        step: potpie_store::InboxStep::Claim { lease_end },
+                    };
+                    prop_assert_eq!(
+                        lmdb.change_inbox_item(&pot, "task", &change),
+                        inbox.change_inbox_item(&pot, "task", &change)
+                    );
+                }
+                DiffOp::Preview(mode, back) => {
+                    let id = |n: usize| {
+                        history
+                            .commits
+                            .get(n)
+                            .map_or("missing", |c| c.commit_id.as_str())
+                    };
+                    let request = RestoreRequest {
+                        preview_id: format!("preview-{step}"),
+                        target_commit_id: id(back),
+                        expected_head: id(0),
+                        mode,
+                        actor: "ada",
+                        host: "here",
+                        now,
+                    };
+                    let shown = mem.create_restore_preview(&pot, &request);
+                    prop_assert_eq!(&lmdb.create_restore_preview(&pot, &request), &shown);
+                    if shown.is_ok() {
+                        preview = request.preview_id;
                     }
-                    prop_assert_eq!(mem.counts(&Reader::whole(&pot), UtcMicros::from_secs(2_000_000_000)).unwrap(), lmdb.counts(&Reader::whole(&pot), UtcMicros::from_secs(2_000_000_000)).unwrap());
-                    prop_assert_eq!(mem.claim_summary(&Reader::whole(&pot)).unwrap(), lmdb.claim_summary(&Reader::whole(&pot)).unwrap());
+                }
+                DiffOp::Apply => {
+                    prop_assert_eq!(
+                        lmdb.apply_restore_preview(&pot, &preview, "ada", "here", now),
+                        mem.apply_restore_preview(&pot, &preview, "ada", "here", now)
+                    );
+                }
+                DiffOp::Reopen => {
+                    drop(lmdb);
+                    lmdb = LmdbStore::open(dir.path(), LocalStoreOptions::default())?;
                 }
             }
+            let at = UtcMicros::from_secs(2_000_000_000);
+            prop_assert_eq!(
+                lmdb.get_inbox_item(&pot, "task")?,
+                inbox.get_inbox_item(&pot, "task")?
+            );
+            prop_assert_eq!(lmdb.current_version(&pot)?, mem.current_version(&pot)?);
+            prop_assert_eq!(lmdb.counts(&reader, at)?, mem.counts(&reader, at)?);
+            prop_assert_eq!(lmdb.claim_summary(&reader)?, mem.claim_summary(&reader)?);
+            prop_assert_eq!(lmdb.export_snapshot(&pot)?, mem.export_snapshot(&pot)?);
+            prop_assert_eq!(lmdb.journal_status(&pot)?, mem.journal_status(&pot)?);
+            history = mem.list_commits(&pot, &all)?;
+            prop_assert_eq!(&lmdb.list_commits(&pot, &all)?, &history);
+            if let Some(head) = history.commits.first() {
+                let id = &head.commit_id;
+                prop_assert_eq!(lmdb.get_commit(&pot, id)?, mem.get_commit(&pot, id)?);
+            }
         }
+        Ok(history)
+    }
+
+    #[test]
+    fn undo_and_replay_across_reopens_match_memory() {
+        use DiffOp::{Apply, Preview, Reopen, Write};
+        use RestoreMode::{Revert, Rollback};
+        let write = |mid| Write {
+            svc_idx: mid,
+            mid,
+            stale: false,
+        };
+        let history = compare_history([
+            write(0),
+            write(1),
+            write(2),
+            Preview(Rollback, 2),
+            Reopen,
+            Apply,
+            Reopen,
+            Apply,
+            Preview(Revert, 0),
+            write(3),
+            Apply, // stale
+            Preview(Revert, 0),
+            Reopen,
+            Apply,
+            Reopen,
+            Apply,
+            DiffOp::Reset(10),
+            Preview(Rollback, 1),
+            Reopen,
+            write(1),
+        ])
+        .unwrap();
+        let origins: Vec<_> = history
+            .commits
+            .iter()
+            .rev()
+            .map(|c| c.origin.as_str())
+            .collect();
+        assert_eq!(
+            origins,
+            ["mutation", "mutation", "mutation", "rollback", "mutation", "revert", "mutation"]
+        );
+    }
+
+    #[test]
+    fn differential_parity_lmdb_matches_memory_oracle() {
+        let name = concat!(
+            module_path!(),
+            "::differential_parity_lmdb_matches_memory_oracle"
+        );
+        let op = prop_oneof![
+            6 => (0u8..5, 0u8..8, prop::bool::weighted(0.2)).prop_map(|(svc_idx, mid, stale)|
+                DiffOp::Write { svc_idx, mid, stale }),
+            1 => (10u8..13).prop_map(DiffOp::Reset),
+            1 => Just(DiffOp::Save),
+            1 => Just(DiffOp::Import),
+            2 => any::<bool>().prop_map(DiffOp::Claim),
+            2 => (0usize..3).prop_map(|back| DiffOp::Preview(RestoreMode::Revert, back)),
+            1 => (1usize..4).prop_map(|back| DiffOp::Preview(RestoreMode::Rollback, back)),
+            3 => Just(DiffOp::Apply),
+            2 => Just(DiffOp::Reopen),
+        ];
+        let histories = prop::collection::vec(op, 1..24);
+        store_runner(32, name)
+            .run(&histories, |ops| compare_history(ops).map(|_| ()))
+            .unwrap();
+    }
 }

@@ -657,6 +657,20 @@ fn lifecycle(error: ClaimLifecycleError) -> StoreError {
     StoreError::Lifecycle(error.to_string())
 }
 
+impl<T: Clone> Change<T> {
+    fn inverse(&self) -> Self {
+        Self {
+            before: self.after.clone(),
+            after: self.before.clone(),
+        }
+    }
+
+    /// Rewind one more edit without changing the value we expect at the head.
+    fn rewind(&mut self, earlier: &Self) {
+        self.after = earlier.before.clone();
+    }
+}
+
 /// Takes `changes` back in `undone`, which holds the changes of later commits.
 fn undo<T: Clone>(
     undone: &mut BTreeMap<String, Change<T>>,
@@ -669,12 +683,28 @@ fn undo<T: Clone>(
         };
         undone
             .entry(key(record).clone())
-            .or_insert_with(|| Change {
-                before: change.after.clone(),
-                after: None,
-            })
-            .after = change.before.clone();
+            .and_modify(|later| later.rewind(change))
+            .or_insert_with(|| change.inverse());
     }
+}
+
+/// JRN-4: folding two consecutive edits newest first checks the latest
+/// value and restores the earliest. None covers insertion and deletion.
+#[cfg(kani)]
+#[kani::proof]
+fn undo_composes_across_absence() {
+    let [first, middle, last]: [Option<u8>; 3] = kani::any();
+    let mut undo = Change {
+        before: middle,
+        after: last,
+    }
+    .inverse();
+    assert!(undo.before == last && undo.after == middle);
+    undo.rewind(&Change {
+        before: first,
+        after: middle,
+    });
+    assert!(undo.before == last && undo.after == first);
 }
 
 fn unchanged_since(unchanged: bool, record: &str) -> Result<(), StoreError> {
