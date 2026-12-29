@@ -87,4 +87,6 @@ TypeOK ==
   /\ allowed \in [Claims -> BOOLEAN]
   /\ step \in {"pick", "fetch", "done"}
   /\ picked \subseteq Claims
+
+NeverFilledAfterChange == step # "done" \/ Len(history) = 1 \/ Cardinality(shown) < Budget
 ====

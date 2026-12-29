@@ -242,4 +242,8 @@ LandsApproved == landed > 0 /\ NeedsApproval => approved
 
 \* A finished plan never moves again.
 FinalIsFinal == [][(status \in Final => status' = status)]_vars
+
+\* Reachability: check-specs.sh requires counterexamples to both.
+NeverCommitted == status # "committed"
+NeverUnknown == \A c \in Callers : told[c] # "unknown"
 =============================================================================

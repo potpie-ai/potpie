@@ -148,4 +148,6 @@ TypeOK ==
   /\ rev \in 1..MaxRev
   /\ stamp \in 0..MaxRev
   /\ receipt \in [Ids -> 0..MaxRev]
+
+NeverSettledBoth == settled \cap Snapshots = {} \/ settled \cap Resets = {}
 ====

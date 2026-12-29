@@ -372,4 +372,7 @@ DuplicateMeansPresent ==
   [][\A c \in Callers:
        answer[c] # "duplicate" /\ answer'[c] = "duplicate" => mine[c] \notin gone[c]]_vars
 
+NeverReplayed == recorded = 0 \/ \A c \in Callers : answer[c] # "duplicate"
+NeverRecordedAgain == recorded < 2
+
 =============================================================================
