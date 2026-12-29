@@ -66,6 +66,8 @@ pub fn start(sentry: &Sentry, environment: &str, context: Option<&Context>) {
     options.shutdown_timeout = CRASH_WAIT;
     let dist = sentry.dist.clone();
     options.before_send = Some(Arc::new(move |mut event: Event<'static>| {
+        // A long-lived process asks again: the user may have refused since.
+        super::Settings::load().sentry.as_ref()?;
         event.dist = dist.clone().map(Into::into);
         scrub_event(event)
     }));

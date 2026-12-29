@@ -344,23 +344,30 @@ async fn main() {
 /// every command. `error` is the code of the error that it answered with.
 fn report(command: &str, answer: &Answer, error: Option<&str>, started: std::time::Instant) {
     let json = &answer.json;
+    let is_graph = command.starts_with("graph.");
     let graph_error =
         (json["ok"] == false).then(|| json["error"]["code"].as_str().unwrap_or("error"));
+    // A refused record, a commit whose check failed and a degraded setup
+    // answer without an error, but they did not succeed.
+    let refused = (answer.exit != EXIT_OK).then_some(match command {
+        _ if is_graph => "verification_failed",
+        "record" => "record_refused",
+        _ => "degraded",
+    });
+    let outcome = error.or(graph_error).or(refused);
     let count = |name: &str| json[name].as_array().map_or(0, Vec::len);
     match command {
         "search" | "resolve" | "status" => events::activation(command, started, error),
         _ => {}
     }
-    match (command, error) {
-        (command, _) if command.starts_with("graph.") => {
-            events::graph(command, &json["result"], started, graph_error);
-        }
+    match (command, outcome) {
+        _ if is_graph => events::graph(command, &json["result"], started, outcome),
         (_, Some(_)) => {}
         ("search" | "resolve", None) => {
             let confidence = json["overall_confidence"].as_str().unwrap_or("unknown");
             events::context_result(command, count("items"), confidence);
         }
-        ("record", None) if json["accepted"] == true => {
+        ("record", None) => {
             let mutations = json["mutations_applied"].as_u64().unwrap_or(0);
             events::record_succeeded(usize::try_from(mutations).unwrap_or(usize::MAX));
         }
@@ -372,7 +379,7 @@ fn report(command: &str, answer: &Answer, error: Option<&str>, started: std::tim
         }
         (command, None) => events::account_usage(command, json),
     }
-    reporting::finish_cli(started, error.or(graph_error));
+    reporting::finish_cli(started, outcome);
 }
 
 /// The name of a command, such as `graph.inbox.add`.

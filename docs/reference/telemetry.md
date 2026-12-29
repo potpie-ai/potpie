@@ -42,7 +42,7 @@ Before Potpie sends a crash report, it removes this data:
 - Absolute file paths. Only the file name stays.
 - Network and subprocess breadcrumbs, and the message and data of every other breadcrumb.
 
-Metrics carry only the fields that [What is collected](#what-is-collected) names, and never a value that looks like a path.
+Metrics carry the common fields, the command's `result` and `error_code`, and these fields of setup and graph commands: `backend`, `host_mode`, `scan`, `dry_run`, `step`, `state`, `hard`, `backend_profile`, `backend_ready`, `match_mode`, `operation`, `report`, `risk`, `status`, `subgraph`, and `view`. They never carry a value that looks like a path.
 
 Analytics events carry only the fields listed in [What is collected](#what-is-collected). They don't include source code, file contents, prompts, graph contents, command arguments, or repository names.
 
@@ -89,4 +89,4 @@ A crash report is the one exception. The program waits up to one second to send 
 
 The anonymous install ID is stored in `~/.config/potpie/telemetry/identity.json`, the file that Potpie 2.1 used. All paths on this page follow `XDG_CONFIG_HOME`.
 
-The Python SDK, `potpie-sdk`, sends no telemetry. The daemon that it calls reports its own crashes.
+The Python SDK, `potpie-sdk`, sends no telemetry itself. The daemon that it calls reports its own crashes. When no daemon runs, the SDK starts one with `potpie daemon start`, and that command reports its count and duration like any other command.

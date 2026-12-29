@@ -3,23 +3,21 @@
 //!
 //! A command only appends a line here. At its exit it starts a detached
 //! `potpie` that sends the lines, so the command never waits for the network.
-//! The daemon sends them on a task of its own. One sender runs at a time, held
-//! by a lock file with its process ID.
+//! The daemon sends them on a task of its own. One sender runs at a time: it
+//! holds a system lock on a lock file, which also names its process ID.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
-use crate::runtime::config::config_dir;
+use crate::runtime::config::{atomic_write_file, config_dir};
 
 /// The queue never grows past this. When it is full, new records are lost.
 const MAX_BYTES: u64 = 512 * 1024;
-/// A lock older than this belongs to a sender that is gone.
-const STALE_LOCK: Duration = Duration::from_secs(300);
 /// Set in the environment of a sender, which never starts another one.
 pub const SENDER_VARIABLE: &str = "POTPIE_TELEMETRY_FLUSHER";
 /// The hidden first argument that makes `potpie` a sender.
@@ -50,7 +48,21 @@ pub fn append(mut record: Map<String, Value>) -> bool {
     if fs::metadata(&path).is_ok_and(|found| found.len() >= MAX_BYTES) {
         return false;
     }
-    let _ = fs::create_dir_all(folder());
+    let Some(rotation) = rotation_lock() else {
+        return false;
+    };
+    // Only this user may read the queue, on Windows too, so it starts as a
+    // private file.
+    if !path.exists() && rotation.lock().is_ok() {
+        if !path.exists() {
+            let _ = atomic_write_file(&path, b"", true);
+        }
+        let _ = rotation.unlock();
+    }
+    // Appenders share the lock, and `take` waits for them all.
+    if rotation.lock_shared().is_err() {
+        return false;
+    }
     let mut options = OpenOptions::new();
     options.append(true).create(true);
     #[cfg(unix)]
@@ -60,6 +72,14 @@ pub fn append(mut record: Map<String, Value>) -> bool {
         .open(path)
         .and_then(|mut file| file.write_all(line.as_bytes()))
         .is_ok()
+}
+
+/// The lock that keeps appends out of a queue that `take` moves aside.
+fn rotation_lock() -> Option<File> {
+    let _ = fs::create_dir_all(folder());
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.open(folder().join("spool.rotate.lock")).ok()
 }
 
 /// Whether records wait to be sent.
@@ -75,7 +95,12 @@ pub fn take() -> Vec<Map<String, Value>> {
         .unwrap_or_default();
     let name = format!("spool.{}.{}.jsonl", std::process::id(), stamp.as_millis());
     let taken = folder().join(name);
-    if fs::rename(path(), &taken).is_err() {
+    let Some(rotation) = rotation_lock().filter(|file| file.lock().is_ok()) else {
+        return Vec::new();
+    };
+    let moved = fs::rename(path(), &taken);
+    drop(rotation);
+    if moved.is_err() {
         return Vec::new();
     }
     let text = fs::read_to_string(&taken).unwrap_or_default();
@@ -90,68 +115,33 @@ pub fn take() -> Vec<Map<String, Value>> {
 
 /// Drops whatever waits. `potpie telemetry disable` calls it.
 pub fn discard() {
+    let rotation = rotation_lock();
+    let _ = rotation.as_ref().map(File::lock);
     let _ = fs::remove_file(path());
 }
 
-/// Takes the lock of the sender. `false` when a live sender holds it.
-pub fn lock() -> bool {
-    for _ in 0..2 {
-        let _ = fs::create_dir_all(folder());
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        match options.open(lock_path()) {
-            Ok(mut file) => {
-                let _ = write!(file, "{}", std::process::id());
-                return true;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if is_locked() || fs::remove_file(lock_path()).is_err() {
-                    return false;
-                }
-            }
-            Err(_) => return false,
-        }
-    }
-    false
+/// The lock of the one sender. The system releases it when the sender ends,
+/// however it ends.
+pub struct SenderLock(#[allow(dead_code)] File);
+
+/// Takes the lock of the sender. `None` when another sender holds it.
+pub fn lock() -> Option<SenderLock> {
+    let _ = fs::create_dir_all(folder());
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let mut file = options.open(lock_path()).ok()?;
+    file.try_lock().ok()?;
+    let _ = file.set_len(0);
+    let _ = write!(file, "{}", std::process::id());
+    Some(SenderLock(file))
 }
 
-/// Gives the lock back.
-pub fn unlock() {
-    let _ = fs::remove_file(lock_path());
-}
-
-/// Whether a live sender holds the lock. A stale lock counts as free.
+/// Whether a sender holds the lock.
 fn is_locked() -> bool {
-    let path = lock_path();
-    let Ok(text) = fs::read_to_string(&path) else {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path()) else {
         return false;
     };
-    let modified = fs::metadata(&path).and_then(|found| found.modified());
-    let age = modified.ok().and_then(|at| at.elapsed().ok());
-    if age.is_none_or(|age| age > STALE_LOCK) {
-        return false;
-    }
-    text.trim().parse::<i32>().is_ok_and(is_alive)
-}
-
-#[cfg(unix)]
-fn is_alive(pid: i32) -> bool {
-    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
-        return false;
-    };
-    match rustix::process::test_kill_process(pid) {
-        Ok(()) => true,
-        Err(error) => error == rustix::io::Errno::PERM,
-    }
-}
-
-/// Windows has no probe that leaves the process alone, so only the age of the
-/// lock frees it.
-#[cfg(not(unix))]
-fn is_alive(_pid: i32) -> bool {
-    true
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 /// Starts a detached `potpie` that sends the queue, unless nothing waits, a

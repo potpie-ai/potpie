@@ -129,28 +129,53 @@ fn id(prefix: &str) -> String {
 }
 
 /// The anonymous ID of this installation, in the file that the Python release
-/// shares. Each run records when it last saw it.
+/// shares. Each run records when it last saw it. When two commands start on a
+/// new machine at once, both keep the ID that was saved first.
 fn install_id() -> String {
     let path = config_dir().join("telemetry").join("identity.json");
-    let saved: Value = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    let text = |key: &str| {
-        let text = saved[key].as_str().map(str::trim).unwrap_or_default();
-        (!text.is_empty()).then(|| text.to_owned())
-    };
     let now = now();
-    let install_id = text("anonymous_install_id").unwrap_or_else(|| id("install"));
-    let identity = json!({
-        "anonymous_install_id": install_id,
-        "created_at": text("created_at").unwrap_or_else(|| now.clone()),
-        "last_seen_at": now,
-        "schema_version": 1,
-    });
-    let mut bytes = serde_json::to_vec_pretty(&identity).unwrap_or_default();
-    bytes.push(b'\n');
-    let _ = atomic_write_file(&path, &bytes, true);
+    let encode = |identity: Value| {
+        let mut bytes = serde_json::to_vec_pretty(&identity).unwrap_or_default();
+        bytes.push(b'\n');
+        bytes
+    };
+    let fresh = |install_id: &str| {
+        encode(json!({
+            "anonymous_install_id": install_id,
+            "created_at": now,
+            "last_seen_at": now,
+            "schema_version": 1,
+        }))
+    };
+    for _ in 0..2 {
+        let saved: Value = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let text = |key: &str| {
+            let text = saved[key].as_str().map(str::trim).unwrap_or_default();
+            (!text.is_empty()).then(|| text.to_owned())
+        };
+        if let Some(install_id) = text("anonymous_install_id") {
+            let mut identity = saved.clone();
+            identity["created_at"] = text("created_at").unwrap_or_else(|| now.clone()).into();
+            identity["last_seen_at"] = now.clone().into();
+            let _ = atomic_write_file(&path, &encode(identity), true);
+            return install_id;
+        }
+        // A link takes the place only if nobody has taken it meanwhile.
+        let install_id = id("install");
+        let draft = path.with_file_name(format!(".{install_id}.json"));
+        let written = atomic_write_file(&draft, &fresh(&install_id), true).is_ok();
+        let placed = written && std::fs::hard_link(&draft, &path).is_ok();
+        let _ = std::fs::remove_file(&draft);
+        if placed {
+            return install_id;
+        }
+    }
+    // A file that holds no ID is replaced, as the Python release did.
+    let install_id = id("install");
+    let _ = atomic_write_file(&path, &fresh(&install_id), true);
     install_id
 }
 
@@ -203,7 +228,10 @@ pub fn stop() {
 }
 
 fn session() -> Option<&'static Session> {
-    SESSION.get().filter(|_| !STOPPED.load(Ordering::Relaxed))
+    let session = SESSION.get().filter(|_| !STOPPED.load(Ordering::Relaxed))?;
+    // The daemon outlives a `potpie telemetry disable`, so it asks each time.
+    let allowed = !session.is_daemon || Settings::load().state == State::Enabled;
+    allowed.then_some(session)
 }
 
 /// Records one usage event, with the properties that every event has.
@@ -323,9 +351,9 @@ fn send_soon() {
 /// for consent again, so what waited when the user turned telemetry off is
 /// dropped.
 pub async fn send() {
-    if !spool::lock() {
+    let Some(_held) = spool::lock() else {
         return;
-    }
+    };
     for _ in 0..ROUNDS {
         let records = spool::take();
         if records.is_empty() {
@@ -343,7 +371,8 @@ pub async fn send() {
                 .filter_map(|mut record| record.remove("event"));
             post_events(posthog, events.collect()).await;
         }
-        if let Some(sentry) = settings.sentry.clone() {
+        // The user can refuse while the events were on their way.
+        if let Some(sentry) = Settings::load().sentry {
             let environment = settings.environment.clone();
             let sent = tokio::task::spawn_blocking(move || {
                 crash::start(&sentry, &environment, None);
@@ -362,7 +391,6 @@ pub async fn send() {
             let _ = sent.await;
         }
     }
-    spool::unlock();
 }
 
 async fn post_events(posthog: &PostHog, events: Vec<Value>) {
@@ -378,6 +406,10 @@ async fn post_events(posthog: &PostHog, events: Vec<Value>) {
     };
     let address = format!("{}/batch/", posthog.host);
     for batch in events.chunks(BATCH) {
+        // The user can refuse while an earlier batch is on its way.
+        if Settings::load().posthog.is_none() {
+            return;
+        }
         let body = json!({ "api_key": posthog.api_key, "batch": batch });
         // A lost batch is not sent again.
         let _ = client.post(&address).json(&body).send().await;
