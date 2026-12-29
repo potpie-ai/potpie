@@ -1625,8 +1625,9 @@ def build_graph_runtime_with_sources(
       to no source, is then shown only to a verified author it records; what
       has no verified author (stored before authors were recorded) is shown
       to no one. An entity several people's notes touch is shown to each of
-      them with only the values a source or their own note gave it, and a note
-      leaves the values anyone else gave it as they are.
+      them with only the values a source or their own note gave it. A note
+      that gives it another value than it has from someone else changes it for
+      its author alone, until a source gives a new one.
     * ``whole_pot``: a callable taking a pot id and answering whether the
       reader may read every source the pot's imports can have come from.
       Documents record no source, so a read that filters finds no document

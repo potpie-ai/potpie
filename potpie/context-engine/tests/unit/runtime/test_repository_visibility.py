@@ -15,12 +15,15 @@ from potpie_context_engine.adapters.outbound.graph.local_rollback_previews impor
 from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
     LocalSqliteGraphPlanStore,
 )
+from potpie_context_engine.api import protocols_definition
+from potpie_context_engine.core.definition import DEFAULT_GRAPH_DEFINITION
 from potpie_context_engine.core.graph_journal import CommitReceipt, journal_json
 from potpie_context_engine.core.graph_plans import GraphMutationPlanRecord
 from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
 )
+from potpie_context_engine.core.protocols import protocol_entity
 from potpie_context_engine.core.repository_visibility import (
     NoteAuthor,
     is_hidden,
@@ -39,6 +42,8 @@ from potpie_context_engine.testing import (
     build_test_backend,
 )
 
+from tests.protocol_fixture import FIXTURE
+
 pytestmark = pytest.mark.unit
 
 POT = "pot"
@@ -55,7 +60,12 @@ async def _allow(pot_id: str, access: str) -> None:
 class _Host:
     """The embedding host's answers for the running request."""
 
-    def __init__(self, commit_mirror=None, plan_store=None) -> None:
+    def __init__(
+        self,
+        commit_mirror=None,
+        plan_store=None,
+        definition=DEFAULT_GRAPH_DEFINITION,
+    ) -> None:
         self.source: str | None = None
         self.source_id: int | None = None
         # ``None`` from both: the read is not filtered.
@@ -89,6 +99,7 @@ class _Host:
             opened=lambda pot_id: self.opened,
             commit_mirror=commit_mirror,
             commit_authorize=_allow,
+            definition=definition,
         )
         # The same pot as a host served it before repositories were recorded.
         self.before = build_graph_runtime_with_sources(*stores)
@@ -2049,8 +2060,8 @@ def test_a_retracted_claim_is_not_shown_by_the_source_that_opened_it():
 
 def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
     """Two people's notes, and an import, may touch one entity. It is shown
-    to all of them; what each note wrote about it is its author's alone, and
-    a note never replaces what someone else wrote."""
+    to all of them; what each note wrote about it is its author's alone, so
+    each sees their own words, and no note replaces what someone else wrote."""
     host = _Host()
     host.allowed_ids = [1]
 
@@ -2081,7 +2092,10 @@ def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
         fields = ("name", "summary", "description", "tier")
         out = {field: props[field] for field in fields if field in props}
         assert out == {f: node.properties[f] for f in fields if f in node.properties}
-        assert "prov_note_values" not in {*props, *node.properties}
+        told = repr((props, node.properties))
+        assert "prov_note_v" not in told
+        for other in {"alice", "bob"} - {who}:
+            assert f"{other}s " not in told
         return out
 
     # A bare mention first: a store fills in the key, which nobody wrote.
@@ -2096,10 +2110,19 @@ def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
     }
     assert shown("alice") == alices
     assert shown("bob") == {}
-    # Bob's own words neither replace hers nor show him what they are.
+    # Bob's own words are kept beside hers, and each may change their own.
     write("bob", name="bobs name", description="bobs words", properties={"team": "t"})
     assert shown("alice") == alices
-    assert shown("bob") == {}
+    bobs = {
+        "name": "bobs name",
+        "summary": "bobs words",
+        "description": "bobs words",
+    }
+    assert shown("bob") == bobs
+    write("bob", name="bobs new name", properties={"tier": "y"})
+    write("alice", properties={"tier": "z"})
+    assert shown("alice") == {**alices, "tier": "z"}
+    assert shown("bob") == {**bobs, "name": "bobs new name", "tier": "y"}
     # An import's words are everyone's who may read it, whoever wrote before.
     write(None, name="the name", summary="its summary")
     public = {
@@ -2107,13 +2130,70 @@ def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
         "summary": "its summary",
         "description": "its summary",
     }
-    assert shown("alice") == {**public, "tier": "x"}
-    assert shown("bob") == public
-    write("alice", name="a private name")
-    assert shown("bob") == public
+    assert shown("alice") == {**public, "tier": "z"}
+    assert shown("bob") == {**public, "tier": "y"}
+    # A name alone does not hide the import's summary from who gave it.
+    write("alice", name="alices again")
+    assert shown("alice") == {**public, "name": "alices again", "tier": "z"}
+    assert shown("bob") == {**public, "tier": "y"}
+    # Importing the same words again takes no one's own; new ones replace them.
+    write(None, name="the name", summary="its summary")
+    assert shown("alice")["name"] == "alices again"
+    write(None, name="its new name", summary="its summary")
+    public["name"] = "its new name"
+    assert shown("alice") == {**public, "tier": "z"}
     # Read to feed new work, a note's values stay with the note.
     host.reuse = True
-    assert shown("alice") == public
+    assert shown("alice") == shown("bob") == public
+
+
+def test_a_correction_keeps_no_evidence_of_another_authors():
+    """A correction is stored with the evidence of those before it. What a
+    note corrected, and why, is its author's alone."""
+    host = _Host(definition=protocols_definition())
+    # A run that feeds new work still builds on its author's own words.
+    host.reuse = True
+    field = protocol_entity(
+        "ProtocolField",
+        properties={
+            "message_key": FIXTURE["names"]["request"],
+            "path": "header.Extra",
+            "type": "uint8",
+        },
+    )
+
+    def write(who: str, op: str, subject: dict, **fields) -> None:
+        host.author, host.viewer = NoteAuthor(who), who
+        operation = {"op": op, "subgraph": "protocols", "subject": subject, **fields}
+        plan = host.runtime.propose(
+            {"operations": [operation]}, pot_id=POT, approved_by=who
+        )
+        assert plan.ok, plan
+        assert host.runtime.commit(plan.plan_id, pot_id=POT, approved_by=who).ok
+
+    def correct(who: str, **patch) -> None:
+        shared = FIXTURE["evidence"]
+        evidence = {**shared, "metadata": {**shared["metadata"], "seen_by": who}}
+        target = {"key": field["key"], "type": "ProtocolField"}
+        write(who, "patch_entity", target, patch=patch, evidence=[evidence])
+
+    write("alice", "upsert_entity", field)
+    correct("alice", type="uint16")
+    correct("bob", type="uint32")
+    correct("bob", byte_offset=3)
+    host.reuse = False
+    for who, type_, corrected in (
+        ("alice", "uint16", {"type"}),
+        ("bob", "uint32", {"type", "byte_offset"}),
+    ):
+        host.viewer = who
+        props = host.runtime.backend.claim_query.entity_properties(
+            pot_id=POT, entity_key=field["key"]
+        )
+        assert props["type"] == type_
+        evidence = props["correction_evidence"]
+        assert set(evidence) == corrected
+        assert {item["seen_by"] for kept in evidence.values() for item in kept} == {who}
 
 
 async def test_a_commit_does_not_name_an_end_it_left_alone(tmp_path):

@@ -31,7 +31,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from .graph_entity_summary import merge_entity_display_properties
+from .graph_entity_summary import (
+    compact_entity_summary,
+    merge_entity_display_properties,
+)
 from .graph_journal import CommitReceipt, FieldValue, JournalRecord, RecordChange
 from .ports.claim_query import (
     ClaimQueryFilter,
@@ -62,6 +65,12 @@ PARTIAL_PROPERTY = "prov_partial"
 #: from a source, or from before notes were recorded.
 NOTE_VALUES_PROPERTY = "prov_note_values"
 
+#: What notes wrote about an entity where it already had a value someone else
+#: gave it, as JSON text: each author's own values by name. Kept only while
+#: notes are their authors' own; each is shown to its author alone, in place
+#: of the entity's.
+NOTE_VERSIONS_PROPERTY = "prov_note_versions"
+
 #: Recorded for a write tied to no source whose author the host does not
 #: name. It hides nothing: what records only it is shown.
 #: Upper case, so no normalized repository can equal it.
@@ -74,7 +83,11 @@ RECORDED_PROPERTIES = (
     AUTHORS_PROPERTY,
     PARTIAL_PROPERTY,
     NOTE_VALUES_PROPERTY,
+    NOTE_VERSIONS_PROPERTY,
 )
+
+#: What an element records about its notes that no filtered read shows.
+_UNSHOWN = frozenset({NOTE_VALUES_PROPERTY, NOTE_VERSIONS_PROPERTY})
 
 #: What an entity keeps that nobody wrote about it.
 _ENTITY_IDENTITY = frozenset(
@@ -223,10 +236,35 @@ def _note_values(properties: Mapping[str, Any] | None) -> dict[str, set[str]] | 
     return out
 
 
+def _note_versions(properties: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Each author's own values for an entity, where they are not its own."""
+    return json.loads((properties or {}).get(NOTE_VERSIONS_PROPERTY) or "{}")
+
+
+def _as_author_sees(
+    properties: Mapping[str, Any],
+    written: Mapping[str, set[str]],
+    author: str | None,
+) -> dict[str, Any]:
+    """An entity with what sources and ``author``'s notes wrote about it."""
+    mine = _note_versions(properties).get(author, {}) if author else {}
+    return {
+        name: value
+        for name, value in {**properties, **mine}.items()
+        if name not in _UNSHOWN
+        and (
+            value is not None
+            if name in mine
+            else name not in written or author in written[name]
+        )
+    }
+
+
 def own_values(
     properties: Mapping[str, Any], allowed: AllowedSources | None
 ) -> Mapping[str, Any]:
-    """A shown entity without the values other people's notes gave it.
+    """A shown entity with the reader's own values, and none that other
+    people's notes gave it.
 
     Only when notes are their authors' own. Where it is not known who wrote
     a value, it shows only on an entity no one else's note touched.
@@ -244,12 +282,31 @@ def own_values(
         if theirs and reads_notes:
             return properties
         return {k: v for k, v in properties.items() if not _is_authored(k)}
-    return {
-        name: value
-        for name, value in properties.items()
-        if name != NOTE_VALUES_PROPERTY
-        and (name not in written or (reads_notes and allowed.viewer in written[name]))
-    }
+    return _as_author_sees(properties, written, allowed.viewer if reads_notes else None)
+
+
+class WriterView:
+    """Stored entities as a write's own author may read them, for the values
+    a write builds from stored ones: it sees every element, but may not copy
+    another author's words into its own."""
+
+    def __init__(
+        self,
+        query: ClaimQueryPort,
+        allowed: Callable[[str], AllowedSources | None] | None,
+    ) -> None:
+        self._query = query
+        self._allowed = allowed
+
+    def entity_properties(self, *, pot_id: str, entity_key: str) -> Mapping[str, Any]:
+        allowed = self._allowed(pot_id) if self._allowed else None
+        if allowed is not None:
+            # An author's own words stay theirs, whatever their run recorded.
+            allowed = replace(allowed, complete_notes_only=False)
+        return own_values(
+            self._query.entity_properties(pot_id=pot_id, entity_key=entity_key),
+            allowed,
+        )
 
 
 def provenance_of(properties: Mapping[str, Any] | None) -> Provenance:
@@ -340,8 +397,9 @@ def record_sources(
     callback records nothing.
 
     With ``own_notes`` (notes are their authors' own) a note leaves the
-    values an entity has from anyone else as they are: replacing one would
-    take it from everyone who may not read the note.
+    values an entity has from anyone else as they are, and its own are kept
+    apart as its author's version: replacing one would take it from everyone
+    who may not read the note.
     """
     for item in (*batch.entity_upserts, *batch.edge_upserts):
         for recorded in RECORDED_PROPERTIES:
@@ -365,15 +423,14 @@ def record_sources(
     from_note = ident is None and not name
     for item in batch.entity_upserts:
         stored = entities.get(item.entity_key)
-        written = _written_values(
+        values = _written_values(
             item,
             stored,
             author=(note.actor if note else "") if from_note else None,
             own_notes=own_notes,
         )
         item.properties.update(_extended(stored, name, ident, note))
-        if written is not None:
-            item.properties[NOTE_VALUES_PROPERTY] = written
+        item.properties.update(values)
         entities[item.entity_key] = {**(stored or {}), **item.properties}
     kept = [
         edge.resolution.record_id
@@ -408,11 +465,11 @@ def _written_values(
     *,
     author: str | None,
     own_notes: bool,
-) -> list[str] | None:
-    """Who wrote each value an entity keeps from notes once ``item`` is stored,
-    or ``None`` when no note ever touched it. ``author`` is ``None`` for a
-    source. With ``own_notes`` it takes from ``item`` what a note may not
-    replace."""
+) -> dict[str, Any]:
+    """What to record of who wrote each value an entity keeps from notes once
+    ``item`` is stored: nothing when no note ever touched it. ``author`` is
+    ``None`` for a source. With ``own_notes`` it takes from ``item`` what a
+    note may not replace, and records it as the author's version."""
     stored = stored or {}
     written = _note_values(stored)
     if written is None:
@@ -421,14 +478,33 @@ def _written_values(
         if NO_REPOSITORY in repositories_of(stored) or len(known) != 1:
             known = ("",)
         written = {key: set(known) for key in stored if _is_authored(key)}
-    elif author is None and not written:
-        return None if NOTE_VALUES_PROPERTY not in stored else []
+    versions = _note_versions(stored)
+    if author is None and not written and not versions:
+        return {NOTE_VALUES_PROPERTY: []} if NOTE_VALUES_PROPERTY in stored else {}
+    # One the host did not name is no one to show a version to.
+    mine = versions.setdefault(author, {}) if author else {}
+    seen = _as_author_sees(stored, written, author)
     values = _values_as_stored(item)
     refused = set()
     for key, value in values.items():
         had = stored.get(key)
         if key in _DISPLAY and had == item.entity_key:
             had = None  # What a store fills in when nobody wrote one.
+        if (
+            own_notes
+            and author is not None
+            and had not in (None, value)
+            and written.get(key) != {author}
+        ):
+            refused.add(key)
+            if not _only_named(key, values, seen, item.entity_key):
+                mine[key] = value
+            continue
+        mine.pop(key, None)
+        if value != had and author is None:
+            # A source's new value is everyone's, as it is where no one noted.
+            for version in versions.values():
+                version.pop(key, None)
         if author is None:
             written.pop(key, None)
         elif had is None:
@@ -437,8 +513,6 @@ def _written_values(
         elif value == had:
             if key in written:
                 written[key].add(author)
-        elif own_notes and written.get(key) != {author}:
-            refused.add(key)
         elif value is None:
             written.pop(key, None)
         else:
@@ -452,7 +526,28 @@ def _written_values(
             else:
                 item.properties[key] = value
         item.preserve_labels, item.labels = True, ()
-    return sorted(f"{key}={who}" for key, whose in written.items() for who in whose)
+    out: dict[str, Any] = {
+        NOTE_VALUES_PROPERTY: sorted(
+            f"{key}={who}" for key, whose in written.items() for who in whose
+        )
+    }
+    versions = {who: theirs for who, theirs in versions.items() if theirs}
+    if versions or NOTE_VERSIONS_PROPERTY in stored:
+        out[NOTE_VERSIONS_PROPERTY] = json.dumps(versions, default=str, sort_keys=True)
+    return out
+
+
+def _only_named(
+    key: str, values: Mapping[str, Any], seen: Mapping[str, Any], entity_key: str
+) -> bool:
+    """Whether a note's summary or description is only the name it gave, made
+    up for want of a better one, where its author sees a better one."""
+    return (
+        key in ("summary", "description")
+        and values[key] == compact_entity_summary(values.get("name"))
+        and seen.get(key)
+        not in (None, entity_key, compact_entity_summary(seen.get("name")))
+    )
 
 
 def _values_as_stored(item: EntityUpsert) -> dict[str, Any]:
@@ -1157,7 +1252,7 @@ def only_allowed_sources(change: RecordChange, allowed: AllowedSources) -> Recor
             if ("properties", name) in _PROVENANCE_PATHS
             else value
             for name, value in properties.items()
-            if name != NOTE_VALUES_PROPERTY
+            if name not in _UNSHOWN
         }
         return replace(item, fields={**item.fields, "properties": cleaned})
 
@@ -1176,7 +1271,7 @@ def only_allowed_sources(change: RecordChange, allowed: AllowedSources) -> Recor
             if field.path in _PROVENANCE_PATHS
             else field
             for field in change.fields
-            if field.path != ("properties", NOTE_VALUES_PROPERTY)
+            if field.path[-1] not in _UNSHOWN
         ),
         before_record=record(change.before_record),
         after_record=record(change.after_record),
@@ -1230,7 +1325,9 @@ def visible_restore(
         )
     }
     return tuple(
-        withhold_values(c, keep_after=False) if c.record_id in knew else c
+        only_allowed_sources(
+            withhold_values(c, keep_after=False) if c.record_id in knew else c, allowed
+        )
         for c in changes
     )
 
@@ -1242,6 +1339,7 @@ __all__ = [
     "REPOSITORIES_PROPERTY",
     "SOURCES_PROPERTY",
     "AllowedSources",
+    "WriterView",
     "allowed_for_read",
     "allowed_lookup",
     "checked_source_id",

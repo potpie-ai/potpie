@@ -96,6 +96,7 @@ from .mutation_preparation import propose_mutation
 from .ports.claim_query import AllowedSources
 from .repository_visibility import (
     NoteAuthor,
+    WriterView,
     allowed_for_read,
     documents_hidden,
     note_shown,
@@ -211,7 +212,7 @@ class GraphWorkbenchService(GraphCommitSurface):
                 request,
                 plan,
                 definition=self.definition,
-                claim_query=self.backend.claim_query,
+                claim_query=WriterView(self.backend.claim_query, self.allowed_sources),
             )
         )
         self.default_plan_ttl_seconds = (

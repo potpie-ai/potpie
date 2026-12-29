@@ -456,10 +456,12 @@ def test_falkordb_shows_a_notes_values_on_a_shared_entity_only_to_its_author(gra
     write("alice", name="her name", summary="her words")
     write("bob", name="his name")
     assert shown("alice") == ("her name", "her words", "her words")
-    assert shown("bob") == (None, None, None)
+    assert shown("bob") == ("his name", "his name", "his name")
     write(None, name="the name", description="the words")
-    write("alice", name="her name")
     assert shown("alice") == shown("bob") == ("the name", "the words", "the words")
+    write("alice", name='her "name", again')
+    assert shown("alice") == ('her "name", again', "the words", "the words")
+    assert shown("bob") == ("the name", "the words", "the words")
 
 
 def test_a_path_names_the_source_of_each_step(graph):
