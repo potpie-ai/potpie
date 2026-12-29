@@ -1058,6 +1058,19 @@ def visible_receipt(
             allowed,
         )
     }
+    # An end this commit left alone may carry a name someone else gave it.
+    withheld.update(
+        endpoint
+        for endpoint in kept - {c.record_id for c in (*semantic, *audit)}
+        if disallowed_knew(
+            (
+                entities.get(
+                    entity_keys.get(endpoint, contexts[endpoint]["logical_key"])
+                ),
+            ),
+            allowed,
+        )
+    )
     renamed = {
         c.record_id
         for c in semantic

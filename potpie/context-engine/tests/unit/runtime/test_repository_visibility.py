@@ -2116,6 +2116,32 @@ def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
     assert shown("alice") == public
 
 
+async def test_a_commit_does_not_name_an_end_it_left_alone(tmp_path):
+    """A commit names the ends of the claims it changed. One it did not write
+    to may be named by someone else's note."""
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    host.author = NoteAuthor("bob")
+    host.write(None, "service:b", name="bobs name")
+    host.author = NoteAuthor("alice")
+    host.write(None, "service:b", subject="service:c")
+    retract = {**_link("x"), "op": "retract_claim", "reason": "gone"}
+    retract["subject"] = {"key": "service:c", "type": "Service"}
+    plan = host.runtime.propose(
+        {"operations": [retract]}, pot_id=POT, approved_by="alice"
+    )
+    done = host.runtime.commit(plan.plan_id, pot_id=POT, approved_by="alice")
+    assert done.ok, done
+    host.viewer, host.allowed_ids = "alice", [1]
+    commits = host.runtime.commit_service
+    page = await commits.commits_async(pot_id=POT)
+    assert len(page["headers"]) == 2
+    for header in page["headers"]:
+        shown = await commits.commit_show_async(header["commit_id"], pot_id=POT)
+        assert shown["ok"] and "service:b" in repr(shown["display_context"])
+        assert "bobs name" not in repr(shown)
+
+
 def test_what_was_noted_before_values_named_their_authors_shows_to_one_author():
     host = _Host()
     host.author = NoteAuthor("alice")
