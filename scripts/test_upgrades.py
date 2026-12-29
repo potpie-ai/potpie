@@ -1,22 +1,25 @@
-"""Upgrade a home written by each published Potpie release to the code under test.
+"""Upgrade a home written by each published Potpie release to the native one.
 
-For every final release since 2.0.0, in a fresh home:
+For every Python release since 2.0.0, in a fresh home:
 
 1. install that release, with its dependencies frozen at its release date;
 2. run ``setup``, record a learning, and leave a graph plan proposed but not
    committed, as a user mid-task would;
-3. stop that release's daemon and start the new one, which upgrades the home,
-   or, with ``--old-daemon-running``, leave it running for the new release's
-   first command to replace (or keep until ``daemon restart`` when compatible
-   or the same release), as an in-place upgrade does;
-4. check the new release reads the old learning, writes a new one, and stamps
-   the home with its format. The plan is not committed: a plan an older release
-   proposed may be refused, and proposing it again is the expected recovery.
+3. stop that release's daemon, or, with ``--old-daemon-running``, let the native
+   ``daemon stop`` do it;
+4. check that every native command except ``setup`` refuses the home, and that
+   ``setup`` upgrades it;
+5. put the backup back, let the old release read and write again, and upgrade
+   once more;
+6. check that the native release reads the old learning, writes a new one, and
+   refuses the old plan and a restore that would lose the new write;
+7. check that a damaged backup, a lost catalog and a lost ``format.json`` stop
+   it before it changes anything.
 
 Usage::
 
-    python -I scripts/test_upgrades.py --new <python of a venv with the new
-        potpie> --work <dir> [--backend falkordb|embedded|ladybug]
+    python -I scripts/test_upgrades.py --native <folder with the programs>
+        --work <dir> [--backend falkordb|embedded|ladybug]
         [--from 2.0.1 ...] [--old-daemon-running]
 
 A release's venv is reused when ``<work>/venvs/<version>`` already exists.
@@ -26,46 +29,28 @@ Exits non-zero when any step of any upgrade fails.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 FIRST_RELEASE = (2, 0, 0)
 # Backends an older release did not offer are skipped for it, not failed.
 BACKEND_SINCE = {"falkordb": (2, 0, 0), "embedded": (2, 0, 0), "ladybug": (2, 0, 2)}
 TIMEOUT_S = 300
-_INCOMPATIBLE_ERROR_CODES = frozenset(
-    {"operation_catalog_mismatch", "protocol_version_incompatible"}
-)
 
 
 def _version(text: str) -> tuple[int, ...] | None:
     parts = text.split(".")
     return tuple(map(int, parts)) if all(p.isdigit() for p in parts) else None
-
-
-def _installed_version(python: Path) -> tuple[int, ...] | None:
-    done = subprocess.run(
-        [
-            str(python),
-            "-c",
-            "from importlib.metadata import version; print(version('potpie'))",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-    match = re.match(r"\d+(?:\.\d+)*", done.stdout.strip())
-    return tuple(map(int, match.group().split("."))) if match else None
 
 
 def published_releases() -> dict[str, str]:
@@ -122,14 +107,10 @@ class Upgrade:
         work: Path,
         backend: str | None,
         *,
-        old_daemon_running: bool = False,
-        old_version: tuple[int, ...] | None = None,
-        new_version: tuple[int, ...] | None = None,
+        old_daemon_running: bool,
     ) -> None:
         self.label = label
         self.old_daemon_running = old_daemon_running
-        self.old_version = old_version
-        self.new_version = new_version
         root = work / "homes" / (label + ("-running" if old_daemon_running else ""))
         shutil.rmtree(root, ignore_errors=True)
         self.repo = root / "repo"
@@ -207,22 +188,21 @@ class Upgrade:
         done = self.run(
             potpie,
             step,
-            "--json",
-            "search",
-            "Upgrade marker",
+            *_SEARCH,
             "--include",
             "prior_bugs",
         )
         return done.stdout
 
 
-def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
+def write_with(old: Path, case: Upgrade) -> tuple[str | None, str | None]:
+    """Use the old release, and return its pot and a plan that stays open."""
     setup = ["setup", "--repo", ".", "--yes", "--embeddings", "local"]
     if case.backend:
         setup += ["--backend", case.backend]
     case.run_quietly(old, "old: telemetry off", "telemetry", "disable", stdin="")
     if case.run(old, "old: setup", *setup).returncode:
-        return case.failures
+        return None, None
     case.run(
         old,
         "old: record",
@@ -258,181 +238,116 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
             if plan_id := _find(proposed, "plan_id"):
                 break
     case.check("old: plan proposed", plan_id is not None, "(no plan id)")
+    return pot_id, plan_id
+
+
+def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
+    pot_id, plan_id = write_with(old, case)
+    if case.failures or pot_id is None or plan_id is None:
+        return case.failures
+    reader = old.parent / ("python.exe" if os.name == "nt" else "python")
+    setup = ["--json", "setup", "--repo", ".", "--reader", str(reader)]
+    setup += ["--agent", "default"]
+
+    def refused(step: str, code: str, *args: str) -> None:
+        _refused(new, case, step, code, *args)
+
     if case.old_daemon_running:
-        # As an in-place upgrade leaves it: the new release's first command
-        # finds the old daemon and has to replace it, or say how.
-        replace_running_daemon(old, new, case)
+        old_pid = _recorded_pid(case.home)
+        case.check("old: daemon still running", _alive(old_pid), f"({old_pid})")
+        refused("setup with the old daemon", "potpie daemon stop", *setup)
+        stopped = case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
+        if stopped.returncode and _is_old_daemon(old_pid):
+            # 2.0.0 speaks another protocol. A person ends it.
+            _end_process(old_pid)
+        deadline = time.monotonic() + 30
+        while _alive(old_pid) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        case.check("new: old daemon stopped", not _alive(old_pid), f"({old_pid})")
     else:
-        # Not fatal: 2.0.1's stop sometimes times out after the daemon is gone.
-        # A daemon still running makes the new release's start fail instead.
         case.run_quietly(old, "old: daemon stop", "daemon", "stop", stdin="")
-        case.run(new, "new: daemon start", "daemon", "start")
+        refused("a command before setup", "home_needs_upgrade", *_SEARCH)
+
+    if case.run(new, "new: setup", *setup).returncode:
+        return case.failures
+    if go_back(old, new, case) or case.run(new, "new: setup again", *setup).returncode:
+        return case.failures
+    kept = case.search(new, "new: search")
     case.check(
-        "new: reads old learning",
-        "alpha" in case.search(new, "new: search"),
-        "(alpha not found)",
+        "new: reads what the old release wrote",
+        "alpha" in kept and "gamma" in kept,
+        "(alpha or gamma missing)",
     )
-    case.run(
-        new,
-        "new: record",
-        "record",
-        "--type",
-        "fix",
-        "--summary",
-        "Upgrade marker beta: the new release wrote this",
-    )
+    commit = ["--json", "graph", "commit", plan_id, "--pot", pot_id]
+    refused("the old plan", "conflict", *commit)
+    beta = "Upgrade marker beta: the new release wrote this"
+    case.run(new, "new: record", "record", "--type", "fix", "--summary", beta)
     found = case.search(new, "new: search again")
     case.check(
         "new: reads both learnings",
         "alpha" in found and "beta" in found,
         "(alpha or beta missing)",
     )
-    marker = case.home / "format.json"
-    case.check("new: home stamped", marker.exists(), "(no format.json)")
+    marker = json.loads((case.home / "format.json").read_text(encoding="utf-8"))
+    case.check("new: home has format 4", marker["format"] == 4, f"({marker})")
     case.run(new, "new: daemon stop", "daemon", "stop")
+    refused("a restore that would lose a write", "home_has_new_writes", *_RESTORE)
+    with _hidden(case.home / "pots.json"):
+        refused("a restore without the catalog", "catalog_incomplete", *_RESTORE)
+    with _hidden(case.home / "format.json"):
+        refused("setup without the marker", "is lost or older than its data", *setup)
+    found = case.search(new, "new: search after the refusals")
+    case.check("new: still has both", "alpha" in found and "beta" in found, "(lost)")
+    case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
     return case.failures
 
 
-def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
-    """The new release's first command meets the old release's daemon.
+def _refused(new: Path, case: Upgrade, step: str, code: str, *args: str) -> None:
+    done = case.run_quietly(new, f"new: {step}", *args, stdin="")
+    case.check(
+        f"new: {step} is refused",
+        done.returncode != 0 and code in done.stdout,
+        f"({code} missing: {(done.stdout + done.stderr).strip()[-300:]})",
+    )
 
-    It replaces an incompatible older daemon automatically. One from 2.0.0 it
-    cannot stop: it must say so, name the process, and leave that daemon's
-    records alone, and after the person ends that process the next command must
-    work. A compatible daemon, or an incompatible one from the same or newer
-    release, is left alone until ``potpie daemon restart`` replaces it.
-    """
-    old_pid = _recorded_pid(case.home)
-    # Without a live old daemon, a fresh one would read as a replacement.
+
+@contextlib.contextmanager
+def _hidden(path: Path) -> Iterator[None]:
+    """Takes a file away, and puts it back over what is there then."""
+    aside = path.with_name(path.name + ".aside")
+    path.rename(aside)
+    try:
+        yield
+    finally:
+        aside.replace(path)
+
+
+def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
+    """Undo the upgrade, and use the old release as if it never happened."""
+    case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
+    backup = [one for one in (case.home / "backups").rglob("*") if one.is_file()]
+    with _hidden(max(backup, key=lambda one: one.stat().st_size)):
+        _refused(new, case, "a restore from half a backup", "backup_damaged", *_RESTORE)
+    case.run(new, "new: restore", *_RESTORE)
+    if case.backend:
+        # 2.0.0 to 2.0.2 forget the backend of `setup` when their daemon stops.
+        case.env["CONTEXT_ENGINE_BACKEND"] = case.backend
+    # They also do not start a daemon for a command.
+    case.run_quietly(old, "old again: daemon start", "daemon", "start", stdin="")
     case.check(
-        "old: daemon still running",
-        old_pid is not None and _alive(old_pid),
-        f"(recorded pid {old_pid})",
+        "old again: reads its learning",
+        "alpha" in case.search(old, "old again: search"),
+        "(alpha not found)",
     )
-    if old_pid is None or not _alive(old_pid):
-        return
-    is_legacy = case.label.startswith("2.0.0")
-    compatible_before = False
-    if not is_legacy:
-        before_done = case.run_quietly(
-            new,
-            "new: daemon status before search",
-            "--json",
-            "daemon",
-            "status",
-            stdin="",
-        )
-        before = case.json_of(before_done)
-        before = before.get("result", before)
-        if not isinstance(before, dict):
-            before = {}
-        compatible_before = (
-            before_done.returncode == 0
-            and bool(before.get("ready"))
-            and before.get("compatible") is True
-            and before.get("pid") == old_pid
-        )
-    first = case.run_quietly(
-        new, "new: first command", "--json", "search", "Upgrade marker", stdin=""
-    )
-    if is_legacy:
-        said = first.stdout + first.stderr
-        named = (
-            first.returncode != 0
-            and "2.0.0" in said
-            and str(old_pid) in said
-            and _recorded_pid(case.home) == old_pid
-        )
-        case.check(
-            "new: names the 2.0.0 daemon",
-            named,
-            f"(exit {first.returncode}: {said.strip()[-300:]})",
-        )
-        # Only the daemon this case started, and only once it was named: a
-        # PID read earlier may belong to another process by now.
-        if not named:
-            return
-        if not _is_old_daemon(old_pid):
-            case.failures.append(f"new: 2.0.0 daemon {old_pid} gone before ending it")
-            return
-        _end_process(old_pid)
-        case.run(new, "new: command after ending it", "search", "Upgrade marker")
-    elif first.returncode:
-        same_or_newer = (
-            case.old_version is not None
-            and case.new_version is not None
-            and case.old_version >= case.new_version
-        )
-        if same_or_newer and not compatible_before:
-            payload = case.json_of(first)
-            error = (
-                payload.get("error")
-                if isinstance(payload.get("error"), dict)
-                else payload
-            )
-            code = error.get("code") if isinstance(error, dict) else None
-            detail = error.get("detail") if isinstance(error, dict) else None
-            next_action = (
-                payload.get("recommended_next_action")
-                or (
-                    error.get("recommended_next_action")
-                    if isinstance(error, dict)
-                    else None
-                )
-                or ""
-            )
-            guidance = " ".join(str(next_action).split())
-            asked = (
-                code in _INCOMPATIBLE_ERROR_CODES
-                and "potpie daemon restart" in guidance
-                and str(old_pid) in guidance
-                and isinstance(detail, dict)
-                and detail.get("pid") == old_pid
-                and _recorded_pid(case.home) == old_pid
-                and _alive(old_pid)
-            )
-            case.check(
-                "new: asks to restart same-version daemon",
-                asked,
-                f"(exit {first.returncode}: {(first.stdout + first.stderr).strip()[-300:]})",
-            )
-            if not asked:
-                return
-            case.run(new, "new: daemon restart", "daemon", "restart")
-        else:
-            case.failures.append(f"new: first command exited {first.returncode}")
-            print("    " + (first.stdout + first.stderr).strip()[-1500:], flush=True)
-    status = case.json_of(
-        case.run(new, "new: daemon status", "--json", "daemon", "status")
-    )
-    status = status.get("result", status)
-    if compatible_before:
-        kept = (
-            first.returncode == 0
-            and bool(status.get("ready"))
-            and status.get("compatible") is True
-            and status.get("pid") == old_pid
-            and _alive(old_pid)
-        )
-        case.check(
-            "new: compatible daemon kept",
-            kept,
-            f"(exit {first.returncode}, status {status}, old pid {old_pid} alive: {_alive(old_pid)})",
-        )
-        if not kept:
-            return
-        case.run(new, "new: daemon restart", "daemon", "restart")
-        status = case.json_of(
-            case.run(new, "new: daemon status", "--json", "daemon", "status")
-        )
-        status = status.get("result", status)
-    case.check(
-        "new: old daemon replaced",
-        bool(status.get("ready"))
-        and status.get("pid") != old_pid
-        and not _alive(old_pid),
-        f"(status {status}, old pid {old_pid} alive: {_alive(old_pid)})",
-    )
+    gamma = "Upgrade marker gamma: the old release wrote this after going back"
+    case.run(old, "old again: record", "record", "--type", "fix", "--summary", gamma)
+    case.run_quietly(old, "old again: daemon stop", "daemon", "stop", stdin="")
+    case.env.pop("CONTEXT_ENGINE_BACKEND", None)
+    return case.failures
+
+
+_RESTORE = ("--json", "setup", "--restore-backup")
+_SEARCH = ("--json", "search", "Upgrade marker")
 
 
 def _recorded_pid(home: Path) -> int | None:
@@ -568,10 +483,10 @@ def _mutation(pot_id: str | None) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--new",
+        "--native",
         type=Path,
         required=True,
-        help="python of a venv with the potpie under test",
+        help="folder with the native programs under test",
     )
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--backend", choices=sorted(BACKEND_SINCE))
@@ -585,13 +500,13 @@ def main() -> int:
         "--old-daemon-running",
         action="store_true",
         help=(
-            "leave the old release's daemon running, as an in-place upgrade "
-            "does, instead of stopping it first"
+            "leave the old release's daemon running for the native release to "
+            "stop, instead of stopping it first"
         ),
     )
     args = parser.parse_args()
-    new = args.new.parent / ("potpie.exe" if os.name == "nt" else "potpie")
-    new_version = _installed_version(args.new)
+    name = "potpie.exe" if os.name == "nt" else "potpie"
+    new = args.native.resolve() / name
     releases = published_releases()
     versions = args.versions or list(releases)
     since = BACKEND_SINCE.get(args.backend or "falkordb", FIRST_RELEASE)
@@ -610,8 +525,6 @@ def main() -> int:
             args.work,
             args.backend,
             old_daemon_running=args.old_daemon_running,
-            old_version=old_version,
-            new_version=new_version,
         )
         failures = upgrade(old, new, case)
         if failures:

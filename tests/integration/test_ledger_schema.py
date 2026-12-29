@@ -216,7 +216,7 @@ def test_replay_gap_preserves_consumer_cursor_until_repair(
 
     from event_ledger.app import build_app
     from event_ledger.store import Binding
-    from potpie.runtime.ledger_follow import (
+    from tests.support.ledger_follow import (
         journal_cursor,
         open_journal,
         publish_page,
@@ -425,7 +425,7 @@ def test_reinstall_replays_every_event_even_with_a_plausible_old_cursor(
     from fastapi.testclient import TestClient
     from event_ledger.app import build_app
     from event_ledger.store import Binding, Store
-    from potpie.runtime.ledger_follow import open_journal, sync_page
+    from tests.support.ledger_follow import open_journal, sync_page
 
     feed, _, source = store.key
     token = secrets.token_urlsafe(32)
@@ -797,7 +797,7 @@ def test_expired_cursor_requires_consent_and_deduplicates_late_retries(
     from event_ledger import admin
     from event_ledger.store import Binding
     from event_ledger.app import build_app
-    from potpie.runtime.ledger_follow import open_journal, sync_page, journal_cursor
+    from tests.support.ledger_follow import open_journal, sync_page, journal_cursor
     import httpx2
 
     monkeypatch.setenv("DATABASE_URL", store.dsn)
