@@ -223,6 +223,7 @@ expect_violation HomeUpgrade HomeUpgradeLate.cfg NothingOnlyInBackup
 echo "== Home recovery across repeated process kills =="
 run_tlc HomeRecovery HomeRecovery.cfg
 counterexample HomeRecovery NoOrphan StageSettings
+counterexample HomeRecovery Ready SyncRetry
 counterexample HomeRecovery NoFalseLateWrite AtomicMove
 counterexample HomeRecovery NoFalseLateWrite StageFence
 counterexample HomeRecovery WholeOnReturn DetachFence

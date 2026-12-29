@@ -50,6 +50,9 @@ def check(work, restoring):
     command = restore if restoring else upgrade
     env = {"HOME": str(work), "PATH": os.defpath}
 
+    def syncs_backups(line):
+        return line.startswith("fsync(") and f"<{home / 'backups'}>" in line
+
     def run(args, *, kill=False):
         result = subprocess.run(
             args, cwd=work, env=env, capture_output=True, timeout=60
@@ -71,10 +74,11 @@ def check(work, restoring):
         start = home.rename(work / "upgraded")
     prefix = ["strace", "-qq", "-o", trace, "-e", f"trace={CALLS}"]
     shutil.copytree(start, home, symlinks=True)
-    run([*prefix, *command])
+    run([*prefix, "-y", *command])
     cuts = list(boundaries(trace))
     if not restoring:
         assert any(call.startswith("symlink") for call, _ in cuts)
+        assert any(syncs_backups(line) for _, line in cuts)
     for required in ("rename", "write", "fsync"):
         assert any(call.startswith(required) for call, _ in cuts), required
     for cut, line in cuts:
@@ -83,7 +87,12 @@ def check(work, restoring):
         try:
             run([*prefix, "-e", f"inject={cut}", *command], kill=True)
             if not restoring:
-                run(upgrade)
+                if syncs_backups(line):
+                    # The rename is visible, but the interrupted sync never ran.
+                    run([*prefix, "-y", *upgrade])
+                    assert any(syncs_backups(retry) for _, retry in boundaries(trace))
+                else:
+                    run(upgrade)
                 marker = json.loads((home / "format.json").read_text())
                 assert marker["upgrade"]["late"] == []
                 assert list((home / "backups").iterdir()) == [

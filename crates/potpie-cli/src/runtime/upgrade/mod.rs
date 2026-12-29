@@ -795,9 +795,10 @@ fn finish(
     let staged = stores.join(STAGED_SETTINGS);
     if is_there(&staged)? {
         fs::rename(&staged, &backup).map_err(|error| io(&backup, error))?;
-        sync_folder(&home.join("backups"))?;
-        sync_folder(&stores)?;
     }
+    // A retry can see the rename before either directory was synced.
+    sync_folder(&home.join("backups"))?;
+    sync_folder(&stores)?;
     let staged = stores.join(STAGED_FENCE);
     remove(&staged)?;
     for (name, _, fence) in OLD {

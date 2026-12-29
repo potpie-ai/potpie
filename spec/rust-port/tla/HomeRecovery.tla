@@ -4,7 +4,7 @@
 \* until the folder sync and marker write. HomeUpgrade checks the writer,
 \* guard and damage cases. Here the files are intact and the locks held.
 EXTENDS TLC
-CONSTANTS StageSettings, AtomicMove, StageFence, DetachFence, RestoreLast
+CONSTANTS StageSettings, SyncRetry, AtomicMove, StageFence, DetachFence, RestoreLast
 VARIABLES pc, disk, original, late
 vars == <<pc, disk, original, late>>
 
@@ -38,7 +38,13 @@ Switch ==
      /\ Go("publish", [disk EXCEPT !.marker = "switched"])
 
 Finish ==
+  \* The backup name is visible after rename, even on a retry where the
+  \* process died before syncing its parent directory on Unix.
   \/ /\ pc = "publish"
+     /\ IF disk.settings = "staged"
+           THEN Go("sync", [disk EXCEPT !.settings = "visible"])
+           ELSE Go(IF SyncRetry THEN "sync" ELSE "move", disk)
+  \/ /\ pc = "sync"
      /\ Go("move", [disk EXCEPT !.settings = "backup"])
   \* Rebasing a relative link in place preserves the same data. Without
   \* atomic rename, a kill before unlink leaves what looks like a new write.
