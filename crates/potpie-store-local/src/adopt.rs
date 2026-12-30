@@ -1,7 +1,7 @@
 //! Taking over a whole pot from another store, for the upgrade of a home
 //! (`UPG-6` in `spec/rust-port/core-invariants.md`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use potpie_core::claims::ClaimRow;
 use potpie_core::mutations::MutationBatch;
@@ -12,6 +12,7 @@ use potpie_store::{
 };
 use rusqlite::params;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::db::{is_key, map_heed_err, TxnErr};
@@ -22,15 +23,25 @@ use crate::{decode, encode, write_claim, IndexMoves, LmdbStore};
 /// again. Each list is in the order of its IDs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WholePot {
+    /// Graph version to preserve across migration.
     pub revision: Revision,
+    /// Entity rows with their original identities.
     pub entities: Vec<GraphEntity>,
+    /// Claim incarnations including closed history.
     pub claims: Vec<ClaimRow>,
+    /// Receipts for replaying earlier writes.
     pub receipts: Vec<MutationReceipt>,
+    /// Plan metadata paired with the prepared changes.
     pub plans: Vec<(PlanRecord, MutationBatch)>,
+    /// Review queue including completed items.
     pub inbox: Vec<InboxItem>,
+    /// What the pot had in an older release that none of the lists above can
+    /// hold, under `<kind>/<id>` (`UPG-14`).
+    pub legacy: BTreeMap<String, Value>,
 }
 
 impl WholePot {
+    /// Checks for the default revision and no records, including legacy values.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -72,7 +83,14 @@ impl WholePot {
             one.mutation_id.as_str()
         })?;
         by("plan", &mut self.plans, |one| one.0.plan_id.as_str())?;
-        by("inbox item", &mut self.inbox, |one| &one.item_id)
+        by("inbox item", &mut self.inbox, |one| &one.item_id)?;
+        match self.legacy.keys().find(|key| !is_key(key)) {
+            Some(bad) => {
+                let message = format!("legacy record {bad:?}: a key has 1 to 511 bytes");
+                Err(StoreError::Validation(message))
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -134,6 +152,11 @@ impl LmdbStore {
                     .put(wtxn, &item.item_id, &encode(item)?)
                     .map_err(TxnErr::from_heed)?;
             }
+            for (key, value) in &pot.legacy {
+                db.legacy
+                    .put(wtxn, key, &encode(value)?)
+                    .map_err(TxnErr::from_heed)?;
+            }
             db.write_revision(wtxn, pot.revision)
         })?;
         self.sync_pot(pot_id)
@@ -164,6 +187,15 @@ impl LmdbStore {
                 receipts: all(&db.receipts, txn)?,
                 plans: plans.into_iter().zip(changes).collect(),
                 inbox: all(&db.inbox, txn)?,
+                legacy: {
+                    let stored = db.legacy.iter(txn).map_err(map_heed_err)?;
+                    stored
+                        .map(|item| {
+                            let (key, bytes) = item.map_err(map_heed_err)?;
+                            Ok((key.to_owned(), decode(bytes)?))
+                        })
+                        .collect::<Result<_, StoreError>>()?
+                },
             })
         })?;
         pot.sort()?;

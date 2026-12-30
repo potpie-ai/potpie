@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use clap::Args;
 use potpie_cli::runtime::config::{find_setting, ConfigStore, LocalStateError};
 use potpie_cli::runtime::local::embedding_cache;
+use potpie_cli::runtime::telemetry::events;
 use potpie_cli::runtime::upgrade;
 use potpie_core::repository::RepositoryIdentity;
 use potpie_engine::embed::{
@@ -211,6 +212,8 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
     if let Some(archived) = known.filter(|known| known.archived) {
         return Err(LocalStateError::PotArchived(archived.pot_id).into());
     }
+    let reported = events::setup_plan(&plan, arguments.repo.as_deref(), arguments.yes);
+    events::setup_started(&reported, session.json, arguments.dry_run);
     if arguments.dry_run {
         let steps = STEPS.map(|(step, action, _)| {
             let skips = arguments.in_process && matches!(step, "installer" | "daemon");
@@ -221,6 +224,7 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
                 "skip_reason": skips.then_some("setup starts no daemon"),
             })
         });
+        events::setup_previewed(&reported, &steps);
         let preview = json!({ "dry_run": true, "ok_to_run": true, "plan": plan, "steps": steps });
         return Ok(preview.into());
     }
@@ -232,7 +236,9 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
         keeps_embedder: false,
         is_daemon_old: false,
     };
+    let started = std::time::Instant::now();
     let ok = setup.run_steps(&config, embedder.as_deref()).await;
+    events::setup_completed(&reported, ok, &setup.steps, started);
     let report = json!({
         "ok": ok,
         "plan": plan,
@@ -257,6 +263,9 @@ impl Setup<'_> {
     async fn run_steps(&mut self, config: &ConfigStore, embedder: Option<&str>) -> bool {
         let mut ok = true;
         for (step, _, _) in STEPS {
+            let hard = self.arguments.needs(step, embedder);
+            let started = std::time::Instant::now();
+            events::setup_step_started(step, hard);
             let starts = !self.arguments.in_process;
             let outcome = match step {
                 "migrator.migrate" => self.upgrade_home(),
@@ -272,8 +281,9 @@ impl Setup<'_> {
                 "source" => self.register_repository().await,
                 _ => self.install_skills(),
             };
-            let hard = self.arguments.needs(step, embedder);
             let failed = !self.report(step, hard, outcome);
+            let state = self.steps.last().and_then(|one| one["state"].as_str());
+            events::setup_step_completed(step, state.unwrap_or("failed"), hard, started);
             ok &= !(failed && hard);
             self.keeps_embedder |= failed && hard && step == "embeddings.model";
             if failed && step == "migrator.migrate" {

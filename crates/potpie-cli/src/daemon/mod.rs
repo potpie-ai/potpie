@@ -63,8 +63,10 @@ use tower::Service;
 use crate::daemon::follower::Following;
 use crate::daemon::ui::{build_ui_router, UiAuth, UiState};
 
+/// Startup settings for a single local daemon.
 #[derive(Clone)]
 pub struct DaemonConfig {
+    /// Directory containing the catalog, stores, and private connection files.
     pub home: PathBuf,
     /// When set, bind `POST /v1/operations` to this loopback TCP address instead of UDS.
     pub tcp_addr: Option<SocketAddr>,
@@ -72,12 +74,14 @@ pub struct DaemonConfig {
     pub ui_addr: SocketAddr,
     /// Optional built Vite SPA directory (`ui/dist`).
     pub ui_dist_dir: Option<PathBuf>,
+    /// How LMDB commits survive a crash.
     pub durability: DurabilityMode,
     /// The ledger stream to follow, if there is one.
     pub ledger: Option<Stream>,
 }
 
 impl DaemonConfig {
+    /// Selects strict durability and an ephemeral loopback UI port without starting a listener.
     pub fn for_home(home: impl Into<PathBuf>) -> Self {
         Self {
             home: home.into(),
@@ -92,12 +96,19 @@ impl DaemonConfig {
 
 /// Handle to a running daemon inside this process (used by `potpie-daemon` CLI and tests).
 pub struct RunningDaemon {
+    /// Unique ID of this boot, used to reject stale discovery records.
     pub instance_id: String,
+    /// Resolved home of the running instance.
     pub home: PathBuf,
+    /// Connection metadata published for local clients.
     pub discovery: DaemonDiscovery,
+    /// Bearer credential for this boot. Keep it out of logs.
     pub token: String,
+    /// Base URL of the local graph explorer.
     pub ui_url: String,
+    /// Actual bound address, including the assigned port.
     pub ui_addr: SocketAddr,
+    /// Signal shared by control requests and the process supervisor.
     pub shutdown_signal: Arc<ShutdownSignal>,
     engine: Engine,
     ops_stop: Option<oneshot::Sender<()>>,
@@ -690,7 +701,8 @@ mod tests {
         assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
         assert_eq!(graph["edges"][0]["predicate"], "DEPENDS_ON");
 
-        // The pot picker reads each pot's claim count from `counts`.
+        // Older pages still get every count. The picker asks for names first
+        // and gets the chosen pot's active count with its status.
         let (st, _, body) = http_tcp(
             ui_addr,
             "GET",
@@ -705,10 +717,81 @@ mod tests {
         assert_eq!(pots["pots"][0]["counts"]["claims"], 1, "{pots}");
         assert_eq!(pots["counts_complete"], true);
 
+        let (st, _, body) = http_tcp(
+            ui_addr,
+            "GET",
+            "/ui/api/status?with_active_count=true",
+            &host,
+            &[("cookie", cookie_pair)],
+            vec![],
+        )
+        .await;
+        assert_eq!(st, 200);
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["active_claim_count"], 1);
+
         // Graceful shutdown cleans up discovery.json and credential.
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());
         assert!(!dir.path().join("daemon.credential").exists());
+    }
+
+    #[tokio::test]
+    async fn the_pot_list_does_not_show_an_unread_pot_as_empty() {
+        let dir = tempdir().unwrap();
+        let daemon = RunningDaemon::start(DaemonConfig::for_home(dir.path()))
+            .await
+            .unwrap();
+        let pots = LocalPotCatalog::new(dir.path());
+        let (empty, _) = pots.create("empty", true).unwrap();
+        let (unread, _) = pots.create("unread", false).unwrap();
+        // The store can't open a pot when a file is in the place of its folder.
+        let graphs = crate::runtime::upgrade::stores_folder(dir.path())
+            .unwrap()
+            .join("graphs");
+        let folder = potpie_core::identity::pot_dir_name(&unread.pot_id);
+        std::fs::write(graphs.join(folder), "").unwrap();
+
+        let (status, _, body) = http_tcp(
+            daemon.ui_addr,
+            "GET",
+            "/ui/api/pots?names_only=true",
+            &daemon.ui_addr.to_string(),
+            &[("authorization", &format!("Bearer {}", daemon.token))],
+            vec![],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let names: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let rows = names["pots"].as_array().unwrap();
+        assert!(rows.iter().any(|p| p["name"] == "empty"));
+        assert!(rows.iter().any(|p| p["name"] == "unread"));
+        assert_eq!(names["active"]["id"], empty.pot_id);
+        assert!(rows.iter().all(|p| p.get("counts").is_none()));
+        assert_eq!(names["counts_complete"], false);
+        assert!(!graphs
+            .join(potpie_core::identity::pot_dir_name(&empty.pot_id))
+            .exists());
+
+        let (status, _, body) = http_tcp(
+            daemon.ui_addr,
+            "GET",
+            "/ui/api/pots",
+            &daemon.ui_addr.to_string(),
+            &[("authorization", &format!("Bearer {}", daemon.token))],
+            vec![],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let row = |name: &str| {
+            let rows = listed["pots"].as_array().unwrap();
+            rows.iter().find(|row| row["name"] == name).unwrap()
+        };
+        assert_eq!(row("empty")["counts"]["claims"], 0, "{listed}");
+        assert!(row("unread").get("counts").is_none(), "{listed}");
+        assert_eq!(listed["counts_complete"], false);
+        daemon.shutdown().await;
     }
 
     #[tokio::test]

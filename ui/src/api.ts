@@ -133,10 +133,10 @@ export const api = {
       host,
     }),
 
-  pots: () => jget<PotsResponse>("/pots"),
+  pots: () => jget<PotsResponse>("/pots?names_only=true"),
 
   status: (pot?: string, host?: Origin) =>
-    jget<StatusResponse>(`/status${qs({ pot, host })}`),
+    jget<StatusResponse>(`/status${qs({ pot, host, with_active_count: "true" })}`),
 
   graph: (pot?: string, host?: Origin) =>
     jget<GraphData>(`/graph${qs({ pot, host })}`),

@@ -257,13 +257,22 @@ messages! {
 
         RebuildCommitsRequest {}
 
+        /// A note to translate into a semantic mutation in the selected pot.
+        /// The decoder accepts missing strings, but the engine rejects blank types and summaries.
         RecordRequest {
+            /// Name from [`crate::ontology::RecordType`], such as `service_note`.
             record_type: String = empty();
+            /// What a later search should find.
             summary: String = empty();
+            /// Type-specific fields. Some note types use only the summary as content.
             details: JsonMap = empty();
+            /// What the note describes, such as a service or repository.
             scope: JsonMap = empty();
+            /// Supporting references. Individual entries must be nonblank.
             source_refs: Vec<String> = empty();
+            /// Reuse for retries of the same write. Otherwise the engine derives an ID.
             idempotency_key: Option<String> = None;
+            /// Attribution fields include `surface`, `harness`, and `user`.
             metadata: JsonMap = empty();
         }
 
@@ -275,6 +284,7 @@ messages! {
             mutation_id: Option<String> = None;
         }
 
+        /// Collect context for a task. The intent selects default families when `include` is empty.
         ResolveRequest {
             task: Option<String> = None;
             intent: Option<String> = None;
@@ -357,6 +367,7 @@ messages! {
             supporting_claims: i64 = 0;
         }
 
+        /// Retrieve ranked evidence for a query within the caller's visible sources.
         SearchRequest {
             query: String = empty();
             include: Vec<String> = empty();

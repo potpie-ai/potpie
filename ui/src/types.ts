@@ -58,6 +58,8 @@ export interface StatusResponse {
   backend_profile: string;
   backend_ready: boolean;
   counts: Record<string, number>;
+  /** For the picker. Unlike the status counts, this excludes ended claims. */
+  active_claim_count?: number;
 }
 
 export interface SearchEntity {

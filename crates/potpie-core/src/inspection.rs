@@ -8,8 +8,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
 use crate::claims::{ClaimRow, UtcMicros};
+use crate::identity::short_entity_key;
 
+/// Upper bound on entities in one graph drawing.
 pub const MAX_NODES: usize = 2000;
+/// Upper bound on relationships in one graph drawing.
 pub const MAX_EDGES: usize = 4000;
 const MAX_DEPTH: i64 = 4;
 
@@ -53,6 +56,7 @@ const fn bounded_edges(requested: i64) -> usize {
 /// The claims that a drawing keeps.
 #[derive(Debug, Default)]
 pub struct Drawn {
+    /// Relationships retained after applying the bounds.
     pub claims: Vec<ClaimRow>,
     /// Whether a bound left something out (INS-4).
     pub truncated: bool,
@@ -61,6 +65,7 @@ pub struct Drawn {
 /// A walk out from one entity.
 #[derive(Debug, Clone)]
 pub struct Walk {
+    /// Entity key where traversal starts.
     pub root: String,
     /// Whether it follows claims from their subject to their object.
     pub outward: bool,
@@ -85,7 +90,7 @@ impl Walk {
         now: UtcMicros,
     ) -> Self {
         Self {
-            root: root.to_owned(),
+            root: short_entity_key(root),
             outward: matches!(direction, "out" | "both"),
             inward: matches!(direction, "in" | "both"),
             predicates: predicates
@@ -100,13 +105,18 @@ impl Walk {
         }
     }
 
+    /// Stores can apply the walk's case-insensitive filter to indexed names
+    /// before reading any claims. No filter means every predicate.
+    pub fn predicate_filter(&self) -> Option<impl Fn(&str) -> bool + '_> {
+        (!self.predicates.is_empty())
+            .then_some(|name: &str| self.predicates.contains(&name.to_uppercase()))
+    }
+
     fn follows(&self, claim: &ClaimRow) -> bool {
         is_current(claim, self.now)
-            && (self.predicates.is_empty()
-                || self
-                    .predicates
-                    .iter()
-                    .any(|name| *name == claim.predicate.to_uppercase()))
+            && self
+                .predicate_filter()
+                .is_none_or(|accept| accept(&claim.predicate))
     }
 
     /// Walks breadth first. Returns the entities it reached and the claims.

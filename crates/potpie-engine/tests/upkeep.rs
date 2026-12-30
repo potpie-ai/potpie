@@ -171,6 +171,20 @@ fn a_snapshot_merges_into_a_pot_with_other_records() {
     let wanted = claims(&mine) + claims(&theirs);
 
     let exported = ask(&mine, "export_snapshot", json!({ "version": 2 }));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mine.json");
+    let sibling = dir.path().join("mine.partial");
+    std::fs::write(&sibling, "unrelated").unwrap();
+    let file = ask(
+        &mine,
+        "export_snapshot",
+        json!({ "version": 1, "destination": path }),
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved, exported["payload"]);
+    assert_eq!(file["claim_count"], exported["claim_count"]);
+    assert_eq!(std::fs::read_to_string(sibling).unwrap(), "unrelated");
+
     let import = json!({ "version": 2, "payload": exported["payload"] });
     ask(&theirs, "import_snapshot", import);
     assert_eq!(claims(&theirs), wanted);

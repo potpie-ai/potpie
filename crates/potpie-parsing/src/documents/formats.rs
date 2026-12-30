@@ -73,10 +73,12 @@ const FORMATS: &[(&[&str], Format)] = &[
     (&["rtf"], Format::Rtf),
 ];
 
+/// Checks for a recognized extension without opening the file.
 pub fn is_document_path(path: &Path) -> bool {
     Format::from_path(path).is_some()
 }
 
+/// Lists format names recognized by the document parser.
 pub fn formats() -> Vec<&'static str> {
     FORMATS.iter().map(|(_, format)| format.name()).collect()
 }

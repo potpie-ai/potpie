@@ -46,9 +46,13 @@ impl Serialize for Selector {
 /// The caller's consent to one destructive request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DestructiveIntent {
+    /// Whether the caller explicitly approved the action.
     pub confirmed: bool,
+    /// Exact operation the caller approved.
     pub operation: String,
+    /// Target covered by the approval.
     pub selector: Selector,
+    /// Request to which the approval applies.
     pub request_id: String,
 }
 
@@ -56,15 +60,19 @@ pub struct DestructiveIntent {
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // One per request, like `Payload`.
 pub enum Call {
+    /// Typed request from the shared operation catalog.
     Catalog(Payload),
     /// An operation that the host registered. The host decodes its payload.
     Extension {
+        /// Extension name supplied by the host.
         name: String,
+        /// Arguments for the extension.
         payload: JsonMap,
     },
 }
 
 impl Call {
+    /// Returns the operation name for either kind of call.
     pub fn name(&self) -> &str {
         match self {
             Self::Catalog(payload) => payload.operation().as_str(),
@@ -73,21 +81,31 @@ impl Call {
     }
 }
 
+/// Operation and the context needed to authorize it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OperationRequest {
+    /// How the host should choose the target.
     pub selector: Selector,
+    /// Operation and its arguments.
     pub call: Call,
+    /// Explicit confirmation bound to this request, when required.
     pub destructive_intent: Option<DestructiveIntent>,
+    /// Token from a compatible handshake, when supplied.
     pub compatibility_ticket: Option<String>,
 }
 
+/// Compatibility information sent before a daemon call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandshakePayload {
+    /// Lowest protocol version the client accepts.
     pub client_protocol_min: i64,
+    /// Highest protocol version the client accepts.
     pub client_protocol_max: i64,
+    /// Boot ID from discovery, if known.
     #[serde(deserialize_with = "present")]
     pub expected_instance_id: Option<String>,
+    /// Digest of the client's operation definitions.
     pub client_operation_catalog_fingerprint: String,
 }
 
@@ -109,24 +127,36 @@ impl Default for HandshakePayload {
     }
 }
 
+/// One application call or daemon control message.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // One per request, like `Payload`.
 pub enum RequestBody {
+    /// Run a selected operation.
     Operation(OperationRequest),
+    /// Negotiate protocol and catalog compatibility.
     Handshake(HandshakePayload),
+    /// Inspect the running daemon.
     Status {
+        /// Handshake token for this status request.
         compatibility_ticket: Option<String>,
     },
+    /// Ask the daemon to stop.
     Shutdown {
+        /// Caller explanation for stopping.
         reason: String,
+        /// Handshake token for this shutdown request.
         compatibility_ticket: Option<String>,
     },
 }
 
+/// Versioned message sent to an endpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
+    /// Wire version used by this request.
     pub protocol_version: i64,
+    /// Correlation ID the response must echo.
     pub request_id: String,
+    /// Control message or application arguments.
     pub body: RequestBody,
 }
 
@@ -140,6 +170,7 @@ impl Request {
         }
     }
 
+    /// Returns the wire name used for dispatch.
     pub fn operation(&self) -> &str {
         match &self.body {
             RequestBody::Operation(request) => request.call.name(),
@@ -483,48 +514,68 @@ literals! {
     }
 }
 
+/// Daemon capabilities and token for subsequent requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandshakeResult {
+    /// Oldest supported wire version.
     pub protocol_min: i64,
+    /// Newest supported wire version.
     pub protocol_max: i64,
+    /// Identity of this daemon boot.
     pub instance_id: String,
+    /// Admission state at handshake time.
     pub lifecycle_state: LifecycleState,
     /// The name of every operation and control the host serves, sorted.
     pub capabilities: Vec<String>,
+    /// Digest of the daemon's operation definitions.
     pub operation_catalog_fingerprint: String,
+    /// Token to present on later calls.
     pub compatibility_ticket: String,
 }
 
+/// Build metadata supplied by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonBuild {
+    /// Source revision, when available.
     #[serde(deserialize_with = "present")]
     pub rev: Option<String>,
+    /// Whether the build included local edits.
     #[serde(deserialize_with = "present")]
     pub dirty: Option<bool>,
+    /// Build timestamp, when available.
     #[serde(deserialize_with = "present")]
     pub built_at: Option<String>,
 }
 
+/// Process information reported by a live daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonStatusResult {
+    /// Identity of the responding boot.
     pub instance_id: String,
+    /// Operating system process ID.
     pub pid: i64,
+    /// Current admission state.
     pub lifecycle_state: LifecycleState,
+    /// Storage profile in use.
     pub backend_profile: String,
+    /// Address of the local explorer.
     pub ui_url: String,
     /// Absent, with `build`, from a daemon older than build reporting.
     #[serde(default)]
     pub version: Option<String>,
+    /// Build details, if the daemon supplies them.
     #[serde(default)]
     pub build: Option<DaemonBuild>,
 }
 
+/// Acknowledgment of a stop request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShutdownResult {
+    /// Whether shutdown was accepted, without waiting for process exit.
     pub accepted: bool,
 }
 
@@ -533,18 +584,26 @@ pub struct ShutdownResult {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)] // One per response, like `Payload`.
 pub enum ResponseValue {
+    /// Application operation result.
     Operation(OperationResult),
     /// The host that registered the extension knows its type.
     Extension(Value),
+    /// Negotiated capabilities and ticket.
     Handshake(HandshakeResult),
+    /// Process state and build information.
     Status(DaemonStatusResult),
+    /// Stop acknowledgment.
     Shutdown(ShutdownResult),
 }
 
+/// Reply matched to a particular request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
+    /// Version used to encode the reply.
     pub protocol_version: i64,
+    /// Correlation ID from the request.
     pub request_id: String,
+    /// Successful payload or a structured refusal.
     pub outcome: Result<ResponseValue, BoundaryError>,
 }
 

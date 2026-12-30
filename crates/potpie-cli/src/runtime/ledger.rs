@@ -29,10 +29,15 @@ const START: &str = "0";
 /// One stream of a ledger, and the pot that it goes to.
 #[derive(Clone)]
 pub struct Stream {
+    /// Base URL of the ledger service.
     pub endpoint: String,
+    /// Secret bearer token for the feed.
     pub token: String,
+    /// Destination pot ID.
     pub pot: String,
+    /// Provider source ID within the feed.
     pub source: String,
+    /// Feed identifier, which defaults to the pot ID.
     pub feed: String,
 }
 
@@ -137,21 +142,31 @@ fn ascii_json(text: &str) -> String {
 /// Why a pass stopped. What the journal has stays there.
 #[derive(Debug, Error)]
 pub enum Trouble {
+    /// The ledger rejected the supplied credential.
     #[error("the ledger refused the token (HTTP {0})")]
     Denied(u16),
+    /// The saved cursor precedes retained history.
     #[error(
         "the ledger no longer has what comes after the saved cursor; its earliest cursor is {}",
         earliest.as_deref().unwrap_or("unknown")
     )]
-    Gap { earliest: Option<String> },
+    Gap {
+        /// Earliest cursor still available, if reported.
+        earliest: Option<String>,
+    },
+    /// The ledger returned an unsuccessful HTTP status.
     #[error("the ledger answered HTTP {0}")]
     Http(u16),
+    /// The request failed before a usable response arrived.
     #[error("the ledger did not answer: {0}")]
     Network(#[from] reqwest::Error),
+    /// The response failed page validation.
     #[error("the ledger sent a page that cannot be used: {0}")]
     Page(&'static str),
+    /// The local delivery journal could not be read or updated.
     #[error("the journal of the ledger failed: {0}")]
     Journal(#[from] rusqlite::Error),
+    /// The destination rejected a graph operation.
     #[error("the pot did not answer: {} ({})", .0.message, .0.code)]
     Pot(BoundaryError),
 }
@@ -356,9 +371,13 @@ impl Merge {
 /// How far a journal is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Progress {
+    /// Cursor saved with the last downloaded page.
     pub downloaded_cursor: String,
+    /// Number of deliveries stored locally.
     pub downloaded: u64,
+    /// Work still waiting to be published.
     pub pending: u64,
+    /// Merges whose writes have been verified.
     pub verified: u64,
 }
 
@@ -561,6 +580,7 @@ fn position(cursor: &str) -> Option<u64> {
 
 /// The pot that a follower writes to.
 pub trait Pot {
+    /// Submits one operation to the stream's destination pot.
     fn ask(
         &self,
         payload: Payload,
@@ -581,7 +601,9 @@ impl Pot for ScopedPot {
 pub struct Pass {
     /// Whether the page had deliveries.
     pub moved: bool,
+    /// Whether the ledger reports another page.
     pub has_more: bool,
+    /// Number of merges verified in this pass.
     pub verified: usize,
     /// The merges that wait for the next pass, and why.
     pub refused: Vec<(String, String)>,
@@ -661,6 +683,7 @@ impl<P: Pot + Sync> Follower<P> {
         }))
     }
 
+    /// Reads the durable progress of the open follower.
     pub fn progress(&self) -> Result<Progress, Trouble> {
         Ok(self.journal.progress()?)
     }

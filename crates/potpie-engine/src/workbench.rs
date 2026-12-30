@@ -33,6 +33,7 @@ pub(crate) fn catalog(
     })
 }
 
+/// Describes one subgraph or named view, rejecting an empty or unknown selection.
 pub fn describe(request: &DescribeRequest) -> Result<DescribeResult, BoundaryError> {
     if request.subgraph.trim().is_empty() {
         let message = "subgraph is required";

@@ -79,4 +79,6 @@ test("an unread claim count is not shown as zero", () => {
   const pot: PotRef = { id: "p", name: "api", origin: "local", counts: {} };
   assert.equal(potLabel(pot, false), "api");
   assert.equal(potLabel({ ...pot, counts: { claims: 0 } }, false), "api - 0 claims");
+  assert.equal(potLabel(pot, true, 3), "api (local) - 3 claims");
+  assert.equal(potLabel({ ...pot, counts: { claims: 4 } }, false, 0), "api - 0 claims");
 });

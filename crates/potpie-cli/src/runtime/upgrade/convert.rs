@@ -12,6 +12,7 @@ use potpie_core::mutations::{
     MutationRisk,
 };
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
+use potpie_core::protocol::Timestamp;
 use potpie_engine::stored_request_fingerprint;
 use potpie_store::{
     EntityKey, Fingerprint, GraphEntity, InboxItem, MutationId, MutationReceipt, MutationResult,
@@ -37,8 +38,8 @@ pub struct Document {
     /// The pots with journal entries, and the journals of `graph.json`.
     pub journals: Vec<String>,
     pub graph_journal: Value,
-    /// How many records no pot of the old release showed.
-    pub strays: usize,
+    /// The records that no pot of the old release showed, as it stored them.
+    pub strays: Vec<Value>,
 }
 
 impl Document {
@@ -96,8 +97,9 @@ pub fn pots(records: Records) -> Result<Converted, String> {
     entities(&graph, &mut pots)?;
     let mut ids = BTreeSet::new();
     for (at, row) in graph.rows.into_iter().enumerate() {
-        let claim = claim(row, at, &mut ids).map_err(|why| format!("claim {at}: {why}"))?;
+        let (claim, lost) = claim(row, at, &mut ids).map_err(|why| format!("claim {at}: {why}"))?;
         let pot = pots.entry(claim.pot_id.clone()).or_default();
+        keep(pot, "claim", &claim.record_id, lost.into());
         pot.claims.push(claim);
     }
     for (id, revision) in graph.graph_revisions {
@@ -106,6 +108,7 @@ pub fn pots(records: Records) -> Result<Converted, String> {
     for stored in &graph.mutation_receipts {
         let receipt = receipt(stored).ok_or_else(|| format!("unreadable receipt: {stored}"))?;
         let pot = pots.entry(receipt.pot_id.0.clone()).or_default();
+        keep(pot, "receipt", receipt.mutation_id.as_str(), stored.clone());
         pot.revision = pot.revision.max(receipt.revision);
         pot.receipts.push(receipt);
     }
@@ -118,8 +121,10 @@ pub fn pots(records: Records) -> Result<Converted, String> {
         names.insert(id.clone(), found);
     }
     for item in &inbox {
+        let stored = item;
         let item = inbox_item(item).ok_or_else(|| format!("unreadable inbox item: {item}"))?;
         let pot = pots.entry(item.pot_id.0.clone()).or_default();
+        keep(pot, "inbox", &item.item_id, stored.clone());
         pot.inbox.push(item);
     }
     let mut reproposed = 0;
@@ -139,6 +144,7 @@ pub fn pots(records: Records) -> Result<Converted, String> {
         let names = names.get(id).filter(|names| !names.is_empty());
         let mut converted = Vec::new();
         for stored in plans {
+            let original = stored;
             let mut stored = Cow::Borrowed(stored);
             if let Some(names) = names {
                 rename(stored.to_mut(), names);
@@ -146,6 +152,7 @@ pub fn pots(records: Records) -> Result<Converted, String> {
             let stored = &*stored;
             let plan = plan(stored, &view)
                 .ok_or_else(|| format!("unreadable plan {}", stored["plan_id"]))?;
+            keep(pot, "plan", plan.0.plan_id.as_str(), original.clone());
             let ended = ["invalid", "conflict", "committed", "expired", "abandoned"];
             let was_open = text(stored, "status").is_some_and(|one| !ended.contains(&one));
             reproposed += usize::from(was_open && plan.0.status == PlanStatus::Conflict);
@@ -175,12 +182,34 @@ pub fn pots(records: Records) -> Result<Converted, String> {
     })
 }
 
+/// Keeps what an old record had and its new form cannot hold, under
+/// `<kind>/<id>` in the pot's legacy table (`UPG-14`). An empty object is
+/// nothing, and a second value of one record joins the first.
+fn keep(pot: &mut WholePot, kind: &str, id: &str, value: Value) {
+    if value.as_object().is_some_and(Map::is_empty) {
+        return;
+    }
+    let key = format!("{kind}/{id}");
+    match (pot.legacy.get_mut(&key), value) {
+        (Some(Value::Object(kept)), Value::Object(more)) => kept.extend(more),
+        (_, value) => drop(pot.legacy.insert(key, value)),
+    }
+}
+
 fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value[field].as_str().filter(|text| !text.trim().is_empty())
 }
 
 fn time(value: &Value, field: &str) -> Option<UtcMicros> {
-    text(value, field).and_then(|text| UtcMicros::parse_iso8601(text).ok())
+    text(value, field).and_then(|text| moment(text).ok())
+}
+
+/// Reads a stored time. Old releases kept a plain date, such as `2026-03-01`,
+/// as it was written; it means midnight UTC.
+fn moment(text: &str) -> Result<UtcMicros, &'static str> {
+    Timestamp::parse(text.trim())
+        .map(|at| UtcMicros(at.utc_micros()))
+        .ok_or("not an ISO 8601 date or time")
 }
 
 fn version(plan: &Value, field: &str) -> Option<u64> {
@@ -190,6 +219,23 @@ fn version(plan: &Value, field: &str) -> Option<u64> {
 fn texts(value: &Value) -> Vec<String> {
     let list = value.as_array().into_iter().flatten();
     list.filter_map(|one| one.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The IDs that a record names in its properties.
+fn given_ids(properties: &Properties) -> Vec<(&'static str, Value)> {
+    let given = ["record_id", "uuid"].into_iter();
+    let given = given.filter_map(|name| Some((name, properties.get(name)?.clone())));
+    given.collect()
+}
+
+/// The IDs of `given` that are not `id`, which the record would lose.
+fn other_ids(given: Vec<(&'static str, Value)>, id: &str) -> Map<String, Value> {
+    let other = given
+        .into_iter()
+        .filter(|(_, value)| value.as_str() != Some(id));
+    other
+        .map(|(name, value)| (name.to_owned(), value))
         .collect()
 }
 
@@ -203,10 +249,18 @@ fn take_id(properties: &mut Properties) -> Option<String> {
     own.or(uuid)
 }
 
-fn entity(pot: &str, key: &str, labels: &[String], mut properties: Properties) -> GraphEntity {
+/// One entity, and the IDs that it had besides its own (`UPG-14`).
+fn entity(
+    pot: &str,
+    key: &str,
+    labels: &[String],
+    mut properties: Properties,
+) -> (GraphEntity, Map<String, Value>) {
+    let given = given_ids(&properties);
     let id = take_id(&mut properties);
     // The ID that the last Python release gives a record without one.
     let id = id.unwrap_or_else(|| url_uuid(&format!("potpie:legacy:entity:{pot}:{key}")));
+    let lost = other_ids(given, &id);
     let mut known = Vec::new();
     let mut unknown = Vec::new();
     for name in labels.iter().filter(|name| *name != "Entity") {
@@ -222,12 +276,13 @@ fn entity(pot: &str, key: &str, labels: &[String], mut properties: Properties) -
     if !unknown.is_empty() {
         properties.insert("legacy_labels".to_owned(), unknown.into());
     }
-    GraphEntity {
+    let entity = GraphEntity {
         key: EntityKey(key.to_owned()),
         record_id: id,
         labels: known,
         properties,
-    }
+    };
+    (entity, lost)
 }
 
 fn entities(graph: &Document, pots: &mut BTreeMap<String, WholePot>) -> Result<(), String> {
@@ -242,11 +297,10 @@ fn entities(graph: &Document, pots: &mut BTreeMap<String, WholePot>) -> Result<(
         if properties.get("retired") == Some(&Value::Bool(true)) {
             return Err(format!("entity {key} was undone by a journal"));
         }
-        let entity = entity(pot, key, labels, properties);
-        pots.entry(pot.to_owned())
-            .or_default()
-            .entities
-            .push(entity);
+        let (entity, lost) = entity(pot, key, labels, properties);
+        let pot = pots.entry(pot.to_owned()).or_default();
+        keep(pot, "entity", &entity.record_id, lost.into());
+        pot.entities.push(entity);
     }
     Ok(())
 }
@@ -259,7 +313,7 @@ fn ends(id: &str, pot: &mut WholePot) {
     let missing: BTreeSet<_> = named.filter(|key| !there.contains(*key)).cloned().collect();
     let made = missing
         .iter()
-        .map(|key| entity(id, key, &[], Properties::new()));
+        .map(|key| entity(id, key, &[], Properties::new()).0);
     let made: Vec<_> = made.collect();
     pot.entities.extend(made);
 }
@@ -322,7 +376,10 @@ fn shorten(pot: &mut WholePot) -> (Names, usize) {
             let new = format!("{}{rest}", claim_key_start(claim));
             if new != claim.claim_key {
                 let old = std::mem::replace(&mut claim.claim_key, new.clone());
-                names.insert(old, new);
+                names.insert(old.clone(), new);
+                claim
+                    .properties
+                    .insert("legacy_claim_key".to_owned(), old.into());
             }
         }
     }
@@ -360,7 +417,14 @@ fn rename(value: &mut Value, names: &Names) {
 }
 
 /// One claim. `at` is its place among all rows, which a missing ID is made of.
-fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<ClaimRow, String> {
+/// One claim, and what it had that the claim cannot hold (`UPG-14`).
+fn claim(
+    mut row: Fields,
+    at: usize,
+    ids: &mut BTreeSet<String>,
+) -> Result<(ClaimRow, Map<String, Value>), String> {
+    let mut lost = Map::new();
+    let mut written = Map::new();
     let native = row.remove("native").is_some();
     let mut take = |name: &str| row.remove(name).filter(|value| !value.is_null());
     let mut string = |name: &str| match take(name) {
@@ -368,11 +432,16 @@ fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<Claim
         Some(Value::String(text)) => Ok(Some(text)),
         Some(other) => Err(format!("{name} is {other}")),
     };
-    let when = |name: &str, text: Option<String>| match text.filter(|text| !text.is_empty()) {
-        None => Ok(None),
-        Some(text) => UtcMicros::parse_iso8601(&text)
-            .map(Some)
-            .map_err(|error| format!("{name} {text:?}: {error}")),
+    // A time keeps its moment. Its text is kept too if it says more than that.
+    let mut when = |name: &str, text: Option<String>| match text.filter(|text| !text.is_empty()) {
+        None => Ok::<_, String>(None),
+        Some(text) => {
+            let at = moment(&text).map_err(|error| format!("{name} {text:?}: {error}"))?;
+            if at.to_iso8601() != text {
+                written.insert(name.to_owned(), text.into());
+            }
+            Ok(Some(at))
+        }
     };
     let need = |name: &str, text: Option<String>| text.ok_or_else(|| format!("it has no {name}"));
 
@@ -408,7 +477,11 @@ fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<Claim
         }
         Some(other) => Err(format!("{name} is {other}")),
     };
-    let source_refs = texts(&Value::Array(list("source_refs")?));
+    let refs = list("source_refs")?;
+    if refs.iter().any(|one| !one.is_string()) {
+        lost.insert("source_refs".to_owned(), refs.clone().into());
+    }
+    let source_refs = texts(&Value::Array(refs));
     let evidence = list("evidence")?;
 
     let mut properties = match row.remove("properties") {
@@ -421,11 +494,16 @@ fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<Claim
         row.remove(name);
         properties.remove(name);
     }
+    let mut shadowed = Map::new();
     for (name, value) in row {
-        if !value.is_null() {
-            properties.entry(name).or_insert(value);
+        match properties.get(&name) {
+            _ if value.is_null() => {}
+            None => drop(properties.insert(name, value)),
+            Some(kept) if *kept != value => drop(shadowed.insert(name, value)),
+            Some(_) => {}
         }
     }
+    let given = given_ids(&properties);
     let uuid = take_id(&mut properties);
     let derived = || {
         let key = claim_key.as_deref().unwrap_or("None");
@@ -440,6 +518,13 @@ fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<Claim
         properties.insert("legacy_record_id".to_owned(), record_id.into());
         record_id = derived();
         ids.insert(record_id.clone());
+    }
+    lost.extend(other_ids(given, &record_id));
+    if !written.is_empty() {
+        lost.insert("times".to_owned(), written.into());
+    }
+    if !shadowed.is_empty() {
+        lost.insert("fields".to_owned(), shadowed.into());
     }
     let known_truth = truth.as_deref().and_then(TruthClass::from_str_opt);
     let known_strength = strength.as_deref().and_then(EvidenceStrength::from_str_opt);
@@ -459,7 +544,7 @@ fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<Claim
         let subgraph = subgraph.as_deref().unwrap_or("memory");
         format!("claim:{pot_id}:{subgraph}:{subject_key}:{predicate}:{object_key}")
     });
-    Ok(ClaimRow {
+    let claim = ClaimRow {
         record_id,
         claim_key,
         pot_id,
@@ -485,7 +570,8 @@ fn claim(mut row: Fields, at: usize, ids: &mut BTreeSet<String>) -> Result<Claim
         evidence,
         fact_embedding: None,
         properties,
-    })
+    };
+    Ok((claim, lost))
 }
 
 fn receipt(stored: &Value) -> Option<MutationReceipt> {

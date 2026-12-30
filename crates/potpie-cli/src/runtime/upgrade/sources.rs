@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use potpie_core::document::{Manifest, Revision as DocumentRevision};
 use potpie_core::identity::pot_dir_name;
@@ -402,16 +403,14 @@ pub struct PotDocuments {
     pub highest: Vec<(String, u32)>,
 }
 
-pub fn documents(home: &Path, pot_id: &str) -> Result<PotDocuments, UpgradeError> {
+/// The documents under `resources/<folder>`, which is the folder of a pot as
+/// [`pot_dir_name`] names it.
+pub fn documents(home: &Path, folder: &str) -> Result<PotDocuments, UpgradeError> {
     let root = home.join("resources");
-    let folder = root.join(pot_dir_name(pot_id));
+    let counters = root.join(".revision-counters").join(folder);
+    let folder = root.join(folder);
     let mut documents = Documents::new();
-    for slug in names(&folder)? {
-        let current = folder.join(&slug);
-        if !current.join("meta.json").exists() {
-            // What an import that stopped left, with a name that starts with a dot.
-            continue;
-        }
+    for (slug, current) in live_documents(&folder)? {
         let mut revisions = BTreeMap::new();
         for older in names(&current.join(".versions"))? {
             let one = revision(&current.join(".versions").join(older))?;
@@ -421,7 +420,6 @@ pub fn documents(home: &Path, pot_id: &str) -> Result<PotDocuments, UpgradeError
         revisions.insert(last.manifest.revision, last);
         documents.insert(slug, revisions.into_values().collect());
     }
-    let counters = root.join(".revision-counters").join(pot_dir_name(pot_id));
     let mut highest = Vec::new();
     for name in names(&counters)? {
         let path = counters.join(&name);
@@ -433,13 +431,52 @@ pub fn documents(home: &Path, pot_id: &str) -> Result<PotDocuments, UpgradeError
     Ok(PotDocuments { documents, highest })
 }
 
-/// The folders under `resources` that belong to none of `pots`.
+/// The folders of a pot's documents, as the old release saw them. A folder
+/// whose name starts with a dot is what an import left. When an import stopped
+/// while it replaced a document, the newest `.<slug>.trash.<id>` is that
+/// document, as the old release's `_recover_scratch` decided. A `.staging.`
+/// copy never is.
+fn live_documents(folder: &Path) -> Result<Vec<(String, PathBuf)>, UpgradeError> {
+    let mut live = BTreeMap::new();
+    let mut trash: BTreeMap<String, (SystemTime, PathBuf)> = BTreeMap::new();
+    for name in names(folder)? {
+        let path = folder.join(&name);
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(hidden) = name.strip_prefix('.') else {
+            live.insert(name, path);
+            continue;
+        };
+        let Some((slug, _)) = hidden.rsplit_once(".trash.") else {
+            continue;
+        };
+        let changed = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .map_err(|error| io(&path, error))?;
+        let newest = trash.get(slug).is_some_and(|(at, _)| *at >= changed);
+        if !slug.is_empty() && !newest {
+            trash.insert(slug.to_owned(), (changed, path));
+        }
+    }
+    for (slug, (_, path)) in trash {
+        live.entry(slug).or_insert(path);
+    }
+    Ok(live.into_iter().collect())
+}
+
+/// The folders under `resources`, and of its revision counters, that belong
+/// to none of `pots`.
 pub fn unknown_documents<'a>(
     home: &Path,
     pots: impl Iterator<Item = &'a String>,
 ) -> Result<Vec<String>, UpgradeError> {
     let known: Vec<_> = pots.map(|pot| pot_dir_name(pot)).collect();
-    let mut found = names(&home.join("resources"))?;
+    let root = home.join("resources");
+    let mut found = names(&root)?;
+    found.extend(names(&root.join(".revision-counters"))?);
+    found.sort();
+    found.dedup();
     found.retain(|name| !name.starts_with('.') && !known.contains(name));
     Ok(found)
 }

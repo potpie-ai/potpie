@@ -109,6 +109,7 @@ messages! {
     }
 
     "potpie_context_engine.core.agent_envelope" {
+        /// Ranked evidence and coverage returned by search and resolve.
         AgentEnvelope {
             pot_id: String;
             intent: String;
@@ -236,6 +237,7 @@ messages! {
     }
 
     "potpie_context_engine.core.graph_plans" {
+        /// Readback of a graph write. A failed check does not undo the commit.
         GraphIngestionVerificationResult {
             ok: bool;
             status: String;
@@ -243,8 +245,10 @@ messages! {
             pot_id: String;
             claim_keys: Vec<String> = empty();
             readback_claim_keys: Vec<String> = empty();
+            /// Expected claims absent from the readback.
             missing_claim_keys: Vec<String> = empty();
             readback_count: i64 = 0;
+            /// Completed checks report the outcome and the keys that differ under `differing`.
             content_readback: JsonMap = empty();
             quality_status: Option<String> = None;
             quality_counts: BTreeMap<String, i64> = empty();
@@ -268,6 +272,7 @@ messages! {
             reason: Option<String> = None;
         }
 
+        /// Decision on a plan and any subsequent check of its effects.
         GraphMutationCommitResult {
             ok: bool;
             plan_id: String;
@@ -375,14 +380,21 @@ messages! {
     }
 
     "potpie_context_engine.core.ports.agent_context" {
+        /// Application decision for a note, distinct from transport success.
         RecordReceipt {
             pot_id: String;
             record_type: String;
+            /// True for a new write or a recognized duplicate.
             accepted: bool;
+            /// Identity the engine used to recognize a retry.
             record_id: Option<String> = None;
+            /// `recorded`, `duplicate`, or `rejected`.
             status: String = "recorded".into();
+            /// Number of operations newly applied. A duplicate reports zero.
             mutations_applied: i64 = 0;
+            /// Reason for refusal, when available.
             detail: Option<String> = None;
+            /// Write context including plan ID, mutation ID, and affected claim keys.
             metadata: JsonMap = empty();
         }
     }

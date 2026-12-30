@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
 use potpie_core::claims::{newest_first, ClaimRow, UtcMicros};
+use potpie_core::identity::{short_entity_key, short_name, MAX_NAME_BYTES};
 use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::ONTOLOGY_VERSION;
 use potpie_core::protocol::requests::HistoryRequest;
@@ -21,9 +22,9 @@ use crate::read::fields;
 
 /// What a request asks for, with blank names left out.
 struct Filter<'a> {
-    entity: Option<&'a str>,
-    claim: Option<&'a str>,
-    subgraph: Option<&'a str>,
+    entity: Option<String>,
+    claim: Option<String>,
+    subgraph: Option<String>,
     plan: Option<&'a str>,
     mutation: Option<&'a str>,
     since: Option<UtcMicros>,
@@ -34,9 +35,9 @@ impl<'a> Filter<'a> {
     fn new(request: &'a HistoryRequest) -> Self {
         let micros = |time: Option<Timestamp>| time.map(|time| UtcMicros(time.utc_micros()));
         Self {
-            entity: name(&request.entity_key),
-            claim: name(&request.claim_key),
-            subgraph: name(&request.subgraph),
+            entity: name(&request.entity_key).map(short_entity_key),
+            claim: name(&request.claim_key).map(str::to_owned),
+            subgraph: name(&request.subgraph).map(short_name),
             plan: name(&request.plan_id),
             mutation: name(&request.mutation_id),
             since: micros(request.since),
@@ -53,12 +54,12 @@ impl<'a> Filter<'a> {
     /// subgraph.
     fn claims(&self, graph: &ScopedGraph<'_>) -> Result<Vec<ClaimRow>, BoundaryError> {
         let all = ClaimQueryFilter {
-            subgraph: self.subgraph.map(str::to_owned),
+            subgraph: self.subgraph.clone(),
             include_invalidated: true,
             ..Default::default()
         };
         let find = |filter| graph.find_claims(&filter);
-        let mut claims = match self.entity {
+        let mut claims = match self.entity.as_deref() {
             None => find(all)?,
             Some(key) => {
                 let mut leaving = find(ClaimQueryFilter {
@@ -77,8 +78,41 @@ impl<'a> Filter<'a> {
                 leaving
             }
         };
-        claims.retain(|claim| self.claim.is_none_or(|key| claim.claim_key == key));
+        claims.retain(|claim| {
+            self.claim
+                .as_deref()
+                .is_none_or(|key| claim.claim_key == key)
+        });
         Ok(claims)
+    }
+
+    /// UPG-13: A claim key that is too long for the stores is the one that a
+    /// claim had before an upgrade shortened its names. It means the claim's key
+    /// of today, which the claim keeps beside it.
+    fn find_claim_key(&mut self, graph: &ScopedGraph<'_>) -> Result<(), BoundaryError> {
+        let Some(asked) = self
+            .claim
+            .as_deref()
+            .filter(|key| key.len() > MAX_NAME_BYTES)
+        else {
+            return Ok(());
+        };
+        let all = ClaimQueryFilter {
+            include_invalidated: true,
+            ..Default::default()
+        };
+        let claims = graph.find_claims(&all)?;
+        let found = claims.into_iter().find(|claim| {
+            claim
+                .properties
+                .get("legacy_claim_key")
+                .and_then(Value::as_str)
+                == Some(asked)
+        });
+        if let Some(found) = found {
+            self.claim = Some(found.claim_key);
+        }
+        Ok(())
     }
 
     /// Whether something that started then is in the window (HST-2).
@@ -91,13 +125,15 @@ impl<'a> Filter<'a> {
     /// about (HST-3).
     fn takes_change(&self, change: &MutationBatch) -> bool {
         let is = |asked: Option<&str>, has: Option<&str>| asked.is_none() || asked == has;
+        let entity = self.entity.as_deref();
+        let subgraph = self.subgraph.as_deref();
         let made = change.edge_upserts.iter().any(|edge| {
             let text = |field| edge.properties.get(field).and_then(Value::as_str);
             let ends = [&edge.from_entity_key, &edge.to_entity_key];
             let has_end = |key| ends.iter().any(|end| *end == key);
-            self.entity.is_none_or(has_end)
-                && is(self.claim, text("claim_key"))
-                && is(self.subgraph, text("subgraph"))
+            entity.is_none_or(has_end)
+                && is(self.claim.as_deref(), text("claim_key"))
+                && is(subgraph, text("subgraph"))
         });
         let ended = change.invalidations.iter().any(|one| {
             let edge = one.target_edge.iter();
@@ -105,14 +141,13 @@ impl<'a> Filter<'a> {
                 .flat_map(|(_, subject, object)| [subject, object])
                 .chain(&one.target_entity_key);
             let has_key = |key| one.closed.iter().any(|claim| claim.claim_key == key);
-            self.entity.is_none_or(|key| ends.any(|end| end == key))
-                && self.claim.is_none_or(has_key)
-                && is(self.subgraph, one.subgraph.as_deref())
+            entity.is_none_or(|key| ends.any(|end| end == key))
+                && self.claim.as_deref().is_none_or(has_key)
+                && is(subgraph, one.subgraph.as_deref())
         });
         let only_entity = self.claim.is_none() && self.subgraph.is_none();
         let mut entities = change.entity_upserts.iter();
-        made || ended
-            || only_entity && entities.any(|one| Some(one.entity_key.as_str()) == self.entity)
+        made || ended || only_entity && entities.any(|one| Some(one.entity_key.as_str()) == entity)
     }
 
     fn takes_plan(&self, plan: &PlanRecord) -> bool {
@@ -159,8 +194,16 @@ pub(crate) fn history(
 ) -> Result<GraphHistoryResult, BoundaryError> {
     let limit = finding_limit(request.limit);
     let pot_id = graph.pot_id();
-    let filter = Filter::new(request);
-    let mut plans = store.list(pot_id).map_err(store_to_proto)?;
+    let mut filter = Filter::new(request);
+    filter.find_claim_key(graph)?;
+    let mut plans = match filter.plan {
+        Some(id) => store
+            .get(pot_id, &id.into())
+            .map_err(store_to_proto)?
+            .into_iter()
+            .collect(),
+        None => store.list(pot_id).map_err(store_to_proto)?,
+    };
     plans.retain(|plan| graph.sees_origin(plan) && filter.takes_plan(plan));
     if graph.reader.allowed.is_some() {
         let mut seen = Vec::with_capacity(plans.len());
@@ -180,7 +223,11 @@ pub(crate) fn history(
         plans.retain(|plan| (time(plan), plan.plan_id.as_str()) < (until, last));
     }
 
-    let mut claims = match request.include_claims || filter.needs_claims() {
+    // Only a visible, landed plan can have matching claims. For a proposal
+    // `takes_change` checks the frozen change instead.
+    let mut claims = match (request.include_claims || filter.needs_claims())
+        && (filter.plan.is_none() || plans.iter().any(|plan| plan.status.has_landed()))
+    {
         true => filter.claims(graph)?,
         false => Vec::new(),
     };
@@ -347,9 +394,9 @@ fn claim_entry(claim: &ClaimRow, occurred_at: Option<Timestamp>) -> GraphHistory
 fn filters(request: &HistoryRequest, filter: &Filter, limit: usize) -> JsonMap {
     let iso = |time: Option<Timestamp>| time.map(|time| time.to_string().replace(' ', "T"));
     let mut shown = fields([
-        ("entity", json!(filter.entity)),
+        ("entity", json!(name(&request.entity_key))),
         ("claim", json!(filter.claim)),
-        ("subgraph", json!(filter.subgraph)),
+        ("subgraph", json!(name(&request.subgraph))),
         ("plan", json!(filter.plan)),
         ("mutation", json!(filter.mutation)),
         ("since", json!(iso(request.since))),

@@ -21,7 +21,7 @@ ALLOWED = {
     "potpie-store-local": {"potpie-core", "potpie-store"},
     "potpie-store-postgres": {"potpie-core", "potpie-store"},
     "potpie-store-falkordb": {"potpie-core", "potpie-store"},
-    "potpie-cli": {
+    "potpie": {
         "potpie-parsing",
         "potpie-integrations",
         "potpie-core",

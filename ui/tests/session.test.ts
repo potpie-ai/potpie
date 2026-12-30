@@ -28,7 +28,7 @@ test("every request sends the same-origin session cookie", async () => {
   assert.deepEqual(
     calls.map((c) => [c.url, c.init.credentials]),
     [
-      ["/ui/api/pots", "same-origin"],
+      ["/ui/api/pots?names_only=true", "same-origin"],
       ["/ui/api/rollback/preview", "same-origin"],
     ],
   );

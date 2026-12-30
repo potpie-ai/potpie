@@ -60,6 +60,7 @@ const EMBED_ON_WRITE: usize = 256;
 pub trait ResourceBackend: ResourceStore + ResourceIndex + Send + Sync {}
 impl<T: ResourceStore + ResourceIndex + Send + Sync> ResourceBackend for T {}
 
+/// Returns the system time in microseconds since the Unix epoch.
 pub fn now_utc_micros() -> UtcMicros {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -69,11 +70,15 @@ pub fn now_utc_micros() -> UtcMicros {
 
 /// The stores of an engine, and what it needs to compare texts.
 pub struct Stores {
+    /// Authoritative graph, mutation receipts, and journal.
     pub graph: Arc<dyn GraphStore>,
+    /// Durable proposals and idempotency reservations for the same pots.
     pub plans: Arc<dyn PlanStore>,
     /// Without one, a query is compared by its words.
     pub embedder: Option<Arc<dyn Embedder>>,
+    /// Optional queue for work that requires review.
     pub inbox: Option<Arc<dyn InboxStore>>,
+    /// Optional document store and its retrieval index.
     pub resources: Option<Arc<dyn ResourceBackend>>,
     /// The name of the storage in a status.
     pub profile: &'static str,
@@ -115,10 +120,12 @@ impl Engine {
         }
     }
 
+    /// Borrows the backends shared by all clones.
     pub fn stores(&self) -> &Stores {
         &self.shared.stores
     }
 
+    /// Returns the coordinator used for admission and shutdown.
     pub fn coordinator(&self) -> &OperationCoordinator {
         &self.shared.coordinator
     }
@@ -144,6 +151,7 @@ pub type Admission = Arc<dyn Fn(Operation) -> Result<(), BoundaryError> + Send +
 /// Who asks, and which source they write from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Actor {
+    /// Identity supplied by the authenticating host for attribution.
     pub id: String,
     /// Nothing if the host keeps no sources (`VIS-1`).
     pub origin: Option<Origin>,
@@ -188,6 +196,7 @@ impl ScopedPot {
         self
     }
 
+    /// Returns the fixed target of this handle.
     pub fn pot_id(&self) -> &PotId {
         &self.reader.pot_id
     }
@@ -216,6 +225,7 @@ impl ScopedPot {
         }
     }
 
+    /// Reports backend readiness and graph statistics for this pot.
     pub async fn status(&self) -> Result<DataPlaneStatus, BoundaryError> {
         let request = DataPlaneStatusRequest::default();
         match self.call(Payload::DataPlaneStatus(request)).await? {
@@ -245,12 +255,23 @@ impl ScopedPot {
         self.turn(Operation::Neighborhood, read).await
     }
 
+    /// Counts graph records visible to this reader.
     pub async fn counts(&self) -> Result<GraphCounts, BoundaryError> {
         let read = |pot: &Self| {
-            let counts = pot.graph().counts(&pot.reader);
+            let counts = pot.graph().counts(&pot.reader, now_utc_micros());
             counts.map_err(store_to_proto)
         };
         self.turn(Operation::DataPlaneStatus, read).await
+    }
+
+    /// The two counts in the explorer's pot list: entities and active claims.
+    pub async fn totals(&self) -> Result<(usize, usize), BoundaryError> {
+        self.turn(Operation::DataPlaneStatus, |pot| {
+            pot.graph()
+                .totals(&pot.reader, now_utc_micros())
+                .map_err(store_to_proto)
+        })
+        .await
     }
 
     /// Runs `work` with the locks of `operation`.
@@ -735,8 +756,10 @@ impl ScopedPot {
         if self.embedder().is_none() || self.is_restricted() {
             return Ok(None);
         }
-        let status = self.graph().claim_index_status(self.pot_id());
-        let pending = status.map_err(store_to_proto)?.pending;
+        let pending = self
+            .graph()
+            .pending_claim_count(self.pot_id())
+            .map_err(store_to_proto)?;
         Ok((pending > 0).then(|| format!("{pending} claims wait for their vectors")))
     }
 
@@ -780,7 +803,15 @@ impl ScopedPot {
         let mut pool = read::Pool::default();
         let (mut claims, similar) = match question.claims() {
             Some(filter) if question.needs_every_claim() => {
-                self.similar_claims(&filter, query, MAX_SIMILAR_CLAIMS)?
+                if let Some(paths) = question.paths() {
+                    let rows = self.graph().path_candidates(&self.reader, &filter, &paths);
+                    (
+                        self.seen().clean(rows).map_err(store_to_proto)?,
+                        BTreeMap::new(),
+                    )
+                } else {
+                    self.similar_claims(&filter, query)?
+                }
             }
             Some(filter) => {
                 let (found, similar) = self.candidates(&filter, query, question.max_items)?;
@@ -790,8 +821,10 @@ impl ScopedPot {
             None => Default::default(),
         };
         if self.embedder().is_some() && !query.is_empty() && !self.is_restricted() {
-            let status = self.graph().claim_index_status(self.pot_id());
-            pool.pending = status.map_err(store_to_proto)?.pending;
+            pool.pending = self
+                .graph()
+                .pending_claim_count(self.pot_id())
+                .map_err(store_to_proto)?;
         }
         if let Some(least) = question.min_similarity {
             claims.retain(|claim| {
@@ -916,24 +949,53 @@ impl ScopedPot {
     ) -> Result<GraphEntitySearchResult, BoundaryError> {
         let search = entities::Search::new(request);
         let likeness = search.similarity_query();
-        let (mut claims, mut similar) = (Vec::new(), BTreeMap::new());
+        let mut pool = Vec::new();
         for filter in search.claims(now_utc_micros()) {
-            // All of them, because the request narrows them down further.
-            let query = likeness.unwrap_or_default();
-            let (found, scores) = self.similar_claims(&filter, query, usize::MAX)?;
-            claims.extend(found);
-            similar.extend(scores);
+            if let (Some(query), Some(embedder)) = (likeness, self.embedder()) {
+                let near = Near {
+                    embedder_id: embedder.embedder_id(),
+                    vector: &embedder.embed(query).map_err(store_to_proto)?,
+                    limit: usize::MAX,
+                };
+                let found = if self.is_restricted() {
+                    // A citation or scope can match only after redaction.
+                    let mut found = self.seen().find_similar_claims(&filter, &near)?;
+                    found.retain(|(claim, _)| search.wants(claim));
+                    found
+                } else {
+                    self.graph()
+                        .score_matching(
+                            &self.reader,
+                            &filter,
+                            &near,
+                            search.environment.as_deref(),
+                            &|claim| search.wants(claim),
+                        )
+                        .map_err(store_to_proto)?
+                };
+                pool.extend(found.into_iter().map(|(claim, score)| entities::Scored {
+                    claim,
+                    score: f64::from(score.unwrap_or_default()).clamp(0.0, 1.0),
+                }));
+            } else {
+                let mut add = |claim: ClaimRow| {
+                    if search.wants(&claim) {
+                        let score = likeness.map_or(0.0, |query| {
+                            word_similarity(query, claim.fact.as_deref().unwrap_or_default())
+                        });
+                        pool.push(entities::Scored { claim, score });
+                    }
+                };
+                if self.is_restricted() {
+                    self.seen().find_claims(&filter)?.into_iter().for_each(add);
+                } else {
+                    self.graph()
+                        .visit_claims(&self.reader, &filter, &mut add)
+                        .map_err(store_to_proto)?;
+                }
+            }
         }
-        claims.retain(|claim| search.wants(claim));
-        let pool = match likeness {
-            Some(_) if self.embedder().is_some() => search.pool(claims, |claim| {
-                similar.get(&claim.record_id).copied().unwrap_or(0.0)
-            }),
-            Some(query) => search.pool(claims, |claim| {
-                word_similarity(query, claim.fact.as_deref().unwrap_or_default())
-            }),
-            None => search.pool(claims, |_| 0.0),
-        };
+        let pool = search.pool(pool);
         let keys = search.keys(&pool);
         let labels = self.seen().entity_labels(&keys)?;
         let properties = self.seen().entity_properties(&keys)?;
@@ -946,13 +1008,12 @@ impl ScopedPot {
         })
     }
 
-    /// The claims that `filter` finds, and how close the `limit` nearest of them
+    /// The claims that `filter` finds, and how close the 500 nearest of them
     /// are to the query, by record ID.
     fn similar_claims(
         &self,
         filter: &ClaimQueryFilter,
         query: &str,
-        limit: usize,
     ) -> Result<(Vec<ClaimRow>, BTreeMap<String, f64>), BoundaryError> {
         let Some(embedder) = self.embedder().filter(|_| !query.is_empty()) else {
             return Ok((self.seen().find_claims(filter)?, BTreeMap::new()));
@@ -960,7 +1021,7 @@ impl ScopedPot {
         let near = Near {
             embedder_id: embedder.embedder_id(),
             vector: &embedder.embed(query).map_err(store_to_proto)?,
-            limit,
+            limit: MAX_SIMILAR_CLAIMS,
         };
         let mut similar = BTreeMap::new();
         let found = self.seen().find_similar_claims(filter, &near)?;
@@ -999,6 +1060,7 @@ pub(crate) fn outcome_unknown(error: BoundaryError) -> BoundaryError {
     .retry(RetryPosture::Unknown)
 }
 
+/// Maps a store failure to a protocol error with the corresponding retry guidance.
 pub fn store_to_proto(err: StoreError) -> BoundaryError {
     match err {
         StoreError::VersionConflict { expected, actual } => BoundaryError::domain(

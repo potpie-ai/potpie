@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use potpie_cli::runtime::config::default_home;
+use potpie_cli::runtime::telemetry::{self as reporting, events};
 use potpie_core::protocol::requests::RecordRequest;
 use potpie_core::protocol::{JsonMap, Operation, OperationResult, Payload};
 
@@ -53,10 +54,15 @@ use crate::setup::SetupArgs;
 use crate::skills::SkillsCmd;
 use crate::telemetry::TelemetryCmd;
 
+/// The command completed successfully.
 pub const EXIT_OK: i32 = 0;
+/// Invalid input, cancellation, or a failed post-commit check.
 pub const EXIT_VALIDATION: i32 = 1;
+/// A required service or capability was unavailable.
 pub const EXIT_UNAVAILABLE: i32 = 2;
+/// The command returned a partial result.
 pub const EXIT_DEGRADED: i32 = 3;
+/// The caller lacks valid credentials or permission.
 pub const EXIT_AUTH: i32 = 4;
 
 #[derive(Debug, Parser)]
@@ -285,6 +291,13 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == reporting::SENDER_ARGUMENT)
+    {
+        reporting::send().await;
+        return;
+    }
     let arguments = host_first(std::env::args_os().collect());
     let json = arguments.iter().any(|argument| argument == "--json");
     let parsed = Cli::command()
@@ -307,11 +320,15 @@ async fn main() {
         }
         Err(error) => error.exit(),
     };
+    reporting::start_cli(&command, json);
+    let started = std::time::Instant::now();
     let graph = matches!(cli.command, Commands::Graph { .. });
-    let answer = run(cli, command.clone()).await.unwrap_or_else(|error| {
+    let answer = run(cli, command.clone()).await;
+    let error = answer.as_ref().err().map(|error| error.code.clone());
+    let answer = answer.unwrap_or_else(|error| {
         if graph {
             let notes = Notes {
-                command,
+                command: command.clone(),
                 ..Notes::default()
             };
             return notes.refuse(error);
@@ -324,7 +341,50 @@ async fn main() {
         }
     });
     print(json, &answer);
+    report(&command, &answer, error.as_deref(), started);
     std::process::exit(answer.exit);
+}
+
+/// Sends the usage events of a command that 2.1.0 sent, and the metrics of
+/// every command. `error` is the code of the error that it answered with.
+fn report(command: &str, answer: &Answer, error: Option<&str>, started: std::time::Instant) {
+    let json = &answer.json;
+    let is_graph = command.starts_with("graph.");
+    let graph_error =
+        (json["ok"] == false).then(|| json["error"]["code"].as_str().unwrap_or("error"));
+    // A refused record, a commit whose check failed and a degraded setup
+    // answer without an error, but they did not succeed.
+    let refused = (answer.exit != EXIT_OK).then_some(match command {
+        _ if is_graph => "verification_failed",
+        "record" => "record_refused",
+        _ => "degraded",
+    });
+    let outcome = error.or(graph_error).or(refused);
+    let count = |name: &str| json[name].as_array().map_or(0, Vec::len);
+    match command {
+        "search" | "resolve" | "status" => events::activation(command, started, error),
+        _ => {}
+    }
+    match (command, outcome) {
+        _ if is_graph => events::graph(command, &json["result"], started, outcome),
+        (_, Some(_)) => {}
+        ("search" | "resolve", None) => {
+            let confidence = json["overall_confidence"].as_str().unwrap_or("unknown");
+            events::context_result(command, count("items"), confidence);
+        }
+        ("record", None) => {
+            let mutations = json["mutations_applied"].as_u64().unwrap_or(0);
+            events::record_succeeded(usize::try_from(mutations).unwrap_or(usize::MAX));
+        }
+        ("pot.create", None) => {
+            events::usage("pot create", "pot_result", None, None, Default::default())
+        }
+        ("pot.use" | "use", None) => {
+            events::usage("pot use", "pot_result", None, None, Default::default())
+        }
+        (command, None) => events::account_usage(command, json),
+    }
+    reporting::finish_cli(started, outcome);
 }
 
 /// The name of a command, such as `graph.inbox.add`.
@@ -402,7 +462,9 @@ async fn run(cli: Cli, name: String) -> Result<Answer, ClientError> {
             return answer.map(Answer::from);
         }
         Commands::Code { action } => return documents::run_code(action).map(Answer::from),
-        Commands::Skills { action } => return skills::run(&home, action).map(Answer::from),
+        Commands::Skills { action } => {
+            return skills::run_reported(&home, action).map(Answer::from);
+        }
         Commands::Telemetry { action } => return telemetry::run(action).map(Answer::from),
         Commands::Account(action) => {
             return accounts::run(action, cli.json).await.map(Answer::from);
@@ -690,8 +752,21 @@ mod tests {
     /// CLI-1: scripts for the Python CLI find every command and flag.
     #[test]
     fn every_command_and_flag_of_the_python_cli_is_here() {
-        let python = include_str!("../../../tests/contracts/cli_surface.json");
-        let python: BTreeMap<String, Surface> = serde_json::from_str(python).unwrap();
+        // The contract is in the repository, outside the published crate, so the
+        // test runs only where this crate sits in a Potpie checkout.
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        let root = here.join("../..");
+        let in_checkout = here.ends_with("crates/potpie-cli")
+            && root.join("crates/potpie-core/Cargo.toml").is_file();
+        if !in_checkout {
+            return;
+        }
+        let contract = root.join("tests/contracts/cli_surface.json");
+        let python = std::fs::read_to_string(&contract)
+            .unwrap_or_else(|error| panic!("{}: {error}", contract.display()));
+        let python: BTreeMap<String, Surface> = serde_json::from_str(&python).unwrap();
         let mut rust = BTreeMap::new();
         let mut cli = Cli::command();
         cli.build();

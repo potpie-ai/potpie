@@ -46,19 +46,17 @@ citations continue to use the v1 manifest.
 
 ## Rust
 
+The Cargo package is `potpie-parsing`. Import it as `parsing_rs`. The default `documents` feature adds PDF, Office, OpenDocument, RTF, and EPUB support. Without it, `documents::formats()` lists the remaining formats. The `python` feature adds bindings. Use `extension-module` when building a loadable Python module.
+
+Run this example from a checkout. `extract_graph` returns a traversal error if it cannot walk the workspace.
+
 ```rust
 use parsing_rs::extract_graph;
 
-let graph = extract_graph("/path/to/repo");
-
-// Nodes: FILE, CLASS, INTERFACE, FUNCTION
-for node in graph.nodes {
-    println!("{}: {} @ {}:{}", node.node_type, node.name, node.file, node.line);
-}
-
-// Relationships: CONTAINS, REFERENCES
-for rel in graph.relationships {
-    println!("{} → {}", rel.source_id, rel.target_id);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let graph = extract_graph(".")?;
+    println!("{} nodes, {} links", graph.nodes.len(), graph.relationships.len());
+    Ok(())
 }
 ```
 
@@ -89,11 +87,11 @@ Python, Rust, JavaScript, TypeScript, Go, Java, C, C++, Ruby, PHP, C#, Elixir, O
 
 ## Build
 
-Source builds require Rust 1.89 or later. The parser pins AnyDoc 0.2.5 and
+Source builds require Rust 1.92 or later. The parser pins AnyDoc 0.2.5 and
 pdf-inspector 1.27.1 under MIT, Calamine 0.39.0 under MIT, and scraper 0.27
 under ISC. Calamine preserves sparse spreadsheet rows without materializing
 the entire cell grid. The PDF build uses text extraction and no rasterizer.
-[Third-party notices](../../potpie/parsing/THIRD_PARTY_NOTICES)
+[Third-party notices](https://github.com/potpie-ai/potpie/blob/main/potpie/parsing/THIRD_PARTY_NOTICES)
 
 ```bash
 cd potpie/parsing
@@ -108,7 +106,7 @@ stays for a managed host, which builds it from this repository. It gets no new r
 The fixture suite covers all 19 document formats, including
 strict and relocated PowerPoint decks, encrypted OpenDocument, sparse XLSX
 rows, and rotated, mixed, and scanned PDFs.
-[Parser fixtures](../../potpie/parsing/tests/test_documents.py)
+[Parser fixtures](https://github.com/potpie-ai/potpie/blob/main/potpie/parsing/tests/test_documents.py)
 
 An Apple Silicon build on CPython 3.13 produced a 9 MiB wheel and a 39 MiB
 installed native package. Synthetic extraction runs used a 500-page digital
@@ -128,17 +126,21 @@ In the large-fixture daemon run, the 500-page PDF imported in 3.66 seconds
 with a sampled daemon peak of 137 MiB RSS. The XLSX workbook imported in
 4.25 seconds with a sampled daemon peak of 237 MiB RSS.
 
-## FFF Workspace Search (Lexical)
+## Search a workspace
 
-The FFF search surface indexes a checked-out workspace folder on demand and provides in-memory path/content search.
+Build one in-memory index and reuse it for path and line searches. Matches use text rather than embeddings. The [crate example](https://github.com/potpie-ai/potpie/blob/main/crates/potpie-parsing/src/lib.rs) searches supplied text without walking a checkout.
 
 ```rust
-use parsing_rs::{build_workspace_index, search_files};
+use parsing_rs::build_workspace_index;
+use std::path::Path;
 
-let index = build_workspace_index("/path/to/workspace").expect("workspace should be indexed");
-let files = index.search_files("auth", 5);
-
-assert!(!files.is_empty());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let index = build_workspace_index(Path::new("."))?;
+    for hit in index.search_files("Cargo.toml", 5) {
+        println!("{}", hit.path);
+    }
+    Ok(())
+}
 ```
 
 ```python
@@ -148,6 +150,3 @@ index = parsing_rs.build_workspace_index("/path/to/workspace")
 print(index.file_count(), index.content_file_count())
 print([(r.path, r.score) for r in index.search_files("auth", 5)])
 ```
-
-This is lexical, in-memory search only. It intentionally does not do semantic matching.
-Pre-sandbox `list_files` behavior (`src/code/git.rs`) is unchanged.

@@ -164,6 +164,16 @@ fn an_upgrade_keeps_what_a_release_wrote() {
     }
 }
 
+fn history_record_ids(history: &Value) -> Vec<&Value> {
+    history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "claim")
+        .map(|entry| &entry["id"])
+        .collect()
+}
+
 /// UPG-13. 2.1.0 wrote this home with a long decision, and with a plan that has
 /// a long service, environment and idempotency key.
 #[test]
@@ -205,6 +215,19 @@ fn an_upgrade_shortens_names_that_the_stores_cannot_hold() {
         .unwrap();
     assert_eq!(link.properties["legacy_environment"], environment.as_str());
 
+    // The decision kept its record ID, but history needs its new claim key.
+    let decided = claims
+        .iter()
+        .find(|one| one.predicate == "DECIDED")
+        .unwrap();
+    let current = serde_json::json!({"claim_key": decided.claim_key});
+    let legacy = serde_json::json!({"claim_key": old[0]["claim_key"]});
+    let history = ask(dir.path(), pot, "history", current);
+    assert_eq!(history_record_ids(&history), [&old[0]["record_id"]]);
+    let history = ask(dir.path(), pot, "history", legacy);
+    assert_eq!(history_record_ids(&history), [&old[0]["record_id"]]);
+    assert_eq!(decided.properties["legacy_claim_key"], old[0]["claim_key"]);
+
     // The same decision again is the one that is there.
     let summary = "Use LMDB for the graph store because it needs no server and ".repeat(12);
     let mut record = serde_json::json!({
@@ -237,6 +260,74 @@ fn an_upgrade_shortens_names_that_the_stores_cannot_hold() {
     });
     let found = ask(dir.path(), pot, "read", request);
     assert!(!found["items"].as_array().unwrap().is_empty(), "{found}");
+
+    let search = |env: &str, key: &str| {
+        let request = serde_json::json!({"environment": env, "scope": {"service": key}});
+        ask(dir.path(), pot, "search_entities", request)["entities"].clone()
+    };
+    let expected = search(link.environment.as_deref().unwrap(), &link.object_key);
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+    assert_eq!(search(&environment.to_uppercase(), &service), expected);
+    let request = serde_json::json!({"scope": {"anchor_entity_key": decision}, "include": ["decisions"], "query": "LMDB"});
+    let found = ask(dir.path(), pot, "search", request);
+    assert!(!found["items"].as_array().unwrap().is_empty(), "{found}");
+}
+
+#[test]
+fn reads_find_upgraded_names_on_both_sides_of_the_byte_limit() {
+    let pot = "pot_24bd693b3b02";
+    for suffix in ["a", "é"] {
+        let dir = home("2.1.0-long");
+        let path = dir.path().join("graph.json");
+        let old = old_rows(dir.path());
+        let key = format!("service:{}{suffix}", "b".repeat(502));
+        let subgraph = format!("{}{suffix}", "s".repeat(510));
+        let graph = fs::read_to_string(&path)
+            .unwrap()
+            .replace(old[1]["object_key"].as_str().unwrap(), &key)
+            .replace("infra_topology", &subgraph);
+        fs::write(path, graph).unwrap();
+        upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+
+        let run = |op: &str, data| ask(dir.path(), pot, op, data);
+        let read = |name: &str| run("inspect", serde_json::json!({"entity_key": name}));
+        let slice = read(&key);
+        assert_eq!(slice["edges"].as_array().unwrap().len(), 1, "{key}");
+        let stored = slice["edges"][0]["to_key"].as_str().unwrap();
+        assert_eq!(stored == key, key.len() == 511);
+        assert_eq!(read(stored), slice);
+        let found = run(
+            "search_entities",
+            serde_json::json!({"query": key, "subgraph": subgraph}),
+        );
+        assert_eq!(found["match_status"], "exact_match");
+        assert_eq!(found["entities"][0]["key"], stored);
+        assert_eq!(found["entities"].as_array().unwrap().len(), 2);
+        for filter in [
+            serde_json::json!({"entity_key": key}),
+            serde_json::json!({"subgraph": subgraph}),
+            serde_json::json!({"entity_key": key, "subgraph": subgraph}),
+        ] {
+            let history = run("history", filter.clone());
+            assert_eq!(history["filters"]["entity"], filter["entity_key"]);
+            assert_eq!(history["filters"]["subgraph"], filter["subgraph"]);
+            assert_eq!(
+                history_record_ids(&history),
+                [&old[1]["record_id"]],
+                "{filter}"
+            );
+        }
+        let quality = |report| {
+            let request = serde_json::json!({"report": report, "subgraph": subgraph});
+            let result = run("quality", request);
+            assert_eq!(result["filters"]["subgraph"], subgraph);
+            result["metrics"].clone()
+        };
+        assert_eq!(quality("low-confidence")["scanned_claims"], 1);
+        let summary = quality("summary");
+        let low = &summary["quality_reports"]["low-confidence"];
+        assert_eq!(low["metrics"]["scanned_claims"], 1);
+    }
 }
 
 /// UPG-4 and UPG-5: an upgrade that stops anywhere after its switch goes on
@@ -251,10 +342,10 @@ fn an_upgrade_that_stopped_goes_on() {
         let dir = home("2.1.0");
         let home = &fs::canonicalize(dir.path()).unwrap();
         // One that stopped before its switch leaves the old home current.
-        drop(Attempt::convert(home, 3, None, &no_env).unwrap());
+        drop(Attempt::convert(home, home, 3, None, &no_env).unwrap());
         assert!(matches!(find(home).unwrap(), Found::Old(3)));
 
-        let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+        let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
         let switched = attempt.switched.clone();
         let backup = home.join("backups").join(&switched.backup);
         fs::create_dir_all(&backup).unwrap();
@@ -279,29 +370,237 @@ fn an_upgrade_that_stopped_goes_on() {
 }
 
 /// UPG-5: an old release that takes no lock writes while the upgrade runs.
+/// UPG-14: the pot keeps every plan, receipt and inbox item of the old home as
+/// it was, and what a claim had that its new form cannot hold.
 #[test]
-fn a_write_during_the_upgrade_is_never_lost_in_silence() {
+fn an_upgrade_keeps_what_the_new_records_cannot_hold() {
+    let dir = home("2.1.0");
+    let graph = dir.path().join("graph.json");
+    let mut old: Value = read_json(&graph).unwrap().unwrap();
+    let row = &mut old["rows"][0];
+    let id = row["record_id"].as_str().unwrap().to_owned();
+    row["valid_at"] = "2026-12-24T16:41:43.237177+05:30".into();
+    row["uuid"] = "the-old-uuid".into();
+    row["source_refs"] = serde_json::json!(["pr:1", { "kind": "ticket", "id": 7 }]);
+    row["properties"]["note"] = "kept".into();
+    row["note"] = "shadowed".into();
+    fs::write(&graph, old.to_string()).unwrap();
+    let plans: Vec<Value> = {
+        let database = rusqlite::Connection::open(dir.path().join("graph_plans.sqlite")).unwrap();
+        let mut rows = database.prepare("SELECT record FROM plans").unwrap();
+        let rows = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(|one| serde_json::from_str(&one.unwrap()).unwrap())
+            .collect()
+    };
+    let inbox: Value = read_json(&dir.path().join("graph_inbox.json"))
+        .unwrap()
+        .unwrap();
+
+    upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    let options = LocalStoreOptions::default();
+    let store = LmdbStore::open(dir.path().join("stores/graphs"), options).unwrap();
+    let whole = store.whole(&PotId(POT_3.to_owned())).unwrap();
+    let legacy = &whole.legacy;
+
+    let claim = &legacy[&format!("claim/{id}")];
+    assert_eq!(claim["uuid"], "the-old-uuid", "{claim}");
+    assert_eq!(
+        claim["times"]["valid_at"],
+        "2026-12-24T16:41:43.237177+05:30"
+    );
+    assert_eq!(claim["times"].as_object().unwrap().len(), 1, "{claim}");
+    assert_eq!(claim["source_refs"], old["rows"][0]["source_refs"]);
+    assert_eq!(claim["fields"], serde_json::json!({ "note": "shadowed" }));
+    let stored = whole.claims.iter().find(|one| one.record_id == id).unwrap();
+    assert_eq!(
+        stored.interval.valid_at.unwrap().to_iso8601(),
+        "2026-12-24T11:11:43.237177+00:00"
+    );
+    // A claim that loses nothing has no entry.
+    let claims = legacy.keys().filter(|key| key.starts_with("claim/"));
+    assert_eq!(claims.count(), 1, "{legacy:?}");
+
+    let mut statuses = BTreeSet::new();
+    for plan in &plans {
+        let key = format!("plan/{}", plan["plan_id"].as_str().unwrap());
+        assert_eq!(legacy.get(&key), Some(plan), "{key}");
+        statuses.insert(plan["status"].as_str().unwrap());
+    }
+    assert_eq!(
+        statuses,
+        BTreeSet::from(["committed", "invalid", "validated"])
+    );
+    let receipts = old["mutation_receipts"].as_array().unwrap();
+    for receipt in receipts {
+        let key = format!("receipt/{}", receipt["mutation_id"].as_str().unwrap());
+        assert_eq!(legacy.get(&key), Some(receipt), "{key}");
+    }
+    let mut items = Vec::new();
+    sources_items(&inbox, &mut items);
+    for item in &items {
+        let key = format!("inbox/{}", item["item_id"].as_str().unwrap());
+        assert_eq!(legacy.get(&key), Some(item), "{key}");
+    }
+    let kept = plans.len() + receipts.len() + items.len() + 1;
+    assert_eq!(legacy.len(), kept, "{legacy:?}");
+}
+
+/// The inbox items of an old inbox file, which nests them in maps.
+fn sources_items(value: &Value, found: &mut Vec<Value>) {
+    match value {
+        Value::Object(fields) if fields.contains_key("item_id") => found.push(value.clone()),
+        Value::Object(fields) => fields.values().for_each(|one| sources_items(one, found)),
+        Value::Array(list) => list.iter().for_each(|one| sources_items(one, found)),
+        _ => {}
+    }
+}
+
+/// UPG-14: documents of a pot that `pots.json` no longer names, and records
+/// of an old graph that no pot showed, are in the new stores, not only in the
+/// backup.
+#[test]
+fn an_upgrade_keeps_what_belongs_to_no_pot() {
+    let dir = home("2.1.0");
+    let resources = dir.path().join("resources");
+    let lost = "lost-pot-0123456789abcdef";
+    let own = resources.join(pot_dir_name(POT_3));
+    sources::copy(&own, &resources.join(lost)).unwrap();
+    let counters = resources.join(".revision-counters");
+    fs::create_dir_all(counters.join(lost)).unwrap();
+    fs::write(counters.join(lost).join("retired.txt"), "4").unwrap();
+    let stray = serde_json::json!({
+        "graph": "potpie",
+        "kind": "claim",
+        "properties": { "group_id": null, "name": "OWNS", "fact": "kept" },
+    });
+    let graph = dir.path().join("graph.json");
+    let mut old: Value = read_json(&graph).unwrap().unwrap();
+    old["strays"] = serde_json::json!([stray]);
+    fs::write(&graph, old.to_string()).unwrap();
+
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    let summary = report.summary();
+    assert!(
+        summary.contains(&format!("is in the pot {lost} now")),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(&format!("is in the pot {NO_POT} now")),
+        "{summary}"
+    );
+    assert!(!summary.contains("only in the backup"), "{summary}");
+    let doc = serde_json::json!({ "doc": "runbook" });
+    let listed = ask(dir.path(), lost, "resource_list", doc).to_string();
+    assert!(listed.contains("runbook"), "{listed}");
+
+    let options = LocalStoreOptions::default();
+    let texts = SqliteResourceStore::open(dir.path().join("stores/documents"), options).unwrap();
+    let pot = PotId(lost.to_owned());
+    assert_eq!(
+        texts.export(&pot).unwrap(),
+        texts.export(&PotId(POT_3.to_owned())).unwrap()
+    );
+    let store = LmdbStore::open(dir.path().join("stores/graphs"), options).unwrap();
+    let whole = store.whole(&PotId(NO_POT.to_owned())).unwrap();
+    assert_eq!(whole.legacy.values().collect::<Vec<_>>(), [&stray]);
+    assert!(whole.claims.is_empty() && whole.entities.is_empty());
+}
+
+/// UPG-5: a write that comes after the upgrade read the old files is in the
+/// new stores too.
+#[test]
+fn a_write_during_the_upgrade_reaches_the_new_stores() {
     let dir = home("2.1.0");
     let home = &fs::canonicalize(dir.path()).unwrap();
     let graph = home.join("graph.json");
 
-    let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+    let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
     let old = fs::read(&graph).unwrap();
     fs::write(&graph, b"{}").unwrap();
     assert_eq!(attempt.check().unwrap_err().code, "home_in_use");
     assert!(matches!(find(home).unwrap(), Found::Old(3)));
-    fs::write(&graph, old).unwrap();
+    fs::write(&graph, &old).unwrap();
 
-    let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+    let attempt = Attempt::convert(home, home, 3, None, &no_env).unwrap();
     attempt.check().unwrap();
-    fs::write(&graph, b"{}").unwrap();
-    let folder = home.join("resources/pot-new");
-    fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("meta.json"), b"{}").unwrap();
-    let report = attempt.switch().unwrap();
-    let late = ["graph.json", "resources/pot-new/meta.json"];
-    assert_eq!(report.late_writes, late);
-    assert_eq!(fs::read(report.backup.join("graph.json")).unwrap(), b"{}");
+    let claims = attempt.report.claims;
+    // An old release records a claim and adds an inbox item.
+    let mut written: Value = serde_json::from_slice(&old).unwrap();
+    let mut row = written["rows"][0].clone();
+    row["record_id"] = "late-claim".into();
+    row["claim_key"] = format!("{}:late", row["claim_key"].as_str().unwrap()).into();
+    written["rows"].as_array_mut().unwrap().push(row);
+    fs::write(&graph, written.to_string()).unwrap();
+    let inbox = home.join("graph_inbox.json");
+    let mut items: Value = read_json(&inbox).unwrap().unwrap();
+    let mut item = items["items"][POT_3]["graph-inbox:c3c015b8548a"].clone();
+    item["item_id"] = "graph-inbox:late".into();
+    items["items"][POT_3]["graph-inbox:late"] = item;
+    fs::write(&inbox, items.to_string()).unwrap();
+
+    let report = attempt.switch(None, &no_env).unwrap();
+    assert_eq!(report.late_writes, ["graph.json", "graph_inbox.json"]);
+    assert_eq!(report.claims, claims + 1);
+    assert_eq!(
+        fs::read(report.backup.join("graph.json")).unwrap(),
+        written.to_string().as_bytes()
+    );
+    let options = LocalStoreOptions::default();
+    let store = LmdbStore::open(home.join(STORES).join("graphs"), options).unwrap();
+    let whole = store.whole(&PotId(POT_3.to_owned())).unwrap();
+    assert!(whole.claims.iter().any(|one| one.record_id == "late-claim"));
+    assert!(whole
+        .inbox
+        .iter()
+        .any(|one| one.item_id == "graph-inbox:late"));
+    assert!(!home.join(PARTIAL).exists() && !home.join(STALE).exists());
+    drop(store);
+    stores_folder(home).unwrap();
+}
+
+/// UPG-5: the write can be the first one to its file. A graph that only a
+/// Python release reads waits for one, and no store opens until then.
+#[test]
+fn a_file_that_is_new_during_the_upgrade_is_never_lost() {
+    let outside = tempfile::tempdir().unwrap();
+    let outside = fs::canonicalize(outside.path()).unwrap().join("falkor.db");
+    let named = outside.to_str().unwrap().to_owned();
+    let at_outside = |name: &str| (name == "FALKORDB_LITE_PATH").then(|| named.clone());
+    let falkor = br#"{"backend":"falkordb_lite"}"#;
+    let cases: [(&str, bool, Env<'_>); 3] = [
+        ("graph_inbox.json", false, &no_env),
+        ("context_graph/falkordb.db", true, &no_env),
+        (&named, true, &at_outside),
+    ];
+    for (name, is_graph, env) in cases {
+        let dir = home("2.1.0");
+        let home = &fs::canonicalize(dir.path()).unwrap();
+        let file = home.join(name);
+        remove(&home.join("graph_inbox.json")).unwrap();
+        if is_graph {
+            remove(&home.join("graph.json")).unwrap();
+            fs::write(home.join(CONFIG_FILENAME), falkor).unwrap();
+        }
+        for is_late in [false, true] {
+            let attempt = Attempt::convert(home, home, 3, None, env).unwrap();
+            attempt.check().unwrap();
+            if is_late {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, b"{}").unwrap();
+            }
+            let switched = attempt.switch(None, env);
+            if is_late && is_graph {
+                assert_eq!(switched.unwrap_err().code, "old_release_needed", "{name}");
+                let refused = stores_folder(home).unwrap_err();
+                assert_eq!(refused.code, "old_release_needed", "{name}");
+                continue;
+            }
+            let late = switched.unwrap().late_writes;
+            assert_eq!(late.len(), usize::from(is_late), "{name}: {late:?}");
+            assert!(late.iter().all(|one| one.ends_with(name)), "{late:?}");
+            restore(home).unwrap();
+        }
+    }
 }
 
 /// UPG-8.
@@ -398,6 +697,70 @@ fn a_graph_that_nobody_can_read_stops_the_upgrade() {
     assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
 }
 
+/// A document without its manifest stops the upgrade, and is not left out.
+#[test]
+fn a_damaged_document_stops_the_upgrade() {
+    let dir = home("2.1.0");
+    let runbook = dir
+        .path()
+        .join("resources")
+        .join(pot_dir_name(POT_3))
+        .join("runbook");
+    fs::remove_file(runbook.join("meta.json")).unwrap();
+    let before = files(dir.path());
+    let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+    assert_eq!(refused.code, "old_document_unreadable");
+    assert!(refused.message.contains("runbook"), "{}", refused.message);
+    assert_eq!(files(dir.path()), before);
+    assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
+}
+
+/// An import that stopped leaves `.<slug>.staging.<id>` or `.<slug>.trash.<id>`.
+/// The old release read the newest trash as the document when the live folder
+/// was gone, and never read a staging copy.
+#[test]
+fn an_upgrade_reads_documents_as_an_import_that_stopped_left_them() {
+    let documents = |home: &Path| {
+        let got = ask(
+            home,
+            POT_3,
+            "resource_list",
+            serde_json::json!({ "doc": "runbook" }),
+        );
+        let names = got.to_string();
+        (names.contains("runbook"), names)
+    };
+    for (left, live) in [
+        (".runbook.staging.abc", true),
+        (".runbook.trash.abc", false),
+    ] {
+        let dir = home("2.1.0");
+        let pot = dir.path().join("resources").join(pot_dir_name(POT_3));
+        sources::copy(&pot.join("runbook"), &pot.join(left)).unwrap();
+        if !live {
+            // An older trash copy that the newest one wins over.
+            sources::copy(&pot.join("runbook"), &pot.join(".runbook.trash.old")).unwrap();
+            fs::remove_file(pot.join(".runbook.trash.old/meta.json")).unwrap();
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            fs::File::open(pot.join(".runbook.trash.old"))
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+            fs::remove_dir_all(pot.join("runbook")).unwrap();
+        }
+        let before = files(dir.path());
+        let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+        assert_eq!(report.documents, 1, "{left}");
+        let (found, names) = documents(dir.path());
+        assert!(found, "{left}: {names}");
+        assert!(!names.contains(".runbook"), "{left}: {names}");
+        restore(dir.path()).unwrap();
+        let mut after = files(dir.path());
+        after.retain(|name, _| !name.ends_with(".lock"));
+        assert_eq!(after, before, "{left}");
+    }
+}
+
 /// UPG-10: the settings of an upgraded home can lose `format.json`.
 #[test]
 fn a_home_without_its_marker_keeps_its_new_stores() {
@@ -434,12 +797,30 @@ fn a_home_without_its_marker_keeps_its_new_stores() {
     }
 }
 
+/// UPG-10: a home that never had old stores can lose `format.json` too.
+#[test]
+fn a_new_home_without_its_marker_keeps_its_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = serde_json::json!({ "summary": "Something new" });
+    ask(dir.path(), POT_1, "inbox_add", payload);
+    fs::remove_file(dir.path().join(FORMAT_FILE)).unwrap();
+    let before = files(dir.path());
+    for refused in [
+        upgrade(dir.path(), None, &no_env).unwrap_err(),
+        restore(dir.path()).unwrap_err(),
+        stores_folder(dir.path()).unwrap_err(),
+    ] {
+        assert_eq!(refused.code, "home_format_lost");
+    }
+    assert_eq!(files(dir.path()), before);
+}
+
 /// UPG-4: an upgrade that stops between its stores and its marker starts again.
 #[test]
 fn stores_that_were_never_used_are_made_again() {
     let dir = home("2.1.0");
     let home = &fs::canonicalize(dir.path()).unwrap();
-    drop(Attempt::convert(home, 3, None, &no_env).unwrap());
+    drop(Attempt::convert(home, home, 3, None, &no_env).unwrap());
     fs::rename(home.join(PARTIAL), home.join(STORES)).unwrap();
     let report = upgrade(home, None, &no_env).unwrap().unwrap();
     assert_eq!(report.claims, 9);
@@ -474,6 +855,60 @@ fn a_restore_needs_every_file_of_the_backup() {
             assert!(stores_folder(dir.path()).is_ok());
         }
     }
+}
+
+/// UPG-10: a file that the old home did not have is damage too.
+#[test]
+fn a_restore_refuses_files_that_the_old_home_did_not_have() {
+    // Without settings, only the environment says where the graph is.
+    let env = |name: &str| (name == "CONTEXT_ENGINE_BACKEND").then(|| "embedded".to_owned());
+    for (name, added) in [
+        (FORMAT_FILE, &br#"{"format":4}"#[..]),
+        (CONFIG_FILENAME, b"{}"),
+        ("graph_inbox.json", b"[]"),
+        ("graph_plans.sqlite-wal", b"a write"),
+        ("resources/pot-new/meta.json", b"{}"),
+    ] {
+        let dir = home("2.0.0");
+        remove(&dir.path().join(name)).unwrap();
+        let old = files(dir.path());
+        let backup = upgrade(dir.path(), None, &env).unwrap().unwrap().backup;
+        fs::create_dir_all(backup.join(name).parent().unwrap()).unwrap();
+        fs::write(backup.join(name), added).unwrap();
+        let before = files(dir.path());
+        let refused = restore(dir.path()).unwrap_err();
+        assert_eq!(refused.code, "backup_damaged", "{name}");
+        assert_eq!(files(dir.path()), before, "{name}");
+        fs::remove_file(backup.join(name)).unwrap();
+        restore(dir.path()).unwrap();
+        assert_eq!(files(dir.path()), old, "{name}");
+    }
+}
+
+/// UPG-10: the pot had documents already, so only the new one is damage.
+#[test]
+fn a_restore_refuses_a_document_added_beside_the_old_ones() {
+    let dir = home("2.1.0");
+    let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+    let pot = backup.join("resources").join(pot_dir_name(POT_3));
+    assert!(pot.join("runbook/meta.json").is_file());
+    sources::copy(&pot.join("runbook"), &pot.join("extra")).unwrap();
+    let before = files(dir.path());
+    let refused = restore(dir.path()).unwrap_err();
+    assert_eq!(refused.code, "backup_damaged");
+    assert!(refused.message.contains("/extra/"), "{}", refused.message);
+    assert_eq!(files(dir.path()), before);
+}
+
+/// UPG-10: a look at the backup, or an old release that ran since, is no damage.
+#[test]
+fn a_restore_allows_files_without_old_data() {
+    let dir = home("2.1.0");
+    let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+    fs::write(backup.join("graph_plans.sqlite-shm"), b"index").unwrap();
+    fs::write(backup.join("graph_plans.sqlite-wal"), b"").unwrap();
+    fs::write(dir.path().join("nudge_sessions.json"), b"{}").unwrap();
+    restore(dir.path()).unwrap();
 }
 
 /// UPG-8: a restore that stopped goes on, and still checks what it moved.

@@ -21,7 +21,7 @@ use std::io::Write;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use memmap2::Mmap;
 use potpie_core::identity::pot_dir_name;
@@ -163,9 +163,15 @@ impl Held {
         Ok(Self(file.clone()))
     }
 
-    fn shared(file: &Arc<File>) -> Result<Self, StoreError> {
+    fn shared(pot: &PotVectors) -> Result<Self, StoreError> {
+        // Each concurrent search needs an independent open file description.
+        // Unlocking a clone would release the other searches' lock too.
+        #[cfg(unix)]
+        let file = Arc::new(File::open(pot.dir.join("vectors.lock")).map_err(io_error("lock"))?);
+        #[cfg(not(unix))]
+        let file = pot.lock.clone();
         file.lock_shared().map_err(io_error("lock"))?;
-        Ok(Self(file.clone()))
+        Ok(Self(file))
     }
 }
 
@@ -190,11 +196,9 @@ pub struct PotVectors {
     slots_file: File,
     lock: Arc<File>,
     turn: Arc<File>,
-    map: Option<Mmap>,
+    map: OnceLock<Mmap>,
     is_changed: bool,
     durability: DurabilityMode,
-    has_streamed: bool,
-    last_used: u64,
 }
 
 impl PotVectors {
@@ -217,26 +221,27 @@ impl PotVectors {
             slots_file: open("vectors.slots")?,
             lock: Arc::new(open("vectors.lock")?),
             turn: Arc::new(open("vectors.turn")?),
-            map: None,
+            map: OnceLock::new(),
             is_changed: false,
             durability,
-            has_streamed: false,
-            last_used: 0,
         })
     }
 
-    /// Reads the slots again if another process has changed them (`IDX-5`).
-    fn refresh(&mut self) -> Result<(), StoreError> {
+    fn file_generation(&self) -> Result<u64, StoreError> {
         let size = self.lock.metadata().map_err(io_error("stat"))?.len();
         let mut generation = [0; 8];
         if size >= 8 {
             read_exact_at(&self.lock, 0, &mut generation)?;
         }
-        let generation = u64::from_le_bytes(generation);
+        Ok(u64::from_le_bytes(generation))
+    }
+
+    /// Reads the slots again if another process has changed them (`IDX-5`).
+    fn refresh(&mut self, generation: u64) -> Result<(), StoreError> {
         if self.generation == Some(generation) {
             return Ok(());
         }
-        self.map = None;
+        self.map.take();
         self.binding = match fs::read(self.dir.join("vectors.meta.json")) {
             Ok(stored) => serde_json::from_slice(&stored)
                 .map_err(|error| StoreError::Internal(format!("corrupt vector meta: {error}")))?,
@@ -265,7 +270,7 @@ impl PotVectors {
     /// Raises the generation before the first change, so that a process that
     /// dies halfway leaves nobody with old slots.
     fn begin(&mut self) -> Result<(), StoreError> {
-        self.map = None;
+        self.map.take();
         if self.is_changed {
             return Ok(());
         }
@@ -384,36 +389,59 @@ impl PotVectors {
     }
 
     fn search(
-        &mut self,
+        &self,
         query: &[f32],
         candidates: &RoaringBitmap,
         k: usize,
         memory_budget_mb: Option<usize>,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
-        let mut found: Vec<(u32, u32)> = candidates
-            .iter()
-            .filter_map(|id| Some((*self.slot_of.get(&id)?, id)))
-            .collect();
-        if k == 0 || found.is_empty() {
+        if k == 0 || candidates.is_empty() || self.slot_of.is_empty() {
             return Ok(Vec::new());
         }
-        found.sort_unstable();
+        let mut found = Vec::with_capacity(self.slot_of.len().min(candidates.len() as usize));
+        if candidates.len() * 8 < u64::from(self.slots) {
+            // A sparse filter can skip most of the slot file.
+            found.extend(
+                candidates
+                    .iter()
+                    .filter_map(|id| Some((*self.slot_of.get(&id)?, id))),
+            );
+            found.sort_unstable();
+        } else {
+            // Read IDs in slot order under the same generation lock as the
+            // scores. This avoids a hash probe per candidate and a large sort.
+            let mut bytes = vec![0; (self.slots as usize).min(64 * 1024) * 4];
+            let mut slot = 0;
+            while slot < self.slots {
+                bytes.truncate((self.slots - slot) as usize * 4);
+                read_exact_at(&self.slots_file, u64::from(slot) * 4, &mut bytes)?;
+                for raw in bytes.as_chunks::<4>().0 {
+                    let id = u32::from_le_bytes(*raw);
+                    if id != FREE && candidates.contains(id) {
+                        found.push((slot, id));
+                    }
+                    slot += 1;
+                }
+            }
+        }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
         let dims = query.len();
         let (unit, quantized) = normalize_and_quantize_sq8(query);
         let size = u64::from(self.slots) * dims as u64;
-        self.has_streamed =
-            memory_budget_mb.is_some_and(|budget| size > budget as u64 * 1024 * 1024);
-        let mut coarse: Vec<(u32, u32, i32)> = if self.has_streamed {
-            self.map = None;
+        let stream = memory_budget_mb.is_some_and(|budget| size > budget as u64 * 1024 * 1024);
+        let mut coarse: Vec<(u32, u32, i32)> = if stream {
             self.scan_chunks(&quantized, &found)?
         } else {
-            let map = match self.map.take() {
-                Some(map) => map,
+            let map = if let Some(map) = self.map.get() {
+                map
+            } else {
                 // SAFETY: the files never shrink, and nobody writes them while
                 // this process holds their lock. It reads the map only then.
-                None => unsafe { Mmap::map(&self.sq8_file) }.map_err(io_error("map"))?,
+                let map = unsafe { Mmap::map(&self.sq8_file) }.map_err(io_error("map"))?;
+                self.map.get_or_init(|| map)
             };
-            let map = self.map.insert(map);
             let score = |&(slot, id): &(u32, u32)| {
                 let start = slot as usize * dims;
                 let stored = map.get(start..start + dims)?;
@@ -465,10 +493,17 @@ impl PotVectors {
     }
 }
 
-type Handle = Arc<Mutex<PotVectors>>;
+struct Handle {
+    // Serialize admission to the file locks, not the scans. This also protects
+    // the last-use tick for eviction. Always enter before locking `files`.
+    entry: Mutex<u64>,
+    files: RwLock<PotVectors>,
+}
 
-fn lock(handle: &Handle) -> MutexGuard<'_, PotVectors> {
-    handle.lock().unwrap_or_else(PoisonError::into_inner)
+impl Handle {
+    fn enter(&self) -> MutexGuard<'_, u64> {
+        self.entry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The vector files of all pots under one directory.
@@ -478,7 +513,7 @@ fn lock(handle: &Handle) -> MutexGuard<'_, PotVectors> {
 pub struct VectorFiles {
     root: PathBuf,
     options: LocalStoreOptions,
-    open: Mutex<BTreeMap<String, Handle>>,
+    open: Mutex<BTreeMap<String, Arc<Handle>>>,
     clock: AtomicU64,
 }
 
@@ -492,7 +527,7 @@ impl VectorFiles {
         }
     }
 
-    fn pot(&self, pot_id: &PotId) -> Result<Handle, StoreError> {
+    fn pot(&self, pot_id: &PotId) -> Result<Arc<Handle>, StoreError> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(handle) = open.get(pot_id.as_str()) {
             return Ok(handle.clone());
@@ -500,7 +535,7 @@ impl VectorFiles {
         while open.len() >= self.options.max_open_pots.max(1) {
             // Nobody else can hold a handle that only the pool has.
             let unused = open.iter().filter(|(_, one)| Arc::strong_count(one) == 1);
-            let oldest = unused.min_by_key(|(_, one)| lock(one).last_used);
+            let oldest = unused.min_by_key(|(_, one)| *one.enter());
             let Some(key) = oldest.map(|(key, _)| key.clone()) else {
                 break;
             };
@@ -508,7 +543,10 @@ impl VectorFiles {
         }
         let dir = self.root.join(pot_dir_name(pot_id.as_str()));
         let pot = PotVectors::open(&dir, self.options.durability)?;
-        let handle = Arc::new(Mutex::new(pot));
+        let handle = Arc::new(Handle {
+            entry: Mutex::new(0),
+            files: RwLock::new(pot),
+        });
         open.insert(pot_id.0.clone(), handle.clone());
         Ok(handle)
     }
@@ -520,12 +558,14 @@ impl VectorFiles {
         change: impl FnOnce(&mut PotVectors) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let handle = self.pot(pot_id)?;
-        let mut pot = lock(&handle);
+        let mut last_used = handle.enter();
+        let mut pot = handle.files.write().unwrap_or_else(PoisonError::into_inner);
         let turn = Held::alone(&pot.turn)?;
         let _files = Held::alone(&pot.lock)?;
         drop(turn);
-        pot.last_used = self.clock.fetch_add(1, Ordering::Relaxed);
-        pot.refresh()?;
+        *last_used = self.clock.fetch_add(1, Ordering::Relaxed);
+        let generation = pot.file_generation()?;
+        pot.refresh(generation)?;
         pot.is_changed = false;
         let changed = change(&mut pot);
         if changed.is_err() {
@@ -538,16 +578,32 @@ impl VectorFiles {
     fn read<T>(
         &self,
         pot_id: &PotId,
-        read: impl FnOnce(&mut PotVectors) -> Result<T, StoreError>,
+        read: impl FnOnce(&PotVectors) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let handle = self.pot(pot_id)?;
-        let mut pot = lock(&handle);
+        let mut last_used = handle.enter();
+        let mut pot = handle.files.read().unwrap_or_else(PoisonError::into_inner);
         let turn = Held::alone(&pot.turn)?;
-        let _files = Held::shared(&pot.lock)?;
+        let _files = Held::shared(&pot)?;
         drop(turn);
-        pot.last_used = self.clock.fetch_add(1, Ordering::Relaxed);
-        pot.refresh()?;
-        read(&mut pot)
+        *last_used = self.clock.fetch_add(1, Ordering::Relaxed);
+        let generation = pot.file_generation()?;
+        if pot.generation != Some(generation) {
+            // We still hold both the admission mutex and the shared file lock.
+            // Neither a local nor an external writer can change the generation.
+            drop(pot);
+            handle
+                .files
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .refresh(generation)?;
+            pot = handle.files.read().unwrap_or_else(PoisonError::into_inner);
+        }
+        // Only positional reads can share the data files. The seek fallback
+        // on other platforms must keep exclusive access to the file offsets.
+        #[cfg(unix)]
+        drop(last_used);
+        read(&pot)
     }
 
     /// The embedder of the vectors, and its size.
@@ -647,6 +703,72 @@ mod tests {
         assert_eq!(best(&one, 12, &[4, 12]), Some((12, true)));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_second_search_can_finish_without_unlocking_the_first() {
+        let dir = TempDir::new().unwrap();
+        let pot = PotId::from("pot");
+        let files = files(&dir, None);
+        put(&files, &pot, [(1, 1), (2, 2)]);
+        let embedder = HashEmbedder::new(64).embedder_id().to_owned();
+        let path = dir
+            .path()
+            .join(pot_dir_name(pot.as_str()))
+            .join("vectors.lock");
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let (send, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            files
+                .read(&pot, |_| {
+                    scope.spawn(|| {
+                        let ids = [1, 2].into_iter().collect();
+                        let result = files.search(&pot, &embedder, &vector(2), &ids, 1);
+                        send.send(result).unwrap();
+                    });
+                    let hits = done
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap()?;
+                    assert_eq!(hits[0].0, 2);
+                    assert!(matches!(
+                        writer.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
+                    Ok(())
+                })
+                .unwrap();
+        });
+        writer.try_lock().unwrap();
+    }
+
+    #[test]
+    fn tied_hits_keep_id_order_across_free_and_reused_slots() {
+        let dir = TempDir::new().unwrap();
+        let pot = PotId::from("pot");
+        let writer = files(&dir, None);
+        let readers = [files(&dir, None), files(&dir, Some(0))];
+        let embedder = HashEmbedder::new(64).embedder_id().to_owned();
+        put(&writer, &pot, (2..=150).rev().map(|id| (id, 1)));
+        let check = |among: RoaringBitmap, expected: &[u32]| {
+            for reader in &readers {
+                let hits = reader
+                    .search(&pot, &embedder, &vector(1), &among, 3)
+                    .unwrap();
+                assert_eq!(hits.iter().map(|hit| hit.0).collect::<Vec<_>>(), expected);
+                assert!(hits.iter().all(|hit| hit.1 > 0.999));
+            }
+        };
+        check((0..=150).collect(), &[2, 3, 4]);
+        writer.change(&pot, |files| files.remove(2)).unwrap();
+        writer.change(&pot, |files| files.remove(4)).unwrap();
+        put(&writer, &pot, [(1, 1)]);
+        check((0..=150).filter(|&id| id != 3).collect(), &[1, 5, 6]);
+        check([0, 1, 2, 4, 5, 6].into_iter().collect(), &[1, 5, 6]);
+    }
+
     #[test]
     fn a_scan_in_chunks_finds_the_same_as_a_map() {
         let dir = TempDir::new().unwrap();
@@ -657,10 +779,8 @@ mod tests {
         let search = |budget, query: &[f32]| {
             let files = files(&dir, budget);
             let hits = files.search(&pot, &embedder, query, &even, 20).unwrap();
-            assert_eq!(
-                lock(&files.pot(&pot).unwrap()).has_streamed,
-                budget.is_some()
-            );
+            let mapped = files.read(&pot, |pot| Ok(pot.map.get().is_some())).unwrap();
+            assert_eq!(mapped, budget.is_none());
             hits
         };
         for seed in [5, 77, 901] {

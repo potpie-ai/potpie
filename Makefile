@@ -29,8 +29,7 @@ ui-build-ci: ## Build the graph explorer from package-lock.json
 	cd $(UI_DIR) && npm ci && npm run build
 
 programs: ui-build-ci ## Build both programs in target/release, with the graph explorer beside them
-	cargo build --release --locked -p potpie-cli \
-	  --features potpie-cli/onnx-runtime
+	cargo build --release --locked -p potpie
 	rm -rf target/release/ui
 	cp -R $(UI_DIR)/dist target/release/ui
 
@@ -43,7 +42,7 @@ test: test-sdk ## Test the native programs, then the Python SDK
 	cargo test --workspace --locked
 
 test-sdk: ## Test the Python SDK against this checkout's debug build
-	cargo build --locked -p potpie-cli
+	cargo build --locked -p potpie
 	uv run --no-cache --no-project --isolated --with pytest --with ./sdk/python \
 	  python -m pytest -q -c /dev/null --rootdir sdk/python sdk/python/tests
 

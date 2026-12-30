@@ -93,6 +93,7 @@ pub struct MemoryGraphStore {
 }
 
 impl MemoryGraphStore {
+    /// Creates an empty graph store with independent state for each pot.
     pub fn new() -> Self {
         Self::default()
     }
@@ -603,7 +604,7 @@ impl GraphAnalytics for MemoryGraphStore {
         })
     }
 
-    fn counts(&self, reader: &Reader) -> Result<GraphCounts, StoreError> {
+    fn counts(&self, reader: &Reader, at: UtcMicros) -> Result<GraphCounts, StoreError> {
         self.with_pot_read(&reader.pot_id, |state| {
             let Some(st) = state else {
                 return Ok(GraphCounts::default());
@@ -630,7 +631,7 @@ impl GraphAnalytics for MemoryGraphStore {
             {
                 total += 1;
                 *by_pred.entry(c.predicate.clone()).or_insert(0) += 1;
-                if !c.retired && c.interval.end().is_none() {
+                if !c.retired && c.interval.end().is_none_or(|end| end > at) {
                     active += 1;
                 }
             }
@@ -874,6 +875,7 @@ impl GraphJournal for MemoryGraphStore {
 // MemoryPlanStore (IdempotencyKeyV2.tla reference oracle)
 // ---------------------------------------------------------------------------
 
+/// In-process proposals and idempotency reservations.
 #[derive(Debug, Default)]
 pub struct MemoryPlanStore {
     /// Keyed by `(pot_id, plan_id)`.
@@ -881,6 +883,7 @@ pub struct MemoryPlanStore {
 }
 
 impl MemoryPlanStore {
+    /// Creates an empty proposal store.
     pub fn new() -> Self {
         Self::default()
     }
@@ -1163,6 +1166,7 @@ impl ClaimIndex for MemoryGraphStore {
 // MemoryInboxStore (Graph V2 inbox staging oracle)
 // ---------------------------------------------------------------------------
 
+/// In-process review queues with lease checks.
 #[derive(Debug, Default)]
 pub struct MemoryInboxStore {
     /// Items by pot and item ID.
@@ -1170,6 +1174,7 @@ pub struct MemoryInboxStore {
 }
 
 impl MemoryInboxStore {
+    /// Creates an empty review queue store.
     pub fn new() -> Self {
         Self::default()
     }
@@ -1279,6 +1284,7 @@ mod tests {
     fn memory_graph_passes_claim_index_conformance() {
         conformance::verify_claim_index_contract(&MemoryGraphStore::new());
         conformance::verify_candidates_contract(&MemoryGraphStore::new());
+        conformance::verify_claim_times_contract(&MemoryGraphStore::new());
     }
 
     #[test]

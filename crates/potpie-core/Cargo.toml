@@ -4,7 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Types, wire protocol and rules of the Potpie context graph"
+# These compare with the contracts in the repository's `tests/contracts`, which
+# the Python tests share, so they run only in the repository.
+exclude = [
+    "tests/include_reference.rs",
+    "tests/protocol_reference.rs",
+    "tests/record_reference.rs",
+]
 
 [dependencies]
 memchr = "2"

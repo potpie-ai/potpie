@@ -35,6 +35,8 @@ The snapshot contains the context graph and the text of imported documents. To l
    potpie graph import backup.json --pot payments --yes
    ```
 
+`graph import` also reads the export folder that Potpie 2.1 wrote. Pass the folder instead of the file.
+
 The import merges the snapshot into the destination pot. It does not make the destination an exact copy of the snapshot. `--yes` confirms the import without a prompt.
 
 To inspect the result, run `potpie ui --pot payments`.

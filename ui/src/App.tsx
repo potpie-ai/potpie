@@ -154,17 +154,19 @@ export default function App() {
     const requestId = ++loadRequestRef.current;
     const isCurrent = () => requestId === loadRequestRef.current;
     setBusy(true);
+    setStatus(null);
     setError(null);
     setSelected(null);
     setResults([]);
     try {
-      const [st, g] = await Promise.all([
-        api.status(target.id, target.origin).catch(() => null),
-        api.graph(target.id, target.origin),
-      ]);
+      // A slow status scan should not block the graph or the next selection.
+      const status = api.status(target.id, target.origin).catch(() => null);
+      const g = await api.graph(target.id, target.origin);
       if (!isCurrent()) return false;
-      setStatus(st);
       setData({ nodes: g.nodes, edges: g.edges });
+      void status.then((st) => {
+        if (isCurrent()) setStatus(st);
+      });
       return true;
     } catch (e: any) {
       if (!isCurrent()) return false;
@@ -307,6 +309,7 @@ export default function App() {
   };
 
   const counts = status?.counts || {};
+  const mixed = isMixed(pots);
 
   if (sessionRequired) return <SessionRequired />;
 
@@ -401,7 +404,7 @@ export default function App() {
           >
             {pots.map((p) => (
               <option key={potKey(p)} value={potKey(p)}>
-                {potLabel(p, isMixed(pots))}
+                {potLabel(p, mixed, sameTarget(p, active) ? status?.active_claim_count : undefined)}
               </option>
             ))}
           </select>

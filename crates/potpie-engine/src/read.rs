@@ -24,7 +24,7 @@ use potpie_core::ranking::{
 use potpie_core::redaction::redact;
 use potpie_core::scope::CodeScope;
 use potpie_core::search::QueryWords;
-use potpie_store::{claim_text, ClaimQueryFilter, PotId, ResourceHit};
+use potpie_store::{claim_text, ClaimPaths, ClaimQueryFilter, PotId, ResourceHit};
 use serde_json::{json, Value};
 
 use crate::engine::{now_utc_micros, MAX_ANSWER_BYTES};
@@ -185,6 +185,26 @@ impl Question {
         names(&self.scope, "doc").next()
     }
 
+    /// Only a standalone, text-free topology read can narrow the graph before
+    /// ranking. Other families and the nearest 500 can need unrelated rows.
+    pub fn paths(&self) -> Option<ClaimPaths> {
+        if !self.query.trim().is_empty() || self.families != [Include::InfraTopology] {
+            return None;
+        }
+        let roots = anchors(&self.scope, Include::InfraTopology);
+        let environment = names(&self.scope, "environment")
+            .next()
+            .filter(|_| !flag(self.scope.get("include_unqualified_environment")))
+            .map(|name| short_name(name).to_lowercase());
+        (!roots.is_empty()).then_some(ClaimPaths {
+            roots,
+            steps: self.walk.steps as usize,
+            inward: self.walk.inward,
+            outward: self.walk.outward,
+            environment,
+        })
+    }
+
     /// Whether only the whole of a claim shows if it fits (RET-5).
     pub fn needs_every_claim(&self) -> bool {
         self.query.trim().is_empty()
@@ -264,7 +284,7 @@ impl Question {
         let mut anchors = anchors(&self.scope, family);
         if anchors.is_empty() && !asked.names_place() && takes_any_anchor(family) {
             let anchor = names(&self.scope, "anchor_entity_key").next();
-            anchors.extend(anchor.map(str::to_owned));
+            anchors.extend(anchor.map(short_entity_key));
         }
         if anchors.is_empty() && asked.is_empty() {
             return claims.into_iter().map(|claim| (claim, None)).collect();

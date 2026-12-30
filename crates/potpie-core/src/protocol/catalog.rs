@@ -16,13 +16,18 @@ const SCHEMA_FORMAT: u32 = 1;
 /// What an operation may touch, which decides what it locks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Safety {
+    /// Share read access to the pot.
     ContextRead,
+    /// Take exclusive access to change the pot.
     ContextMutation,
+    /// Take exclusive access to a resource.
     ResourceMutation,
+    /// Read the pot while holding exclusive access to a resource.
     ContextReadResourceWrite,
 }
 
 impl Safety {
+    /// Returns the schema spelling of the lock policy.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ContextRead => "shared_context_read",
@@ -36,18 +41,22 @@ impl Safety {
 /// The resource an operation locks besides its pot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockedResource {
+    /// Resource namespace for the lock key.
     pub kind: &'static str,
     /// The request field that identifies it.
     pub field: &'static str,
 }
 
+/// Admission and validation rules for one catalog entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationSpec {
+    /// Access needed to execute the operation.
     pub safety: Safety,
     /// Whether it runs only with a matching [`crate::protocol::DestructiveIntent`].
     pub destructive: bool,
     /// Whether it runs in one selected pot.
     pub context_required: bool,
+    /// Additional lock to acquire, if any.
     pub resource: Option<LockedResource>,
 }
 
@@ -66,19 +75,26 @@ macro_rules! operations {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[cfg_attr(kani, derive(kani::Arbitrary))]
         #[repr(u8)]
-        pub enum Operation { $($name),* }
+        pub enum Operation { $(
+            #[doc = concat!("`", $wire, "` accepts [`requests::", stringify!($request), "`] and returns [`results::", stringify!($result), "`].")]
+            $name
+        ),* }
 
         impl Operation {
+            /// Every operation in catalog order.
             pub const ALL: &'static [Self] = &[$(Self::$name),*];
 
+            /// Returns the operation name sent on the wire.
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$name => $wire),* }
             }
 
+            /// Looks up an exact wire name.
             pub fn from_name(name: &str) -> Option<Self> {
                 match name { $($wire => Some(Self::$name),)* _ => None }
             }
 
+            /// Returns admission rules for this operation.
             pub const fn spec(self) -> OperationSpec {
                 match self {$(
                     Self::$name => {
@@ -114,9 +130,13 @@ macro_rules! operations {
         // would cost an allocation and save no copy that matters.
         #[allow(clippy::large_enum_variant)]
         #[derive(Debug, Clone, PartialEq)]
-        pub enum Payload { $($name(requests::$request)),* }
+        pub enum Payload { $(
+            #[doc = concat!("Arguments for `", $wire, "`.")]
+            $name(requests::$request)
+        ),* }
 
         impl Payload {
+            /// Identifies the operation that accepts this request.
             pub const fn operation(&self) -> Operation {
                 match self { $(Self::$name(_) => Operation::$name),* }
             }
@@ -141,9 +161,13 @@ macro_rules! operations {
         /// The typed result of one operation.
         #[allow(clippy::large_enum_variant)]
         #[derive(Debug, Clone, PartialEq)]
-        pub enum OperationResult { $($name(results::$result)),* }
+        pub enum OperationResult { $(
+            #[doc = concat!("Successful reply to `", $wire, "`.")]
+            $name(results::$result)
+        ),* }
 
         impl OperationResult {
+            /// Identifies the operation that produced this result.
             pub const fn operation(&self) -> Operation {
                 match self { $(Self::$name(_) => Operation::$name),* }
             }
@@ -240,6 +264,7 @@ operations! {
 }
 
 impl Operation {
+    /// Returns whether the host handles this operation outside the engine.
     pub fn is_host(self) -> bool {
         self >= Self::HostGrantList
     }
@@ -253,24 +278,31 @@ pub struct OperationSet(u64);
 const _: () = assert!(Operation::ALL.len() <= 64);
 
 impl OperationSet {
+    /// No supported operations.
     pub const EMPTY: Self = Self(0);
+    /// Operations implemented by the engine.
     pub const ENGINE: Self = Self((1 << Operation::HostGrantList as u8) - 1);
+    /// Operations provided by the host.
     pub const HOST: Self = Self(((1 << Operation::ALL.len()) - 1) & !Self::ENGINE.0);
 
+    /// Includes one more operation in the returned set.
     #[must_use]
     pub const fn with(self, operation: Operation) -> Self {
         Self(self.0 | 1 << operation as u8)
     }
 
+    /// Combines two sets without duplicates.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
+    /// Tests membership in this set.
     pub const fn contains(self, operation: Operation) -> bool {
         self.0 & (1 << operation as u8) != 0
     }
 
+    /// Visits selected operations in catalog order.
     pub fn iter(self) -> impl Iterator<Item = Operation> {
         Operation::ALL
             .iter()
@@ -283,12 +315,16 @@ impl OperationSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Control {
+    /// Negotiate compatibility with one daemon boot.
     Handshake,
+    /// Read the daemon's current state.
     Status,
+    /// Request an orderly stop.
     Shutdown,
 }
 
 impl Control {
+    /// Returns the control name used on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Handshake => "daemon.handshake",
@@ -297,6 +333,7 @@ impl Control {
         }
     }
 
+    /// Looks up a control by wire name.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "daemon.handshake" => Some(Self::Handshake),
@@ -323,12 +360,14 @@ pub fn is_extension_name(name: &str) -> bool {
 /// What one host serves. Anything else is `operation_unknown`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Served {
+    /// Catalog operations accepted by this endpoint.
     pub operations: OperationSet,
     /// Extension names. The host that registers one owns its schema.
     pub extensions: Cow<'static, [Cow<'static, str>]>,
 }
 
 impl Served {
+    /// Advertises catalog operations without any extensions.
     pub const fn catalog(operations: OperationSet) -> Self {
         Self {
             operations,

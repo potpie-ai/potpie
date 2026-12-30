@@ -68,6 +68,7 @@ struct FileGraphData {
     references: Vec<(String, ReferenceRecord)>,
 }
 
+/// Builds a graph of files, symbols, and references for the checkout.
 pub fn extract_graph(repo_dir: &str) -> Result<GraphPayload, WorkspaceWalkError> {
     let file_graphs = create_code_indexes(repo_dir)?
         .into_par_iter()
@@ -202,6 +203,7 @@ pub fn extract_graph(repo_dir: &str) -> Result<GraphPayload, WorkspaceWalkError>
     })
 }
 
+/// Selects a parser by path and returns occurrences with zero-based rows and byte offsets.
 pub fn extract_tags(relative_path: &str, text: &str) -> Vec<TagPayload> {
     extract_path_tags(relative_path, text, false)
 }
