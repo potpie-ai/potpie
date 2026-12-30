@@ -179,6 +179,7 @@ pub struct SqliteResourceStore {
 }
 
 impl SqliteResourceStore {
+    /// Opens the resource store for a root, with a separate SQLite database per pot.
     pub fn open(root: impl Into<PathBuf>, options: LocalStoreOptions) -> Result<Self, StoreError> {
         let root = root.into();
         fs::create_dir_all(&root)

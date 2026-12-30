@@ -63,8 +63,10 @@ use tower::Service;
 use crate::daemon::follower::Following;
 use crate::daemon::ui::{build_ui_router, UiAuth, UiState};
 
+/// Startup settings for a single local daemon.
 #[derive(Clone)]
 pub struct DaemonConfig {
+    /// Directory containing the catalog, stores, and private connection files.
     pub home: PathBuf,
     /// When set, bind `POST /v1/operations` to this loopback TCP address instead of UDS.
     pub tcp_addr: Option<SocketAddr>,
@@ -72,12 +74,14 @@ pub struct DaemonConfig {
     pub ui_addr: SocketAddr,
     /// Optional built Vite SPA directory (`ui/dist`).
     pub ui_dist_dir: Option<PathBuf>,
+    /// How LMDB commits survive a crash.
     pub durability: DurabilityMode,
     /// The ledger stream to follow, if there is one.
     pub ledger: Option<Stream>,
 }
 
 impl DaemonConfig {
+    /// Selects strict durability and an ephemeral loopback UI port without starting a listener.
     pub fn for_home(home: impl Into<PathBuf>) -> Self {
         Self {
             home: home.into(),
@@ -92,12 +96,19 @@ impl DaemonConfig {
 
 /// Handle to a running daemon inside this process (used by `potpie-daemon` CLI and tests).
 pub struct RunningDaemon {
+    /// Unique ID of this boot, used to reject stale discovery records.
     pub instance_id: String,
+    /// Resolved home of the running instance.
     pub home: PathBuf,
+    /// Connection metadata published for local clients.
     pub discovery: DaemonDiscovery,
+    /// Bearer credential for this boot. Keep it out of logs.
     pub token: String,
+    /// Base URL of the local graph explorer.
     pub ui_url: String,
+    /// Actual bound address, including the assigned port.
     pub ui_addr: SocketAddr,
+    /// Signal shared by control requests and the process supervisor.
     pub shutdown_signal: Arc<ShutdownSignal>,
     engine: Engine,
     ops_stop: Option<oneshot::Sender<()>>,

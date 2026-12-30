@@ -4,6 +4,7 @@ use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use clap::Subcommand;
+use potpie_cli::runtime::telemetry::events;
 use serde_json::{json, Value};
 
 use super::{as_map, denied, now, pick, say, setting, signed_out, text, unread};
@@ -98,15 +99,46 @@ async fn login(context: &Context) -> Result<Value, ClientError> {
     }))
 }
 
-/// Runs the device flow. `second` is shorter in a test.
+/// Runs the device flow, and reports its stages as the Python release did.
+/// `second` is shorter in a test.
 pub(super) async fn sign_in(
     context: &Context,
     client: &str,
     second: Duration,
 ) -> Result<(), String> {
+    let started = Instant::now();
+    events::github("cli_onboarding_github_auth_started", json!({}));
+    let mut stage = "started";
+    let signed_in = run_device_flow(context, client, second, &mut stage).await;
+    let duration = events::elapsed_ms(started);
+    match &signed_in {
+        Ok(()) => events::github(
+            "cli_onboarding_github_auth_completed",
+            json!({ "duration_ms": duration }),
+        ),
+        Err(_) => events::github(
+            "cli_onboarding_github_auth_failed",
+            json!({
+                "duration_ms": duration,
+                "failure_stage": stage,
+                "failure_kind": "github_login_failed",
+            }),
+        ),
+    }
+    signed_in
+}
+
+async fn run_device_flow(
+    context: &Context,
+    client: &str,
+    second: Duration,
+    stage: &mut &'static str,
+) -> Result<(), String> {
     let site = &context.services.github;
     let request = context.http.post(format!("{site}/login/device/code"));
     let request = request.form(&[("client_id", client), ("scope", SCOPES)]);
+    *stage = "device_code";
+    let asked = Instant::now();
     let code = context.send(request).await?;
     let (Some(device), Some(typed)) = (
         text(&code.body, "device_code").filter(|_| code.is_ok()),
@@ -114,14 +146,27 @@ pub(super) async fn sign_in(
     ) else {
         return Err(said(&code));
     };
+    let duration = events::elapsed_ms(asked);
+    events::github(
+        "cli_onboarding_github_device_code_requested",
+        json!({ "duration_ms": duration }),
+    );
     // GitHub names its own page. Another one could ask for more than a code.
     let page = format!("{site}/login/device");
     say(format!("Type this code at {page}: {typed}"));
     if std::io::stdin().is_terminal() && !context.json {
         say("Press Enter to open the page now, or wait 10 seconds.");
+        let shown = Instant::now();
         wait_for_enter(TIME_TO_COPY).await;
-        crate::admin::open_browser(&page);
+        let opened = crate::admin::open_browser(&page);
+        events::github(
+            "cli_onboarding_github_browser_open_attempted",
+            json!({ "duration_ms": events::elapsed_ms(shown), "browser_opened": opened }),
+        );
     }
+    *stage = "token_poll";
+    events::github("cli_onboarding_github_token_poll_started", json!({}));
+    let polled = Instant::now();
     let lasts = code.body["expires_in"].as_u64().unwrap_or(900);
     let ends = Instant::now() + second * u32::try_from(lasts).unwrap_or(900);
     let mut pause = second * code.body["interval"].as_u64().unwrap_or(5).clamp(1, 60) as u32;
@@ -151,7 +196,21 @@ pub(super) async fn sign_in(
         }
     };
     let (token, grant) = granted;
+    let duration = events::elapsed_ms(polled);
+    events::github(
+        "cli_onboarding_github_token_poll_completed",
+        json!({ "duration_ms": duration }),
+    );
+    *stage = "account_verified";
+    let verified = Instant::now();
     let account = account(context, &token).await?;
+    let duration = events::elapsed_ms(verified);
+    events::github(
+        "cli_onboarding_github_account_verified",
+        json!({ "duration_ms": duration }),
+    );
+    *stage = "credentials_stored";
+    let stored = Instant::now();
     let scopes = text(&grant, "scope").unwrap_or_else(|| SCOPES.to_owned());
     let scopes: Vec<_> = scopes
         .split([',', ' '])
@@ -175,7 +234,13 @@ pub(super) async fn sign_in(
         accounts.set_provider("github", entry);
         Ok(())
     });
-    saved.map_err(|error| error.message)
+    saved.map_err(|error| error.message)?;
+    let duration = events::elapsed_ms(stored);
+    events::github(
+        "cli_onboarding_github_credentials_stored",
+        json!({ "duration_ms": duration }),
+    );
+    Ok(())
 }
 
 fn said(reply: &Reply) -> String {

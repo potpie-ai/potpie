@@ -23,11 +23,17 @@ use crate::{decode, encode, write_claim, IndexMoves, LmdbStore};
 /// again. Each list is in the order of its IDs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WholePot {
+    /// Graph version to preserve across migration.
     pub revision: Revision,
+    /// Entity rows with their original identities.
     pub entities: Vec<GraphEntity>,
+    /// Claim incarnations including closed history.
     pub claims: Vec<ClaimRow>,
+    /// Receipts for replaying earlier writes.
     pub receipts: Vec<MutationReceipt>,
+    /// Plan metadata paired with the prepared changes.
     pub plans: Vec<(PlanRecord, MutationBatch)>,
+    /// Review queue including completed items.
     pub inbox: Vec<InboxItem>,
     /// What the pot had in an older release that none of the lists above can
     /// hold, under `<kind>/<id>` (`UPG-14`).
@@ -35,6 +41,7 @@ pub struct WholePot {
 }
 
 impl WholePot {
+    /// Checks for the default revision and no records, including legacy values.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }

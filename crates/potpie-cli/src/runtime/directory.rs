@@ -75,8 +75,11 @@ impl From<LocalStateError> for BoundaryError {
 pub struct RepositoryLinks {
     /// The key of its default, such as `github.com/acme/api` or a folder.
     pub repository: Option<String>,
+    /// Default pot for the repository, if configured.
     pub default_pot_id: Option<String>,
+    /// Pots linked to this repository.
     pub candidates: Vec<PotSummary>,
+    /// Selection independent of the repository default.
     pub active_pot_id: Option<String>,
 }
 
@@ -256,6 +259,7 @@ impl LocalPotCatalog {
         })
     }
 
+    /// Changes a pot's display name without changing its ID.
     pub fn rename(&self, pot_ref: &str, new_name: &str) -> Result<PotSummary, BoundaryError> {
         let new_name = new_name.trim();
         if new_name.is_empty() {
@@ -360,6 +364,7 @@ fn sources(state: &PotsFile, pot_id: &str) -> Vec<SourceInfo> {
     sources.map(source_info).collect()
 }
 
+/// Builds the error for a registration absent from the selected pot.
 pub fn source_not_found(source_id: &str, pot_id: &str) -> BoundaryError {
     BoundaryError::domain(
         "source_not_found",

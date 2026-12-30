@@ -14,40 +14,67 @@ use crate::claims::{
 };
 use crate::ontology::{EvidenceStrength, TruthClass};
 
+/// Version tag accepted by the snapshot reader.
 pub const SNAPSHOT_FORMAT_VERSION: &str = "2";
+/// Internal property names that imports cannot supply.
 pub const RESERVED_SNAPSHOT_PROPERTIES: [&str; 2] = [
     "__potpie_snapshot_properties_v2",
     "__potpie_snapshot_claim_fields_v2",
 ];
 
+/// Reason a graph export cannot be decoded or merged.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SnapshotError {
+    /// The root must be a JSON object.
     #[error("snapshot payload must be a non-empty JSON object")]
     NotAnObject,
+    /// The supplied format tag is unsupported.
     #[error("unsupported snapshot format_version: {0:?}")]
     UnsupportedFormatVersion(String),
+    /// A value fails validation at the reported location.
     #[error("missing or invalid field: {0}")]
     InvalidField(String),
+    /// The object contains unexpected keys.
     #[error("unknown fields at {path}: {fields:?}")]
-    UnknownFields { path: String, fields: Vec<String> },
+    UnknownFields {
+        /// Location of the object.
+        path: String,
+        /// Names outside the schema.
+        fields: Vec<String>,
+    },
+    /// The input supplies a store-owned attribute.
     #[error("reserved snapshot property key used at {path}: {key:?}")]
-    ReservedProperty { path: String, key: String },
+    ReservedProperty {
+        /// Location of the property map.
+        path: String,
+        /// Forbidden property name.
+        key: String,
+    },
+    /// Two rows have the same entity identity.
     #[error("duplicate entity identity: {0}")]
     DuplicateEntity(String),
+    /// Two rows have the same claim identity.
     #[error("duplicate claim identity: {0}")]
     DuplicateClaim(String),
+    /// Referenced endpoints are absent.
     #[error("snapshot claims reference missing entities: {0:?}")]
     MissingEntities(Vec<String>),
+    /// The incoming row disagrees with a stored row.
     #[error("snapshot incarnation conflicts with target: {0}")]
     MergeConflict(String),
+    /// The merged validity intervals would conflict.
     #[error("snapshot merge violates temporal history: {0}")]
     HistoryConflict(String),
 }
 
+/// Portable entity representation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotEntity {
+    /// Canonical entity identity.
     pub key: String,
+    /// Ontology labels on the entity.
     pub labels: Vec<String>,
+    /// Attributes included in the export.
     pub properties: BTreeMap<String, serde_json::Value>,
 }
 
@@ -61,36 +88,63 @@ impl SnapshotEntity {
     }
 }
 
+/// Portable assertion with provenance and validity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotClaim {
+    /// Incarnation identity, when available.
     pub record_id: Option<String>,
+    /// Logical identity across incarnations.
     pub claim_key: String,
+    /// Relation or property asserted.
     pub predicate: String,
+    /// Key of the entity being described.
     pub subject_key: String,
+    /// Required, nonempty key of the target entity.
     pub object_key: String,
+    /// System that supplied the assertion.
     pub source_system: Option<String>,
+    /// Reference within the originating system.
     pub source_ref: Option<String>,
+    /// Text of the assertion.
     pub fact: Option<String>,
+    /// Partition that owns the assertion.
     pub subgraph: Option<String>,
+    /// How the assertion became known.
     pub truth: Option<String>,
+    /// Supporting explanation.
     pub description: Option<String>,
+    /// Deployment context.
     pub environment: Option<String>,
+    /// Write that produced the assertion.
     pub mutation_id: Option<String>,
+    /// Graph rules in force at write time.
     pub graph_contract_version: Option<String>,
+    /// Ontology in force at write time.
     pub ontology_version: Option<String>,
+    /// Start of the validity interval.
     pub valid_at: Option<String>,
+    /// Time of invalidation.
     pub invalid_at: Option<String>,
+    /// Time of observation.
     pub observed_at: Option<String>,
+    /// Scheduled end of validity.
     pub valid_until: Option<String>,
+    /// Certainty of the assertion.
     pub confidence: Option<f64>,
+    /// Strength of supporting material.
     pub evidence_strength: String,
+    /// Locations that support the assertion.
     pub source_refs: Vec<String>,
+    /// Structured supporting observations.
     pub evidence: Vec<serde_json::Value>,
+    /// Vector for the assertion text.
     pub fact_embedding: Option<Vec<f32>>,
+    /// Other exported attributes.
     pub properties: BTreeMap<String, serde_json::Value>,
 }
 
 impl SnapshotClaim {
+    /// Resolves the record ID and rejects conflicting copies.
     pub fn record_identity(&self) -> Result<Option<String>, SnapshotError> {
         let prop_rid =
             extract_opt_nonempty_string(self.properties.get("record_id"), "properties.record_id")?;
@@ -106,6 +160,7 @@ impl SnapshotClaim {
         Ok(self.record_id.clone().or(prop_rid).or(prop_uuid))
     }
 
+    /// Uses the record ID or falls back to a legacy claim key.
     pub fn snapshot_identity(&self) -> Result<String, SnapshotError> {
         if self.claim_key.is_empty() {
             return Err(SnapshotError::InvalidField("claim.claim_key".into()));
@@ -116,6 +171,7 @@ impl SnapshotClaim {
         })
     }
 
+    /// Parses times and constructs a row for the destination pot.
     pub fn to_claim_row(&self, pot_id: &str) -> Result<ClaimRow, SnapshotError> {
         let valid_at = match &self.valid_at {
             Some(ts) => Some(
@@ -182,11 +238,16 @@ impl SnapshotClaim {
     }
 }
 
+/// Portable graph data in the version 2 format.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotV2 {
+    /// Schema tag for this export.
     pub format_version: String,
+    /// Originating pot.
     pub pot_id: String,
+    /// Entities referenced by the graph.
     pub entities: Vec<SnapshotEntity>,
+    /// Assertions including their history.
     pub claims: Vec<SnapshotClaim>,
 }
 

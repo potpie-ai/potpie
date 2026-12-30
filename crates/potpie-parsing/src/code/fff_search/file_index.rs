@@ -1,6 +1,7 @@
 use super::{FileIndex, FileSearchResult};
 use std::collections::HashMap;
 
+/// Normalizes path separators and drops empty entries without reading files.
 pub fn build_file_index(paths: Vec<String>) -> FileIndex {
     let entries = paths
         .into_iter()
@@ -10,6 +11,7 @@ pub fn build_file_index(paths: Vec<String>) -> FileIndex {
     FileIndex { entries }
 }
 
+/// Returns up to `limit` ranked path matches for a nonblank query.
 pub fn search_files(index: &FileIndex, query: &str, limit: usize) -> Vec<FileSearchResult> {
     let query = query.trim().to_lowercase();
     if query.is_empty() || limit == 0 {

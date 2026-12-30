@@ -31,22 +31,39 @@ const TOKEN_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
+/// Failure to access a repository, resolve a ref, or decode a tree.
 #[derive(Debug)]
 pub enum GitError {
+    /// Git could not open or clone the repository.
     RepositoryNotFound,
+    /// The ref is invalid or unavailable.
     RefNotFound,
-    MalformedTreeEntry { line: String, reason: String },
+    /// A tree record could not be decoded.
+    MalformedTreeEntry {
+        /// Offending Git output.
+        line: String,
+        /// Explanation of the parse failure.
+        reason: String,
+    },
 }
 
+/// One path returned by a Git tree listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "python", pyo3::pyclass(get_all))]
 pub struct FileEntry {
+    /// Path relative to the repository root.
     pub path: String,
+    /// Final path component.
     pub name: String,
+    /// Directory containing the entry.
     pub dir: String,
+    /// File name suffix.
     pub ext: String,
+    /// Nesting within the tree.
     pub depth: u16,
+    /// Normalized entry type: `file`, `directory`, or `submodule`.
     pub kind: String,
+    /// Object ID from the tree.
     pub sha: String,
 }
 
@@ -310,6 +327,12 @@ fn parse_ls_tree_line(line: &str) -> Result<FileEntry, GitError> {
     parse_ls_tree_record(line.as_bytes())
 }
 
+/// Clones a bare repository or fetches the requested ref from a matching origin.
+/// Use a disposable destination. A different origin can cause its removal.
+///
+/// On reuse, Git can update `FETCH_HEAD` without moving the local branch.
+/// Calling [`list_files`] with the branch name can then return an older tree.
+/// Use a fresh destination when you need the current branch tip.
 pub fn bare_clone(
     repo_url: &str,
     dest_path: &str,
@@ -422,6 +445,7 @@ pub fn bare_clone(
     result
 }
 
+/// Lists entries at a validated ref in a bare repository.
 pub fn list_files(bare_repo_path: &str, git_ref: &str) -> Result<Vec<FileEntry>, GitError> {
     let repo_path = Path::new(bare_repo_path);
     if !is_bare_repo(repo_path) {

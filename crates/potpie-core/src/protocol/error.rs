@@ -51,12 +51,18 @@ impl ErrorCategory {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundaryError {
+    /// Stable identifier for programmatic handling.
     pub code: String,
+    /// Explanation suitable for display.
     pub message: String,
+    /// Structured diagnostic values.
     pub details: JsonMap,
+    /// Suggested recovery step.
     #[serde(deserialize_with = "present")]
     pub recommended_next_action: Option<String>,
+    /// Whether and how to repeat the operation.
     pub retry_posture: RetryPosture,
+    /// Failure class used for transport status.
     pub category: ErrorCategory,
 }
 
@@ -70,6 +76,7 @@ where
 }
 
 impl BoundaryError {
+    /// Builds an error with a category, code, and explanation.
     pub fn new(
         category: ErrorCategory,
         code: impl Into<String>,
@@ -85,30 +92,36 @@ impl BoundaryError {
         }
     }
 
+    /// Reports an invalid wire exchange.
     pub fn protocol(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(ErrorCategory::Protocol, code, message)
     }
 
+    /// Reports a failure of an application rule.
     pub fn domain(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(ErrorCategory::Domain, code, message)
     }
 
+    /// Reports failure to resolve the requested target.
     pub fn selection(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(ErrorCategory::Selection, code, message)
     }
 
+    /// Adds one diagnostic value by name.
     #[must_use]
     pub fn detail(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.details.insert(key.to_owned(), value.into());
         self
     }
 
+    /// Supplies a suggested recovery step.
     #[must_use]
     pub fn next_action(mut self, action: impl Into<String>) -> Self {
         self.recommended_next_action = Some(action.into());
         self
     }
 
+    /// Sets the guidance for repeating this call.
     #[must_use]
     pub fn retry(mut self, posture: RetryPosture) -> Self {
         self.retry_posture = posture;

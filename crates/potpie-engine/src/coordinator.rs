@@ -19,16 +19,23 @@ use std::sync::Arc;
 use potpie_core::protocol::{LifecycleState, Operation, Safety};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
+/// Lock namespace and identity shared by conflicting operations.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConflictKey {
+    /// Graph state of a pot.
     Context(String),
+    /// Resource state identified by the supplied key.
     Resource(String),
+    /// Daemon-wide coordination key.
     Daemon(String),
 }
 
+/// Access required for one conflict key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {
+    /// Share access with other readers.
     Read,
+    /// Exclude readers and other writers.
     Write,
 }
 
@@ -36,10 +43,13 @@ fn state_from_u8(value: u8) -> LifecycleState {
     LifecycleState::ALL[usize::from(value)]
 }
 
+/// Reason an operation did not receive a permit.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum CoordinatorError {
+    /// Shutdown has stopped admission of new work.
     #[error("daemon is draining and cannot accept new operations")]
     Draining,
+    /// The coordinator cannot serve calls in the reported state.
     #[error("daemon is not ready (state: {0:?})")]
     NotReady(LifecycleState),
 }
@@ -77,6 +87,7 @@ pub struct OperationCoordinator {
 }
 
 impl OperationCoordinator {
+    /// Starts a coordinator in the supplied lifecycle state.
     pub fn new(initial_state: LifecycleState) -> Self {
         Self {
             locks: Mutex::new(BTreeMap::new()),
@@ -86,15 +97,18 @@ impl OperationCoordinator {
         }
     }
 
+    /// Reads the current admission state.
     pub fn lifecycle_state(&self) -> LifecycleState {
         state_from_u8(self.state.load(Ordering::Acquire))
     }
 
+    /// Opens admission after startup finishes.
     pub fn set_ready(&self) {
         self.state
             .store(LifecycleState::Ready as u8, Ordering::Release);
     }
 
+    /// Counts operations currently holding admission.
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }

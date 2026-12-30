@@ -38,7 +38,9 @@ use potpie_engine::ScopedPot;
 use potpie_store::PotId;
 use serde::Deserialize;
 
+/// Lifetime of an unused browser sign-in code.
 pub const HANDOFF_TTL: Duration = Duration::from_secs(120);
+/// Lifetime of a browser session.
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
 const DENIED_MSG: &str = "unauthorized: the graph explorer needs a session -- run 'potpie ui' to open it again, or send the daemon token as a bearer token";
@@ -57,6 +59,7 @@ struct UiAuthTables {
 }
 
 impl UiAuth {
+    /// Creates an empty session registry for this daemon credential.
     pub fn new(daemon_token: &str) -> Self {
         let suffix = &uuid::Uuid::new_v4().simple().to_string()[..16];
         Self {
@@ -66,10 +69,12 @@ impl UiAuth {
         }
     }
 
+    /// Returns the cookie name clients must send back.
     pub fn cookie_name(&self) -> &str {
         &self.cookie_name
     }
 
+    /// Checks the request's bearer credential against this boot.
     pub fn has_bearer(&self, headers: &HeaderMap) -> bool {
         let Some(val) = headers
             .get(header::AUTHORIZATION)
@@ -80,6 +85,7 @@ impl UiAuth {
         constant_time_eq(val.as_bytes(), self.expected_bearer.as_bytes())
     }
 
+    /// Checks for a live browser session in the cookie header.
     pub fn has_session(&self, headers: &HeaderMap) -> bool {
         let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
             return false;
@@ -115,6 +121,7 @@ impl UiAuth {
         matched
     }
 
+    /// Issues a single-use code and its lifetime in seconds.
     pub fn mint_code(&self) -> (String, u64) {
         let code = format!(
             "{}{}",
@@ -129,6 +136,7 @@ impl UiAuth {
         (code, HANDOFF_TTL.as_secs())
     }
 
+    /// Consumes a live code and returns the new session token.
     pub fn redeem_code(&self, code: &str) -> Option<String> {
         let now = Instant::now();
         let mut guard = self.inner.lock().ok()?;
@@ -147,6 +155,7 @@ impl UiAuth {
         Some(session)
     }
 
+    /// Builds the `Set-Cookie` value for a redeemed session.
     pub fn session_cookie_header(&self, session: &str) -> String {
         format!(
             "{}={session}; Max-Age={}; HttpOnly; SameSite=Strict; Path=/ui",
@@ -254,11 +263,16 @@ fn parse_authority_port(scheme: &str, authority: &str) -> Option<u16> {
     }
 }
 
+/// Dependencies shared by explorer routes.
 #[derive(Clone)]
 pub struct UiState {
+    /// Operation handler used for graph reads.
     pub endpoint: Arc<OperationEndpoint>,
+    /// Handoff codes and browser sessions for this boot.
     pub auth: Arc<UiAuth>,
+    /// Local port used to validate the request origin.
     pub bound_port: u16,
+    /// Built explorer pages, if installed.
     pub dist_dir: Option<PathBuf>,
 }
 
@@ -270,6 +284,7 @@ impl UiState {
     }
 }
 
+/// Builds the explorer routes without opening a listener.
 pub fn build_ui_router(state: UiState) -> Router {
     let api_router = Router::new()
         .route("/handoff", post(ui_handoff))
@@ -842,7 +857,11 @@ async fn ui_rollback_preview(
     }
 }
 
-async fn ui_telemetry_session() -> Json<serde_json::Value> {
+/// The explorer finished its first load in a browser. `potpie ui` alone does
+/// not count, because it only checks that the page answers.
+async fn ui_telemetry_session(body: axum::body::Bytes) -> Json<serde_json::Value> {
+    let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    crate::runtime::telemetry::events::explorer_session(sent["had_graph"].as_bool());
     Json(serde_json::json!({ "ok": true }))
 }
 
