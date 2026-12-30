@@ -2171,7 +2171,9 @@ mod tests {
 
         let old_bm25: Vec<(i64, f64)>;
         {
-            let conn = Connection::open(&db_path).unwrap();
+            let source = tempfile::tempdir().unwrap();
+            let source_path = source.path().join("documents.sqlite");
+            let conn = Connection::open(&source_path).unwrap();
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")
                 .unwrap();
             conn.execute_batch(SCHEMA_V4).unwrap();
@@ -2236,12 +2238,18 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-            // Keep WAL active with an uncheckpointed write by opening a reader first?
-            // Even without one, flush a second doc row in WAL mode via NO checkpoint.
-            conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            // The last write is only in the WAL. Closing the connection would move
+            // it to the main file, so the files are copied before that.
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
                 .unwrap();
+            fs::copy(&source_path, &db_path).unwrap();
             conn.execute("UPDATE documents SET changed = 15 WHERE slug = 'guide'", [])
                 .unwrap();
+            assert_eq!(fs::read(&source_path).unwrap(), fs::read(&db_path).unwrap());
+            let (from, to) = [&source_path, &db_path]
+                .map(|path| sidecar_path(path, "-wal"))
+                .into();
+            assert!(fs::copy(from, to).unwrap() > 0);
         }
 
         // Convert once: no stale WAL/SHM sidecars remain after the swap.
