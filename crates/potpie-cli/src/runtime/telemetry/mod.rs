@@ -381,7 +381,8 @@ pub async fn send() {
             post_events(posthog, events.collect()).await;
         }
         // The user can refuse while the events were on their way.
-        if let Some(sentry) = Settings::load().sentry {
+        let sentry = Settings::load().sentry.filter(|_| !metrics.is_empty());
+        if let Some(sentry) = sentry {
             let environment = settings.environment.clone();
             let sent = tokio::task::spawn_blocking(move || {
                 crash::start(&sentry, &environment, None);

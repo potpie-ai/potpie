@@ -25,8 +25,9 @@ pub const SENDER_VARIABLE: &str = "POTPIE_TELEMETRY_FLUSHER";
 pub const SENDER_ARGUMENT: &str = "__send-telemetry";
 /// The longest a command waits for the queue's lock before it drops a record.
 const LOCK_WAIT: Duration = Duration::from_millis(50);
-/// Set once a wait for the lock ran out. Later attempts in this process only
-/// try once, so a command waits for a held lock at most once.
+/// Set while the last wait for a lock ran out. Attempts then only try once,
+/// so a command waits for a held lock at most once, and the daemon waits
+/// again once it gets a lock.
 static LOCK_STUCK: AtomicBool = AtomicBool::new(false);
 
 fn folder() -> PathBuf {
@@ -103,7 +104,10 @@ pub(super) fn acquire(attempt: impl Fn() -> Result<(), TryLockError>) -> bool {
     let deadline = Instant::now() + wait;
     loop {
         match attempt() {
-            Ok(()) => return true,
+            Ok(()) => {
+                LOCK_STUCK.store(false, Ordering::Relaxed);
+                return true;
+            }
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(1));
             }

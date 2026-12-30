@@ -127,8 +127,9 @@ impl sentry::TransportFactory for Ring {
     }
 }
 
-/// Reports a failure that no code expects, under its error code, and waits
-/// at most a second for it to leave.
+/// Reports a failure that no code expects, under its error code. Only the
+/// daemon reports these, and it outlives the request, so Sentry's own thread
+/// sends the report without holding up the answer.
 pub fn report(code: &str) {
     let event = Event {
         level: Level::Error,
@@ -143,7 +144,6 @@ pub fn report(code: &str) {
         |scope| scope.set_tag("error.code", code),
         || sentry::capture_event(event),
     );
-    flush(CRASH_WAIT);
 }
 
 /// Waits at most `wait` for the reports and metrics of this process to leave.
