@@ -283,8 +283,8 @@ pub(super) fn find_reader(named: Option<&Path>, module: &str) -> Result<PathBuf,
                 r"old\Scripts\python.exe",
             ),
             false => (
-                "uv venv old && echo 'falkordblite<1' > old.txt && \
-                 uv pip install --python old -c old.txt potpie==2.1.0",
+                "uv venv old && echo 'falkordblite<1' > old/constraints.txt && \
+                 uv pip install --python old -c old/constraints.txt potpie==2.1.0",
                 "old/bin/python",
             ),
         };
