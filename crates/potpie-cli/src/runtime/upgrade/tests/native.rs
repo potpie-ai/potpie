@@ -1,5 +1,5 @@
-//! `tests/homes/2.2.0` is a home in format 4. The last writes to its documents
-//! are only in the WAL, because the daemon leaves them there.
+//! `tests/homes/2.2.0` is a home in format 4. The daemon left a WAL with the
+//! documents, and all that is in it is in the database too.
 
 use potpie_core::document::Revision;
 use potpie_store::{Documents, Embedder, ResourceIndex};
