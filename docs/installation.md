@@ -19,8 +19,6 @@ Potpie runs on these systems, on x64 and ARM64. It needs no Python and no databa
 cargo install potpie --locked
 ```
 
-This installs `potpie` and `potpie-daemon` from crates.io. You need Rust 1.92 or newer and a C compiler. `potpie ui` shows a placeholder page in this build. For the graph explorer, build from source.
-
 ## Build from source
 
 Install Git, stable Rust, a C/C++ toolchain, Make, Node.js 22 or later, and npm. Run these commands in a POSIX shell:
