@@ -58,6 +58,7 @@ from .mutation_state import (
     _rejected_operation_summaries,
     _status_for_proposal,
     _subgraph_versions,
+    _shown_to_writer,
     _version_conflict,
     _writer_of,
 )
@@ -132,7 +133,7 @@ def propose_mutation(
                 payload_with_pot
             ):
                 return _proposal_from_record(
-                    matching,
+                    _shown_to_writer(self, matching),
                     ok=matching.status
                     not in {"invalid", "conflict", "error", "expired", "abandoned"},
                     recommended_next_action=(
@@ -256,10 +257,11 @@ def propose_mutation(
             )
             # Judged by the writer's own allow list: a write sees everything,
             # so what it may end is checked apart from what it reads.
+            writer = self.allowed_sources(pot_id) if self.allowed_sources else None
             guard_writes(
                 semantic_plan.batch,
                 pot_id=pot_id,
-                allowed=self.allowed_sources(pot_id) if self.allowed_sources else None,
+                allowed=writer,
                 query=self.backend.claim_query,
             )
             record_sources(
@@ -269,6 +271,7 @@ def propose_mutation(
                 source_id=self.source_id,
                 query=self.backend.claim_query,
                 author=self.note_author,
+                own_notes=writer is not None and writer.viewer is not None,
             )
         except (
             ClaimLifecycleConflict,
@@ -424,7 +427,7 @@ def _save_proposal(
     if not inserted and _hidden_from_writer(self, stored):
         return retry()
     return _proposal_from_record(
-        stored,
+        stored if inserted else _shown_to_writer(self, stored),
         ok=stored.status
         in {
             GraphMutationPlanStatus.validated.value,
@@ -449,7 +452,14 @@ def _persist_preparation(
     # so it is hidden with the source it came from.
     source_id, repository, author = _writer_of(self, record.pot_id)
     record = replace(
-        record, source_id=source_id, source_repository=repository, note_author=author
+        record,
+        source_id=source_id,
+        source_repository=repository,
+        note_author=author,
+        note_complete=author is not None
+        and self.note_author is not None
+        and (note := self.note_author(record.pot_id)) is not None
+        and note.complete,
     )
     if not key:
         self.plan_store.save(record)

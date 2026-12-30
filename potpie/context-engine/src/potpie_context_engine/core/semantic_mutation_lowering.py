@@ -735,16 +735,16 @@ def _ensure_entity(
     if resolved.description:
         # The agent-authored retrieval card on the entity.
         props["description"] = resolved.description
-    # Derive a compact summary only from authored material — never from the
-    # entity key. A bare re-reference (key + type only) must not carry a
-    # key-derived summary downstream, where it would overwrite an authored
-    # summary already stored on the node. Writers fill key-derived fallbacks
-    # for genuinely-new nodes without clobbering existing values.
+    # Derive a compact summary only from authored text — never from the entity
+    # key. A bare re-reference (key + type only) must not carry a key-derived
+    # summary downstream, where it would overwrite an authored summary already
+    # stored on the node. Writers fill key-derived fallbacks for genuinely-new
+    # nodes without clobbering existing values, and a summary from a name given
+    # alone, which here would pass for one its writer gave.
     summary = compact_entity_summary(
         props.get("summary"),
         props.get("description"),
         props.get("title"),
-        props.get("name"),
     )
     if summary:
         props["summary"] = summary
