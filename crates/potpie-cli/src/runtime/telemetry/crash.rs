@@ -285,10 +285,12 @@ mod tests {
             filename: Some("/home/alice/secret-project/src/main.rs".to_owned()),
             abs_path: Some("/home/alice/secret-project/src/main.rs".to_owned()),
             function: Some("potpie::run".to_owned()),
-            context_line: Some("let token = \"abc\";".to_owned()),
+            context_line: Some("let token = \"hunter-two\";".to_owned()),
             pre_context: vec!["before".to_owned()],
             post_context: vec!["after".to_owned()],
-            vars: [("token".to_owned(), "abc".into())].into_iter().collect(),
+            vars: [("token".to_owned(), "hunter-two".into())]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         let mut event = Event {
@@ -321,7 +323,7 @@ mod tests {
         let event = scrub_event(event).unwrap();
         let sent = serde_json::to_string(&event).unwrap();
         assert!(!sent.contains("alice"), "{sent}");
-        assert!(!sent.contains("abc"), "{sent}");
+        assert!(!sent.contains("hunter-two"), "{sent}");
         assert!(
             !sent.contains("before") && !sent.contains("after"),
             "{sent}"
