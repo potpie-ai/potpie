@@ -547,7 +547,8 @@ pub struct Report {
     /// paths separately, including any Ladybug `.wal` file or FalkorDB Lite
     /// `appendonlydir` directory.
     pub backup: Option<PathBuf>,
-    /// Old files with a write during the upgrade, which it converted again (`UPG-5`).
+    /// Old files with a write during the upgrade, which then converted the old
+    /// stores again (`UPG-5`). It does not read each of these files.
     pub late_writes: Vec<String>,
     /// What is only in the backup (`UPG-17`).
     pub only_in_backup: Vec<String>,
@@ -580,7 +581,12 @@ impl Report {
         }
         if !self.late_writes.is_empty() {
             let late = self.late_writes.join(", ");
-            text += &format!(". A write during the upgrade was converted too: {late}");
+            // It does not say that these are converted. The upgrade does not
+            // read each of them (`UPG-17`).
+            text += &format!(
+                ". Because of a write to these files meanwhile, the upgrade converted the old \
+                 stores again: {late}"
+            );
         }
         for note in &self.notes {
             text += &format!(". {note}");

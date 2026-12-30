@@ -362,6 +362,10 @@ fn a_late_write_that_the_new_stores_cannot_have_keeps_the_backup() {
         assert_eq!(report.late_writes, [name]);
         assert_eq!(report.only_in_backup.len(), 1, "{name}");
         assert!(report.only_in_backup[0].contains(name), "{name}");
+        // The old stores were converted again, but not this file.
+        let said = report.summary();
+        let again = format!("the upgrade converted the old stores again: {name}");
+        assert!(said.contains(&again), "{said}");
         assert_eq!(fs::read(report.backup.unwrap().join(name)).unwrap(), before);
         assert!(kept_backup(home).unwrap().contains(name));
     }
