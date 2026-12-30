@@ -16,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::convert::{Document, Records};
-use super::{io, read_json, UpgradeError};
+use super::{io, read_json, UpgradeError, OLD};
 use crate::runtime::config::ConfigStore;
 
 const READER: &str = include_str!("read_old_graph.py");
@@ -57,8 +57,7 @@ impl Graph {
         };
         let backend = backend.map_or(default.to_owned(), |name| name.to_ascii_lowercase());
         let folder = home.join("context_graph");
-        let name = first(&["CONTEXT_ENGINE_FALKORDB_GRAPH_NAME", "FALKORDB_GRAPH_NAME"]);
-        let name = name.unwrap_or_else(|| "context_graph".to_owned());
+        let name = graph_name(env);
         let lite = |name| Self::FalkorLite {
             file: first(&["CONTEXT_ENGINE_FALKORDB_LITE_PATH", "FALKORDB_LITE_PATH"])
                 .map_or(folder.join("falkordb.db"), PathBuf::from),
@@ -97,6 +96,41 @@ impl Graph {
         })
     }
 
+    /// The graph in a file with one of the usual names.
+    pub fn at(file: &Path, env: Env<'_>) -> Option<Self> {
+        match file.file_name()?.to_str()? {
+            "falkordb.db" => Some(Self::FalkorLite {
+                file: file.to_owned(),
+                name: graph_name(env),
+            }),
+            "ladybug.db" => Some(Self::Ladybug(file.to_owned())),
+            "graph.json" => Some(Self::Embedded(file.to_owned())),
+            _ => None,
+        }
+    }
+
+    /// This graph as the old stores in `source` have it: `home`, or its backup
+    /// once they moved there (`UPG-5`). A variable names the place in the home,
+    /// and can spell the home in another way, such as through a link.
+    pub fn moved(mut self, home: &Path, source: &Path) -> Self {
+        let (Self::Embedded(file) | Self::FalkorLite { file, .. } | Self::Ladybug(file)) =
+            &mut self
+        else {
+            return self;
+        };
+        let is_home = |folder: &&Path| fs::canonicalize(folder).is_ok_and(|one| one == home);
+        let inside = file.ancestors().find(is_home);
+        let inside = inside.and_then(|folder| file.strip_prefix(folder).ok());
+        if let Some(inside) = inside.map(Path::to_owned) {
+            // Another file of the home does not move.
+            *file = match OLD.iter().any(|(name, ..)| inside.starts_with(name)) {
+                true => source.join(inside),
+                false => home.join(inside),
+            };
+        }
+        self
+    }
+
     /// The files of the graph. Not each of them has to exist.
     pub fn files(&self) -> Vec<PathBuf> {
         match self {
@@ -120,7 +154,11 @@ impl Graph {
         }
         let (kind, module, mut arguments) = match self {
             Self::Nothing => return Ok(Document::default()),
-            Self::Embedded(file) => return Ok(read_json(file)?.unwrap_or_default()),
+            Self::Embedded(file) => {
+                let mut document: Document = read_json(file)?.unwrap_or_default();
+                note_rounded(file, "graph.json", &mut document.partial)?;
+                return Ok(document);
+            }
             Self::FalkorLite { file, name } => {
                 let copy = self.copy(file, scratch)?;
                 let module = "redislite.falkordb_client";
@@ -169,12 +207,14 @@ impl Graph {
             return Err(UpgradeError::new("old_graph_unreadable", message)
                 .next("name the Python environment of the release that wrote it with --reader"));
         }
-        read_json(&output)?.ok_or_else(|| {
+        let mut document: Document = read_json(&output)?.ok_or_else(|| {
             UpgradeError::new(
                 "old_graph_unreadable",
                 "the reader wrote no document".to_owned(),
             )
-        })
+        })?;
+        note_rounded(&output, "the graph", &mut document.partial)?;
+        Ok(document)
     }
 
     fn copy(&self, file: &Path, scratch: &Path) -> Result<PathBuf, UpgradeError> {
@@ -184,6 +224,14 @@ impl Graph {
         }
         Ok(scratch.join(name(file)))
     }
+}
+
+fn graph_name(env: Env<'_>) -> String {
+    let names = ["CONTEXT_ENGINE_FALKORDB_GRAPH_NAME", "FALKORDB_GRAPH_NAME"];
+    let name = names.iter().find_map(|name| env(name));
+    let name = name.map(|name| name.trim().to_owned());
+    name.filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "context_graph".to_owned())
 }
 
 pub fn beside(path: &Path, suffix: &str) -> PathBuf {
@@ -225,9 +273,11 @@ pub fn hash(
         for one in fs::read_dir(path).map_err(|error| io(path, error))? {
             let one = one.map_err(|error| io(path, error))?;
             let inner = one.file_name().to_string_lossy().into_owned();
+            let path = one.path();
             // Lock files say nothing, and an old release makes them on a read.
-            if inner != ".locks" && !inner.ends_with(".lock") && !inner.ends_with(".sock") {
-                hash(&one.path(), &format!("{name}/{inner}"), hashes)?;
+            let is_lock = inner.ends_with(".lock") || inner.ends_with(".sock");
+            if !is_lock || path.is_dir() {
+                hash(&path, &format!("{name}/{inner}"), hashes)?;
             }
         }
     } else if path.is_file() {
@@ -242,6 +292,14 @@ pub fn hash(
             sum.update(&buffer[..read]);
         }
         hashes.insert(name.to_owned(), format!("{:x}", sum.finalize()));
+    } else if fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink()) {
+        // Its data can be on a disk that is not there now.
+        let message = format!(
+            "{} is a link to something that is not there",
+            path.display()
+        );
+        return Err(UpgradeError::new("old_home_unreadable", message)
+            .next("make its target available, or delete the link, and try again"));
     }
     Ok(())
 }
@@ -346,19 +404,31 @@ fn script_python(script: &Path) -> Option<PathBuf> {
 }
 
 /// The plans and the inbox. `scratch` gets a copy of the plan database.
-pub fn records(home: &Path, graph: Document, scratch: &Path) -> Result<Records, UpgradeError> {
+pub fn records(home: &Path, mut graph: Document, scratch: &Path) -> Result<Records, UpgradeError> {
+    let mut partial = std::mem::take(&mut graph.partial);
+    for name in ["graph_plans.json", "graph_inbox.json"] {
+        note_rounded(&home.join(name), name, &mut partial)?;
+    }
     let mut plans = BTreeMap::new();
+    let mut add = |plan: Value, is_rounded: bool| {
+        let id = key(&plan, "plan_id");
+        let name = id.1.clone();
+        let old = plans.insert(id.clone(), plan);
+        if old.is_some_and(|old| plans[&id] != old) {
+            partial.push(format!("two versions of the plan {name}"));
+        }
+        if is_rounded {
+            partial.push(rounded(&format!("the plan {name}")));
+        }
+    };
     let nested: Option<Value> = read_json(&home.join("graph_plans.json"))?;
     collect(nested.as_ref(), "plan_id", &mut |plan| {
-        plans.insert(key(plan, "plan_id"), plan.clone());
+        add(plan.clone(), false)
     });
     let database = home.join("graph_plans.sqlite");
     if database.exists() {
         // A database that was not closed is repaired when it is opened.
-        for suffix in ["", "-wal", "-journal"] {
-            let from = beside(&database, suffix);
-            copy(&from, &scratch.join(from.file_name().unwrap_or_default()))?;
-        }
+        copy_database(home, "graph_plans.sqlite", scratch)?;
         let read = || -> rusqlite::Result<Vec<String>> {
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let opened = Connection::open_with_flags(scratch.join("graph_plans.sqlite"), flags)?;
@@ -373,7 +443,7 @@ pub fn records(home: &Path, graph: Document, scratch: &Path) -> Result<Records, 
         for text in read().map_err(|error| unreadable(error.to_string()))? {
             let plan: Value =
                 serde_json::from_str(&text).map_err(|error| unreadable(error.to_string()))?;
-            plans.insert(key(&plan, "plan_id"), plan);
+            add(plan, has_long_integer(text.as_bytes()).unwrap_or(true));
         }
     }
     let mut inbox = Vec::new();
@@ -385,7 +455,65 @@ pub fn records(home: &Path, graph: Document, scratch: &Path) -> Result<Records, 
         graph,
         plans: plans.into_values().collect(),
         inbox,
+        partial,
     })
+}
+
+/// Whether some JSON has an integer of more than 64 bits. Python keeps it, and
+/// `serde_json` reads the nearest float.
+pub fn has_long_integer(mut json: impl Read) -> std::io::Result<bool> {
+    let is_long = |number: &[u8]| {
+        let text = std::str::from_utf8(number).unwrap_or("");
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        !digits.is_empty()
+            && digits.bytes().all(|one| one.is_ascii_digit())
+            && text.parse::<i64>().is_err()
+            && text.parse::<u64>().is_err()
+    };
+    let mut buffer = vec![0; 1 << 16];
+    let mut number = Vec::new();
+    let (mut in_text, mut is_escaped) = (false, false);
+    loop {
+        let read = json.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(is_long(&number));
+        }
+        for byte in &buffer[..read] {
+            match byte {
+                _ if is_escaped => is_escaped = false,
+                b'\\' if in_text => is_escaped = true,
+                b'"' => in_text = !in_text,
+                _ if in_text => {}
+                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E' => number.push(*byte),
+                _ if number.is_empty() => {}
+                _ if is_long(&number) => return Ok(true),
+                _ => number.clear(),
+            }
+        }
+    }
+}
+
+pub fn rounded(place: &str) -> String {
+    format!("the exact value of an integer of more than 64 bits in {place}")
+}
+
+fn note_rounded(file: &Path, place: &str, partial: &mut Vec<String>) -> Result<(), UpgradeError> {
+    if file.exists() {
+        let opened = fs::File::open(file).and_then(has_long_integer);
+        if opened.map_err(|error| io(file, error))? {
+            partial.push(rounded(place));
+        }
+    }
+    Ok(())
+}
+
+/// Copies a SQLite database with the writes that are only in its log.
+pub fn copy_database(home: &Path, name: &str, to: &Path) -> Result<(), UpgradeError> {
+    for suffix in ["", "-wal", "-journal"] {
+        let name = format!("{name}{suffix}");
+        copy(&home.join(&name), &to.join(&name))?;
+    }
+    Ok(())
 }
 
 fn key(record: &Value, id: &str) -> (String, String) {
@@ -396,7 +524,15 @@ fn key(record: &Value, id: &str) -> (String, String) {
 /// Finds the records in maps of maps.
 fn collect(value: Option<&Value>, id: &str, found: &mut impl FnMut(&Value)) {
     match value {
-        Some(record @ Value::Object(fields)) if fields.contains_key(id) => found(record),
+        // Both kinds of record have a pot and status. Let the converter
+        // check the ID, including an old inbox_id, before descending into
+        // a record's payload and mistaking it for another container.
+        Some(record @ Value::Object(fields))
+            if fields.contains_key(id)
+                || (record["pot_id"].is_string() && fields.contains_key("status")) =>
+        {
+            found(record)
+        }
         Some(Value::Object(fields)) => fields
             .values()
             .for_each(|one| collect(Some(one), id, found)),
@@ -420,9 +556,14 @@ pub fn documents(home: &Path, folder: &str) -> Result<PotDocuments, UpgradeError
     let mut documents = Documents::new();
     for (slug, current) in live_documents(&folder)? {
         let mut revisions = BTreeMap::new();
-        for older in names(&current.join(".versions"))? {
-            let one = revision(&current.join(".versions").join(older))?;
-            revisions.insert(one.manifest.revision, one);
+        let versions = current.join(".versions");
+        for older in names(&versions)? {
+            let path = versions.join(older);
+            // A file there is no revision, and no release read one (`UPG-17`).
+            if path.is_dir() {
+                let one = revision(&path)?;
+                revisions.insert(one.manifest.revision, one);
+            }
         }
         let last = revision(&current)?;
         revisions.insert(last.manifest.revision, last);
@@ -431,8 +572,12 @@ pub fn documents(home: &Path, folder: &str) -> Result<PotDocuments, UpgradeError
     let mut highest = Vec::new();
     for name in names(&counters)? {
         let path = counters.join(&name);
-        let text = fs::read_to_string(&path).map_err(|error| io(&path, error))?;
-        if let (Some(slug), Ok(count)) = (name.strip_suffix(".txt"), text.trim().parse()) {
+        let Some(slug) = name.strip_suffix(".txt").filter(|_| path.is_file()) else {
+            continue;
+        };
+        // One that is not a number counts as not read (`UPG-17`).
+        let text = fs::read(&path).map_err(|error| io(&path, error))?;
+        if let Ok(count) = String::from_utf8_lossy(&text).trim().parse() {
             highest.push((slug.to_owned(), count));
         }
     }
@@ -444,7 +589,7 @@ pub fn documents(home: &Path, folder: &str) -> Result<PotDocuments, UpgradeError
 /// while it replaced a document, the newest `.<slug>.trash.<id>` is that
 /// document, as the old release's `_recover_scratch` decided. A `.staging.`
 /// copy never is.
-fn live_documents(folder: &Path) -> Result<Vec<(String, PathBuf)>, UpgradeError> {
+pub fn live_documents(folder: &Path) -> Result<Vec<(String, PathBuf)>, UpgradeError> {
     let mut live = BTreeMap::new();
     let mut trash: BTreeMap<String, (SystemTime, PathBuf)> = BTreeMap::new();
     for name in names(folder)? {
@@ -502,7 +647,7 @@ pub fn names(folder: &Path) -> Result<Vec<String>, UpgradeError> {
     Ok(names)
 }
 
-fn revision(folder: &Path) -> Result<DocumentRevision, UpgradeError> {
+pub fn revision(folder: &Path) -> Result<DocumentRevision, UpgradeError> {
     let meta = folder.join("meta.json");
     let manifest: Manifest = read_json(&meta)?.ok_or_else(|| {
         UpgradeError::new(
@@ -513,12 +658,15 @@ fn revision(folder: &Path) -> Result<DocumentRevision, UpgradeError> {
     let mut texts = BTreeMap::new();
     for section in &manifest.sections {
         for chunk in &section.chunks {
-            let path = folder
-                .join(&section.slug)
-                .join(format!("{:04}.txt", chunk.seq));
+            let path = text_file(folder, &section.slug, chunk.seq);
             let text = fs::read_to_string(&path).map_err(|error| io(&path, error))?;
             texts.insert((section.slug.clone(), chunk.seq), text);
         }
     }
     Ok(DocumentRevision { manifest, texts })
+}
+
+/// The file of one text of a revision.
+pub fn text_file(folder: &Path, section: &str, seq: u32) -> PathBuf {
+    folder.join(section).join(format!("{seq:04}.txt"))
 }

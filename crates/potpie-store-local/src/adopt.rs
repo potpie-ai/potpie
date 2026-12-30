@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::db::{is_key, map_heed_err, TxnErr};
 use crate::resources::{run, SqliteResourceStore};
-use crate::{decode, encode, write_claim, IndexMoves, LmdbStore};
+use crate::{codec, decode, encode, journal, write_claim, IndexMoves, LmdbStore};
 
 /// Everything that a graph store keeps of one pot, except what it can make
 /// again. Each list is in the order of its IDs.
@@ -111,7 +111,7 @@ impl LmdbStore {
             }
             for entity in &pot.entities {
                 db.entities
-                    .put(wtxn, entity.key.as_str(), &encode(entity)?)
+                    .put(wtxn, entity.key.as_str(), &codec::encode_entity(entity)?)
                     .map_err(TxnErr::from_heed)?;
             }
             let mut moves = IndexMoves::default();
@@ -135,7 +135,7 @@ impl LmdbStore {
                     .put(wtxn, id, &encode(plan)?)
                     .map_err(TxnErr::from_heed)?;
                 db.plan_changes
-                    .put(wtxn, id, &encode(change)?)
+                    .put(wtxn, id, &journal::pack(&encode(change)?)?)
                     .map_err(TxnErr::from_heed)?;
                 let key = plan.idempotency_key.as_deref();
                 if let Some(key) = key.filter(|_| plan.reserves_idempotency) {
@@ -167,26 +167,37 @@ impl LmdbStore {
         fn all<K, T: DeserializeOwned>(
             table: &heed::Database<K, heed::types::Bytes>,
             txn: &heed::RoTxn<'_>,
+            read: fn(&[u8]) -> Result<T, StoreError>,
         ) -> Result<Vec<T>, StoreError>
         where
             K: for<'a> heed::BytesDecode<'a>,
         {
             let stored = table.iter(txn).map_err(map_heed_err)?;
             stored
-                .map(|item| decode(item.map_err(map_heed_err)?.1))
+                .map(|item| read(item.map_err(map_heed_err)?.1))
                 .collect()
         }
         let db = self.pool.get_or_open(pot_id)?;
         let mut pot = db.read_txn(|txn| {
-            let plans: Vec<PlanRecord> = all(&db.plans, txn)?;
-            let changes: Vec<MutationBatch> = all(&db.plan_changes, txn)?;
+            let plans: Vec<PlanRecord> = all(&db.plans, txn, decode)?;
+            let changes: Vec<MutationBatch> = all(&db.plan_changes, txn, journal::read)?;
+            let entities = db.entities.iter(txn).map_err(map_heed_err)?;
+            let entities = entities.map(|item| {
+                let (key, bytes) = item.map_err(map_heed_err)?;
+                codec::decode_entity(key, bytes)
+            });
+            let claims = db.claims.iter(txn).map_err(map_heed_err)?;
+            let claims = claims.map(|item| {
+                let (_, bytes) = item.map_err(map_heed_err)?;
+                codec::decode_claim(&db.pot_id, bytes)
+            });
             Ok(WholePot {
                 revision: db.read_revision(txn)?,
-                entities: all(&db.entities, txn)?,
-                claims: all(&db.claims, txn)?,
-                receipts: all(&db.receipts, txn)?,
+                entities: entities.collect::<Result<_, _>>()?,
+                claims: claims.collect::<Result<_, _>>()?,
+                receipts: all(&db.receipts, txn, decode)?,
                 plans: plans.into_iter().zip(changes).collect(),
-                inbox: all(&db.inbox, txn)?,
+                inbox: all(&db.inbox, txn, decode)?,
                 legacy: {
                     let stored = db.legacy.iter(txn).map_err(map_heed_err)?;
                     stored
@@ -253,6 +264,15 @@ impl SqliteResourceStore {
                 run(txn, sql, params![slug, highest, at.0 as i64])?;
             }
             Ok(())
+        })?;
+        self.sync_pot(pot_id)
+    }
+
+    /// The highest revision that each slug ever had, also a deleted one.
+    pub fn highest(&self, pot_id: &PotId) -> Result<Vec<(String, u32)>, StoreError> {
+        self.read(pot_id, |conn| {
+            let sql = "SELECT slug, highest FROM documents ORDER BY slug";
+            crate::resources::rows(conn, sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
         })
     }
 
@@ -260,16 +280,33 @@ impl SqliteResourceStore {
     pub fn content_hash(&self, pot_id: &PotId) -> Result<String, StoreError> {
         self.read(pot_id, |conn| {
             let sql = "SELECT slug, COALESCE(revision, 0), highest, changed,
-                              COALESCE(manifest, '')
+                              manifest, COALESCE(raw_len, 0)
                        FROM documents LEFT JOIN revisions USING (slug)
                        ORDER BY slug, revision";
-            let listed = crate::resources::rows(conn, sql, [], |row| {
+            let raw_rows = crate::resources::rows(conn, sql, [], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     [row.get::<_, i64>(1)?, row.get(2)?, row.get(3)?],
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             })?;
+            let mut listed = Vec::with_capacity(raw_rows.len());
+            for (slug, nums, blob, raw_len) in raw_rows {
+                let manifest = match blob {
+                    Some(bytes) => {
+                        let raw_len = usize::try_from(raw_len).map_err(|_| {
+                            StoreError::Internal(format!("negative manifest raw_len for {slug}"))
+                        })?;
+                        let decoded = crate::resources::decode_manifest(&bytes, raw_len)?;
+                        String::from_utf8(decoded).map_err(|e| {
+                            StoreError::Internal(format!("manifest utf8 for {slug}: {e}"))
+                        })?
+                    }
+                    None => String::new(),
+                };
+                listed.push((slug, nums, manifest));
+            }
             let mut hash = Sha256::new();
             hash.update(encode(&listed)?);
             hash.update(crate::resources::purged(conn)?.to_be_bytes());

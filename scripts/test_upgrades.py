@@ -8,9 +8,11 @@ For every Python release since 2.0.0, in a fresh home:
 3. stop that release's daemon, or, with ``--old-daemon-running``, let the native
    ``daemon stop`` do it;
 4. check that every native command except ``setup`` refuses the home, and that
-   ``setup`` upgrades it;
-5. put the backup back, let the old release read and write again, and upgrade
-   once more;
+   ``setup`` upgrades it, and keeps the backup because of a file that no upgrade
+   can read;
+5. put the backup back, let the old release read and write again, upgrade a copy
+   without that file, whose backup is then deleted, and upgrade the home once
+   more;
 6. check that the native release reads the old learning, writes a new one, and
    refuses the old plan and a restore that would lose the new write;
 7. check that a damaged backup, a lost catalog and a lost ``format.json`` stop
@@ -165,9 +167,10 @@ class Upgrade:
 
     def run_quietly(self, potpie: Path, step: str, *args: str, stdin: str):
         """Run a step whose failure the caller handles."""
-        failures = list(self.failures)
+        before = len(self.failures)
         done = self.run(potpie, step, *args, stdin=stdin)
-        self.failures = failures
+        # In place, because a caller can hold the list already.
+        del self.failures[before:]
         return done
 
     def check(self, step: str, ok: bool, detail: str = "") -> None:
@@ -256,21 +259,23 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
         old_pid = _recorded_pid(case.home)
         case.check("old: daemon still running", _alive(old_pid), f"({old_pid})")
         refused("setup with the old daemon", "potpie daemon stop", *setup)
-        stopped = case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
-        if stopped.returncode and _is_old_daemon(old_pid):
-            # 2.0.0 speaks another protocol. A person ends it.
-            _end_process(old_pid)
-        deadline = time.monotonic() + 30
-        while _alive(old_pid) and time.monotonic() < deadline:
-            time.sleep(0.2)
+        _stop_daemon(new, case)
         case.check("new: old daemon stopped", not _alive(old_pid), f"({old_pid})")
     else:
         case.run_quietly(old, "old: daemon stop", "daemon", "stop", stdin="")
         refused("a command before setup", "home_needs_upgrade", *_SEARCH)
 
-    if case.run(new, "new: setup", *setup).returncode:
+    # Nobody can convert it, so it is only in the backup and keeps it.
+    own = case.home / "context_graph" / _OWN_NOTES
+    own.parent.mkdir(exist_ok=True)
+    own.write_text("written by hand\n", encoding="utf-8")
+    done = case.run(new, "new: setup", *setup)
+    if done.returncode:
         return case.failures
-    if go_back(old, new, case) or case.run(new, "new: setup again", *setup).returncode:
+    case.check("new: setup names what only the backup has", own.name in done.stdout)
+    if go_back(old, new, case) or upgrade_copy(new, case, setup):
+        return case.failures
+    if case.run(new, "new: setup again", *setup).returncode:
         return case.failures
     kept = case.search(new, "new: search")
     case.check(
@@ -289,7 +294,7 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
         "(alpha or beta missing)",
     )
     marker = json.loads((case.home / "format.json").read_text(encoding="utf-8"))
-    case.check("new: home has format 4", marker["format"] == 4, f"({marker})")
+    case.check("new: home has format 5", marker["format"] == 5, f"({marker})")
     case.run(new, "new: daemon stop", "daemon", "stop")
     refused("a restore that would lose a write", "home_has_new_writes", *_RESTORE)
     with _hidden(case.home / "pots.json"):
@@ -298,8 +303,19 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
         refused("setup without the marker", "is lost or older than its data", *setup)
     found = case.search(new, "new: search after the refusals")
     case.check("new: still has both", "alpha" in found and "beta" in found, "(lost)")
-    case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
     return case.failures
+
+
+def _stop_daemon(new: Path, case: Upgrade) -> None:
+    """Stop the daemon of the home that ``case`` uses, and wait for it to go."""
+    pid = _recorded_pid(Path(case.env["CONTEXT_ENGINE_HOME"]))
+    stopped = case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
+    if stopped.returncode and _is_old_daemon(pid):
+        # 2.0.0 speaks another protocol. A person ends it.
+        _end_process(pid)
+    deadline = time.monotonic() + 30
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.2)
 
 
 def _refused(new: Path, case: Upgrade, step: str, code: str, *args: str) -> None:
@@ -320,6 +336,67 @@ def _hidden(path: Path) -> Iterator[None]:
         yield
     finally:
         aside.replace(path)
+
+
+def upgrade_copy(new: Path, case: Upgrade, setup: list[str]) -> list[str]:
+    """Upgrade a copy that has nothing of its own, whose backup then goes."""
+    copy = case.home.with_name("copy")
+    env = case.env
+    case.env = {**env, "CONTEXT_ENGINE_HOME": str(copy)}
+    try:
+        _copy_home(case.home, copy)
+        server = _graph_server_pid(case.home)
+        if _alive(server):
+            # 2.0.0 leaves it behind, and only it has the last writes.
+            _refused(new, case, "a copy without them", "is a copy of it", *setup)
+            case.check("new: the graph server still runs", _alive(server))
+            _end_process(server)
+            _copy_home(case.home, copy)
+        graph = copy / "context_graph" / "falkordb.db"
+        if case.backend in (None, "falkordb") and graph.exists():
+            reader = setup[setup.index("--reader") + 1]
+            subprocess.run([reader, "-I", "-c", _ADD_NODE, graph], check=True)
+            done = case.run(new, "new: setup of a graph with a node of its own", *setup)
+            case.check("new: setup names that node", "(OwnNote)" in done.stdout)
+            case.check("new: its backup stays", (copy / "backups").exists())
+            _stop_daemon(new, case)
+            _copy_home(case.home, copy)
+        if case.run(new, "new: setup of a copy", *setup).returncode:
+            return case.failures
+        case.check("new: the copy has no backup", not (copy / "backups").exists())
+        found = case.search(new, "new: search in the copy")
+        case.check(
+            "new: the copy has both learnings",
+            "alpha" in found and "gamma" in found,
+            "(alpha or gamma missing)",
+        )
+        case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
+        _refused(new, case, "a restore without a backup", "no_backup", *_RESTORE)
+    finally:
+        _stop_daemon(new, case)
+        case.env = env
+        shutil.rmtree(copy, ignore_errors=True)
+    return case.failures
+
+
+def _copy_home(home: Path, copy: Path) -> None:
+    shutil.rmtree(copy, ignore_errors=True)
+    shutil.copytree(home, copy, symlinks=True, ignore=_not_copied)
+
+
+def _not_copied(folder: str, names: list[str]) -> set[str]:
+    """Sockets, which nobody can copy, and what only a backup would have."""
+    own = {"backups", _OWN_NOTES}
+    return {one for one in names if one in own or (Path(folder) / one).is_socket()}
+
+
+def _graph_server_pid(home: Path) -> int | None:
+    settings = home / "context_graph" / "falkordb.db.settings"
+    try:
+        pid_file = json.loads(settings.read_text(encoding="utf-8"))["pidfile"]
+        return int(Path(pid_file).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
@@ -346,6 +423,19 @@ def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
     return case.failures
 
 
+_OWN_NOTES = "own-notes.txt"
+# A node of a kind that no release writes.
+_ADD_NODE = """
+import os, sys
+from redislite.falkordb_client import FalkorDB
+path = sys.argv[1]
+log = os.path.isdir(os.path.join(os.path.dirname(path), "appendonlydir"))
+database = FalkorDB(path, serverconfig={"appendonly": "yes"} if log else {})
+name = database.client.execute_command("GRAPH.LIST")[0]
+name = name.decode() if isinstance(name, bytes) else name
+database.select_graph(name).query("CREATE (:OwnNote {text: 'by hand'})")
+database.client.shutdown(save=True)
+"""
 _RESTORE = ("--json", "setup", "--restore-backup")
 _SEARCH = ("--json", "search", "Upgrade marker")
 
@@ -526,7 +616,10 @@ def main() -> int:
             args.backend,
             old_daemon_running=args.old_daemon_running,
         )
-        failures = upgrade(old, new, case)
+        try:
+            failures = upgrade(old, new, case)
+        finally:
+            _stop_daemon(new, case)
         if failures:
             failed[label] = failures
     for label, failures in failed.items():

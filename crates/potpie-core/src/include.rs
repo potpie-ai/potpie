@@ -46,6 +46,10 @@ pub enum Reads {
     Code,
 }
 
+pub fn is_knowledge(subgraph: &str) -> bool {
+    subgraph.trim().eq_ignore_ascii_case("knowledge")
+}
+
 struct IncludeSpec {
     name: &'static str,
     reads: Reads,
@@ -161,6 +165,11 @@ impl Include {
     /// Identifies the records needed to populate this family.
     pub const fn reads(self) -> Reads {
         self.spec().reads
+    }
+
+    /// Only these families read graph claims about stored documents.
+    pub const fn reads_knowledge(self) -> bool {
+        matches!(self, Self::Docs | Self::RawGraph)
     }
 
     /// The workbench view that shows the same context.

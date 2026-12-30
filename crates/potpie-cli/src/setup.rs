@@ -63,7 +63,8 @@ pub struct SetupArgs {
     /// Ladybug graph. Without it, setup looks for an installed one.
     #[arg(long, value_name = "PYTHON")]
     reader: Option<PathBuf>,
-    /// Put back the home as it was before its upgrade, and do nothing else.
+    /// Put back the home of a Python release as it was before its upgrade, if
+    /// setup kept a backup, and do nothing else.
     #[arg(long, conflicts_with = "dry_run")]
     restore_backup: bool,
 }
@@ -325,7 +326,11 @@ impl Setup<'_> {
         let env = |name: &str| std::env::var(name).ok();
         match upgrade::upgrade(&self.session.home, reader, &env)? {
             Some(report) => done(report.summary()),
-            None => skipped("the home is in the format of this release"),
+            None => {
+                let kept = upgrade::kept_backup(&self.session.home);
+                let kept = kept.map_or(String::new(), |kept| format!(". {kept}"));
+                skipped(format!("the home is in the format of this release{kept}"))
+            }
         }
     }
 

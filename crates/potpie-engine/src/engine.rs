@@ -21,12 +21,13 @@ use potpie_core::protocol::{
     BoundaryError, ErrorCategory, JsonMap, LifecycleState, Operation, OperationResult, Payload,
     RetryPosture, Safety,
 };
+use potpie_core::ranking::claim_similarity;
 use potpie_core::search::{word_similarity, QueryWords};
 use potpie_core::visibility::{Allowed, Origin};
 use potpie_store::{
-    claim_text, Candidates, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice, GraphStore,
-    InboxStore, Lookup, Near, PlanStore, PotId, Reader, ResourceHit, ResourceIndex, ResourceStore,
-    StoreError,
+    claim_text_lowercase, Candidates, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice,
+    GraphStore, InboxStore, Lookup, Near, PlanStore, PotId, Reader, ResourceHit, ResourceIndex,
+    ResourceStore, StoreError,
 };
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -41,8 +42,6 @@ use crate::{
     entities, history, inbox, inspection, journal, quality, read, record, view, workbench,
 };
 
-/// The least similarity of a claim that contains the query word for word.
-const QUOTED_SIMILARITY: f64 = 0.85;
 const MAX_SIMILAR_CLAIMS: usize = 500;
 /// Up to how many claims a question reads all of them (RET-4).
 const READ_WHOLE: usize = 1_000;
@@ -91,6 +90,7 @@ pub struct Stores {
 #[derive(Clone)]
 pub struct Engine {
     shared: Arc<Shared>,
+    wake_embedder: Option<Arc<dyn Fn(PotId) + Send + Sync>>,
 }
 
 struct Shared {
@@ -117,7 +117,16 @@ impl Engine {
                 slots: Semaphore::new(cores * 2),
                 told: Told::default(),
             }),
+            wake_embedder: None,
         }
+    }
+
+    /// Notify the host after a commit instead of embedding inline. The host
+    /// drains the pot's durable marks, including any left at restart (IDX-9).
+    #[must_use]
+    pub fn defer_embeddings(mut self, wake: impl Fn(PotId) + Send + Sync + 'static) -> Self {
+        self.wake_embedder = Some(Arc::new(wake));
+        self
     }
 
     /// Borrows the backends shared by all clones.
@@ -718,7 +727,12 @@ impl ScopedPot {
     /// Embeds what a commit wrote. The commit has landed, so a failure does not
     /// change its answer: the claims stay pending (`IDX-2`).
     fn embed_written(&self, commit: &Commit) {
-        if commit.landed() {
+        if !commit.landed() || self.embedder().is_none() {
+            return;
+        }
+        if let Some(wake) = &self.engine.wake_embedder {
+            wake(self.pot_id().clone());
+        } else {
             let _ = self.embed_claims(EMBED_ON_WRITE);
         }
     }
@@ -750,8 +764,7 @@ impl ScopedPot {
         }
     }
 
-    /// Says how many claims a query finds only by their words until a write
-    /// embeds them.
+    /// Says how many claims a query finds only by their words until embedded.
     fn pending_claims(&self) -> Result<Option<String>, BoundaryError> {
         if self.embedder().is_none() || self.is_restricted() {
             return Ok(None);
@@ -801,17 +814,17 @@ impl ScopedPot {
     fn read(&self, question: Question) -> Result<AgentEnvelope, BoundaryError> {
         let query = question.query.trim();
         let mut pool = read::Pool::default();
+        // A drain may finish during scoring. Report what waited at the start
+        // rather than hiding a gap that affected this answer (IDX-3).
+        if self.embedder().is_some() && !query.is_empty() && !self.is_restricted() {
+            pool.pending = self
+                .graph()
+                .pending_claim_count(self.pot_id())
+                .map_err(store_to_proto)?;
+        }
         let (mut claims, similar) = match question.claims() {
-            Some(filter) if question.needs_every_claim() => {
-                if let Some(paths) = question.paths() {
-                    let rows = self.graph().path_candidates(&self.reader, &filter, &paths);
-                    (
-                        self.seen().clean(rows).map_err(store_to_proto)?,
-                        BTreeMap::new(),
-                    )
-                } else {
-                    self.similar_claims(&filter, query)?
-                }
+            Some(filter) if question.needs_exact_read() => {
+                self.exact_claims(&filter, &question, &mut pool)?
             }
             Some(filter) => {
                 let (found, similar) = self.candidates(&filter, query, question.max_items)?;
@@ -820,12 +833,6 @@ impl ScopedPot {
             }
             None => Default::default(),
         };
-        if self.embedder().is_some() && !query.is_empty() && !self.is_restricted() {
-            pool.pending = self
-                .graph()
-                .pending_claim_count(self.pot_id())
-                .map_err(store_to_proto)?;
-        }
         if let Some(least) = question.min_similarity {
             claims.retain(|claim| {
                 let measured = similar.get(&claim.record_id);
@@ -838,13 +845,14 @@ impl ScopedPot {
         };
         let passages = passages.map_err(store_to_proto)?;
         let words = query.to_lowercase();
+        let mut text = String::new();
         let similarity = |claim: &ClaimRow| {
             let measured = similar.get(&claim.record_id).copied();
-            let quoted = !words.is_empty() && claim_text(claim).to_lowercase().contains(&words);
-            if quoted {
-                return Some(measured.unwrap_or_default().max(QUOTED_SIMILARITY));
-            }
-            measured
+            let quoted = !words.is_empty() && {
+                claim_text_lowercase(claim, &mut text);
+                text.contains(&words)
+            };
+            claim_similarity(measured, quoted)
         };
         Ok(read::answer(
             self.pot_id(),
@@ -1008,20 +1016,45 @@ impl ScopedPot {
         })
     }
 
-    /// The claims that `filter` finds, and how close the 500 nearest of them
-    /// are to the query, by record ID.
-    fn similar_claims(
+    /// Rank in the store if its indexes cover the question. Otherwise read
+    /// the claims and the similarities of the 500 nearest, by record ID.
+    fn exact_claims(
         &self,
         filter: &ClaimQueryFilter,
-        query: &str,
+        question: &Question,
+        pool: &mut read::Pool,
     ) -> Result<(Vec<ClaimRow>, BTreeMap<String, f64>), BoundaryError> {
-        let Some(embedder) = self.embedder().filter(|_| !query.is_empty()) else {
+        // A walk can use the existing endpoint indexes without building
+        // ranking records for every claim in an older pot.
+        if let Some(paths) = question.walk_only() {
+            let rows = self.graph().path_candidates(&self.reader, filter, &paths);
+            let claims = self.seen().clean(rows).map_err(store_to_proto)?;
+            return Ok((claims, BTreeMap::new()));
+        }
+        let query = question.query.trim();
+        let embedder = self.embedder().filter(|_| !query.is_empty());
+        let vector = embedder
+            .map(|e| e.embed(query))
+            .transpose()
+            .map_err(store_to_proto)?;
+        let near = embedder
+            .zip(vector.as_deref())
+            .map(|(embedder, vector)| Near {
+                embedder_id: embedder.embedder_id(),
+                vector,
+                limit: MAX_SIMILAR_CLAIMS,
+            });
+        if !self.is_restricted() {
+            if let Some(lookup) = question.exact_lookup(near) {
+                let pages = self.graph().exact_pages(&self.reader, filter, &lookup);
+                if let Some(pages) = pages.map_err(store_to_proto)? {
+                    pool.pages = pages;
+                    return Ok(Default::default());
+                }
+            }
+        }
+        let Some(near) = near else {
             return Ok((self.seen().find_claims(filter)?, BTreeMap::new()));
-        };
-        let near = Near {
-            embedder_id: embedder.embedder_id(),
-            vector: &embedder.embed(query).map_err(store_to_proto)?,
-            limit: MAX_SIMILAR_CLAIMS,
         };
         let mut similar = BTreeMap::new();
         let found = self.seen().find_similar_claims(filter, &near)?;

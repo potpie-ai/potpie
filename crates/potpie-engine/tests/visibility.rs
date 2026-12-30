@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use potpie_core::mutations::{EntityUpsert, MutationBatch};
+use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
 use potpie_core::protocol::{decode_payload, Operation, OperationSet};
 use potpie_core::visibility::{Allowed, Origin};
 use potpie_engine::{Actor, Engine, ScopedPot, Stores};
@@ -277,6 +277,95 @@ fn no_answer_tells_a_restricted_reader_about_a_hidden_source() {
     }
 }
 
+/// RET-5 and VIS-2: a service reaches the second hop, but never through
+/// another source's hidden link. The pool counts matches before the limit.
+#[test]
+fn a_service_page_counts_only_reachable_visible_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+    let engine = engine_on(Arc::new(store));
+    let all = from(&engine, 1);
+    let reader = restricted(&engine, 1);
+    write(&all, link("service:web", "service:cache", &[]));
+    write(
+        &from(&engine, 2),
+        link("service:cache", "service:secret", &[]),
+    );
+    write(&all, link("service:secret", "service:worker", &[]));
+
+    let request = json!({"query":"secret", "scope":{"service":"web"}, "max_items":1});
+    let result = get(&all, "search", request.clone());
+    let counts = &result["metadata"]["readers"]["infra_topology"];
+    assert_eq!(counts["candidate_pool"], 2);
+    assert_eq!(counts["ranking_omitted"], 1);
+    assert_eq!(
+        result["items"][0]["payload"]["object_key"],
+        "service:secret"
+    );
+    let visible = get(&reader, "search", request);
+    assert_eq!(
+        visible["metadata"]["readers"]["infra_topology"]["candidate_pool"],
+        1
+    );
+    assert_eq!(
+        visible["items"][0]["payload"]["object_key"],
+        "service:cache"
+    );
+
+    let missing = get(
+        &all,
+        "resolve",
+        json!({"task":"web", "scope":{"service":"absent"}}),
+    );
+    assert_eq!(missing["metadata"]["match_status"], "no_matches");
+    let standing = get(&all, "resolve", json!({"max_items":1}));
+    let counts = &standing["metadata"]["readers"]["infra_topology"];
+    assert_eq!(counts["candidate_pool"], 3);
+    assert_eq!(counts["ranking_omitted"], 2);
+}
+
+/// RET-5 and RET-8: a service that no claim mentions leaves the documents and
+/// the lag in the answer.
+#[test]
+fn a_missing_service_empties_only_the_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+    let engine = engine_on(Arc::new(store));
+    let pot = from(&engine, 1);
+    get(
+        &pot,
+        "resource_import",
+        document("guide", "how web uses the cache"),
+    );
+    write(&pot, link("service:web", "service:cache", &[]));
+    let waiting = MutationBatch {
+        edge_upserts: vec![EdgeUpsert {
+            edge_type: "DEPENDS_ON".into(),
+            from_entity_key: "service:web".into(),
+            to_entity_key: "service:mail".into(),
+            properties: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let graph = &engine.stores().graph;
+    let revision = graph.current_version(pot.pot_id()).unwrap();
+    let waiting = PreparedMutation::from_batch(None, waiting);
+    graph
+        .compare_and_apply(pot.pot_id(), revision, &waiting, None)
+        .unwrap();
+
+    let request = json!({"task": "cache", "scope": {"service": "absent"}});
+    let answer = get(&pot, "resolve", request);
+    assert_eq!(answer["metadata"]["vectors_pending"], 1);
+    let items = answer["items"].as_array().unwrap();
+    assert!(!items.is_empty());
+    assert!(items.iter().all(|item| item["include"] == "resources"));
+    for (family, reader) in answer["metadata"]["readers"].as_object().unwrap() {
+        let is_empty = reader["candidate_pool"] == 0;
+        assert_eq!(is_empty, family != "resources", "{family}");
+    }
+}
+
 #[test]
 fn quality_counts_every_visible_claim_but_samples_current_ones_separately() {
     let dir = tempfile::tempdir().unwrap();
@@ -313,6 +402,31 @@ fn quality_counts_every_visible_claim_but_samples_current_ones_separately() {
     let reports = &metrics["quality_reports"];
     assert_eq!(reports["orphan-entities"]["metrics"]["scanned_claims"], 100);
     assert_eq!(reports["low-confidence"]["metrics"]["scanned_claims"], 1);
+}
+
+/// The sample of a report ends between claims that started at once. Their names
+/// say which ones are in it, and not when they were written.
+#[test]
+fn quality_samples_claims_of_one_moment_by_their_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+    let engine = engine_on(Arc::new(store));
+    let pot = from(&engine, 1);
+    let unsure = |object: String| {
+        let mut op = link("service:web", &object, &["pr-1"]);
+        op["valid_from"] = json!("2026-01-01T00:00:00Z");
+        op["confidence"] = json!(0.1);
+        op
+    };
+    write(&pot, unsure("service:a".to_owned()));
+    let later: Vec<_> = (0..100).map(|i| unsure(format!("service:b-{i}"))).collect();
+    write(&pot, json!({ "operations": later }));
+
+    let request = json!({"report": "low-confidence", "limit": 1});
+    let report = get(&pot, "quality", request);
+    assert_eq!(report["metrics"]["scanned_claims"], 100, "{report}");
+    let found = report["findings"][0].to_string();
+    assert!(found.contains("service:a\""), "{found}");
 }
 
 /// VIS-3 and VIS-8.
@@ -453,5 +567,14 @@ fn every_page_together_holds_each_visible_commit_once() {
             assert_eq!(written.unwrap().revision, Revision(revision + 1));
         }
         assert_eq!(check(json!({ "origin": "mutation" })), [33, 2, 1]);
+
+        // JRN-10: so many commits later, the first one can still be undone.
+        let (first, head) = ("commit-gen-1-1", "commit-gen-1-10040");
+        let show = get(&open, "commit_show", json!({ "commit_id": first }));
+        assert_eq!(show["document"]["changes"].as_array().unwrap().len(), 3);
+        let revert = json!({ "commit_id": first, "expected_head": head });
+        let preview = get(&open, "revert_preview", revert);
+        assert_eq!(preview["document"]["ok"], true, "{preview}");
+        assert_eq!(store.journal_status(&pot_id).unwrap().coverage_start, 1);
     }
 }

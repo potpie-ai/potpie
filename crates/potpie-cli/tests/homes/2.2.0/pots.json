@@ -1,0 +1,17 @@
+{
+  "pots": {
+    "pot_31fc68b050e8": {
+      "pot_id": "pot_31fc68b050e8",
+      "name": "default",
+      "archived": false
+    },
+    "pot_70fe76da878e": {
+      "pot_id": "pot_70fe76da878e",
+      "name": "first",
+      "archived": false
+    }
+  },
+  "active": "pot_70fe76da878e",
+  "sources": {},
+  "repo_defaults": {}
+}

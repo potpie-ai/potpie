@@ -4,13 +4,14 @@
 //! in `spec/rust-port/core-invariants.md`. The answer has the shape that
 //! `ReadOrchestrator` gives it.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::document::ResourceId;
 use potpie_core::identity::{short_entity_key, short_name};
-use potpie_core::include::{confidence, coverage, Include, Intent, Reads};
+use potpie_core::include::{confidence, coverage, is_knowledge, Include, Intent, Reads};
 use potpie_core::ontology::EvidenceStrength;
 use potpie_core::protocol::requests::{ReadRequest, ResolveRequest, SearchRequest};
 use potpie_core::protocol::results::{
@@ -24,13 +25,15 @@ use potpie_core::ranking::{
 use potpie_core::redaction::redact;
 use potpie_core::scope::CodeScope;
 use potpie_core::search::QueryWords;
-use potpie_store::{claim_text, ClaimPaths, ClaimQueryFilter, PotId, ResourceHit};
+use potpie_store::{
+    claim_text_lowercase, ClaimPage, ClaimPaths, ClaimQueryFilter, ExactLookup, Near, PotId,
+    ResourceHit,
+};
 use serde_json::{json, Value};
 
 use crate::engine::{now_utc_micros, MAX_ANSWER_BYTES};
 use crate::journal::size;
 
-const KNOWLEDGE_SUBGRAPH: &str = "knowledge";
 /// How slowly the score of a passage falls with its place among the hits.
 const RANK_DECAY: f64 = 10.0;
 /// How far a walk through the infrastructure goes (VW-6).
@@ -185,12 +188,7 @@ impl Question {
         names(&self.scope, "doc").next()
     }
 
-    /// Only a standalone, text-free topology read can narrow the graph before
-    /// ranking. Other families and the nearest 500 can need unrelated rows.
-    pub fn paths(&self) -> Option<ClaimPaths> {
-        if !self.query.trim().is_empty() || self.families != [Include::InfraTopology] {
-            return None;
-        }
+    fn paths(&self) -> Option<ClaimPaths> {
         let roots = anchors(&self.scope, Include::InfraTopology);
         let environment = names(&self.scope, "environment")
             .next()
@@ -205,8 +203,16 @@ impl Question {
         })
     }
 
-    /// Whether only the whole of a claim shows if it fits (RET-5).
-    pub fn needs_every_claim(&self) -> bool {
+    /// Only a standalone, text-free topology read can use a walk alone.
+    pub fn walk_only(&self) -> Option<ClaimPaths> {
+        if self.query.trim().is_empty() && self.families == [Include::InfraTopology] {
+            return self.paths();
+        }
+        None
+    }
+
+    /// Whether a shortlist could change the answer (RET-5).
+    pub fn needs_exact_read(&self) -> bool {
         self.query.trim().is_empty()
             || !self.scope.is_empty()
             || !self.source_refs.is_empty()
@@ -214,6 +220,38 @@ impl Question {
             || self.as_of.is_some()
             || self.since.is_some()
             || self.until.is_some()
+    }
+
+    /// The exact index covers service-only scopes and standing questions.
+    /// A blank or malformed service can have different meanings per family.
+    pub fn exact_lookup<'a>(&'a self, near: Option<Near<'a>>) -> Option<ExactLookup<'a>> {
+        if self.max_items == 0
+            || self.include_invalidated
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.min_similarity.is_some()
+            || !self.source_refs.is_empty()
+            || self
+                .scope
+                .keys()
+                .any(|k| !matches!(k.as_str(), "service" | "services"))
+        {
+            return None;
+        }
+        let services = code_scope(&self.scope, Include::Decisions).into_services();
+        if services.is_empty() && (!self.scope.is_empty() || !self.query.trim().is_empty()) {
+            return None;
+        }
+        Some(ExactLookup {
+            families: &self.families,
+            open: self.is_open,
+            services,
+            topology: self.paths(),
+            query: self.query.trim(),
+            near,
+            freshness: self.freshness,
+            limit: self.max_items,
+        })
     }
 
     /// The moment that the question is about.
@@ -310,10 +348,7 @@ impl Question {
             Reads::Claims(predicates) => predicates.contains(&claim.predicate.as_str()),
             Reads::Documents | Reads::Code => false,
         };
-        let about_documents = claim
-            .subgraph
-            .as_deref()
-            .is_some_and(|name| name.trim().eq_ignore_ascii_case(KNOWLEDGE_SUBGRAPH));
+        let about_documents = claim.subgraph.as_deref().is_some_and(is_knowledge);
         let start = claim.interval.valid_at;
         let in_window = family != Include::Timeline
             || (self.since.is_none_or(|since| start >= Some(since))
@@ -323,7 +358,7 @@ impl Question {
         of_family
             && in_window
             && self.in_environment(family, claim)
-            && (!about_documents || matches!(family, Include::Docs | Include::RawGraph))
+            && (!about_documents || family.reads_knowledge())
     }
 
     fn is_cited(&self, claim: &ClaimRow) -> bool {
@@ -419,6 +454,8 @@ pub(crate) struct Pool {
     pub unread: usize,
     /// How many claims of the pot wait for their vectors.
     pub pending: usize,
+    /// Exact pages already ranked by the store (RET-5).
+    pub pages: BTreeMap<Include, ClaimPage>,
 }
 
 /// The metadata that says where a limit cut an answer.
@@ -426,7 +463,7 @@ pub(crate) const LIMITS: [&str; 3] = ["claims_not_read", "vectors_pending", "omi
 
 /// One piece of evidence before it competes with those of other families.
 struct Found<'a> {
-    key: String,
+    key: Cow<'a, str>,
     /// Whether it has every word of the query (RET-3).
     has_words: bool,
     score: f64,
@@ -483,7 +520,7 @@ impl Contender<'_> {
         ];
         EvidenceItem {
             include: self.family.as_str().to_owned(),
-            candidate_key: self.found.key,
+            candidate_key: self.found.key.into_owned(),
             score,
             payload,
             coverage_status: status_name(self.status).to_owned(),
@@ -500,7 +537,7 @@ pub(crate) fn answer(
     question: Question,
     claims: &[ClaimRow],
     pool: Pool,
-    similarity: impl Fn(&ClaimRow) -> Option<f64>,
+    mut similarity: impl FnMut(&ClaimRow) -> Option<f64>,
     passages: &[ResourceHit],
 ) -> AgentEnvelope {
     let context = TaskContext {
@@ -517,28 +554,40 @@ pub(crate) fn answer(
     let mut readers = JsonMap::new();
     for &family in &question.families {
         let is_bounded = pool.unread > 0 && !matches!(family.reads(), Reads::Documents);
-        let (found, pool, unit) = match family.reads() {
-            Reads::Claims(_) | Reads::AllClaims => {
-                let read = question.select(family, claims);
-                let pool = read.len();
-                (
-                    rank_claims(read, &similarity, &words, &context),
-                    pool,
-                    "claims",
-                )
+        let page = pool.pages.get(&family);
+        let (found, pool, unit) = if let Some(page) = page {
+            let found = page.best.iter().map(|hit| Found {
+                key: hit.claim.claim_key.as_str().into(),
+                has_words: hit.has_words,
+                score: hit.score,
+                parts: hit.breakdown,
+                source: Source::Claim(&hit.claim),
+            });
+            (found.collect(), page.matches, "claims")
+        } else {
+            match family.reads() {
+                Reads::Claims(_) | Reads::AllClaims => {
+                    let read = question.select(family, claims);
+                    let pool = read.len();
+                    (
+                        rank_claims(read, &mut similarity, &words, &context),
+                        pool,
+                        "claims",
+                    )
+                }
+                Reads::Documents => (
+                    rank_passages(passages, &words, &context),
+                    passages.len(),
+                    "reader_candidates",
+                ),
+                Reads::Code => (Vec::new(), 0, "reader_candidates"),
             }
-            Reads::Documents => (
-                rank_passages(passages, &words, &context),
-                passages.len(),
-                "reader_candidates",
-            ),
-            Reads::Code => (Vec::new(), 0, "reader_candidates"),
         };
         let kept = match budget {
             0 => found.len(),
             budget => found.len().min(budget),
         };
-        let omitted = found.len() - kept;
+        let omitted = page.map_or(found.len(), |page| page.distinct) - kept;
         let status = coverage(kept, budget);
         statuses.push(status);
         reports.push(CoverageReport {
@@ -661,12 +710,12 @@ pub(crate) fn answer(
 
 fn rank_claims<'a>(
     claims: Vec<(&'a ClaimRow, Fit)>,
-    similarity: &impl Fn(&ClaimRow) -> Option<f64>,
+    similarity: &mut impl FnMut(&ClaimRow) -> Option<f64>,
     words: &QueryWords,
     context: &TaskContext,
 ) -> Vec<Found<'a>> {
     let candidates = claims.into_iter().map(|(claim, scope_overlap)| Candidate {
-        candidate_key: claim.claim_key.clone(),
+        candidate_key: claim.claim_key.as_str().into(),
         payload: claim,
         strength: Some(claim.evidence_strength),
         valid_at: claim.interval.valid_at,
@@ -680,10 +729,16 @@ fn rank_claims<'a>(
     let mut ranked = rank_candidates(candidates.collect(), context, DEFAULT_HALF_LIFE_SECS);
     // A claim that ended and began again is one claim: the better of the two.
     let mut seen = HashSet::new();
-    ranked.retain(|one| seen.insert(one.candidate.candidate_key.clone()));
+    ranked.retain(|one| seen.insert(one.candidate.payload.claim_key.as_str()));
+    let mut text = String::new();
     words_first(ranked.into_iter().map(|one| {
         let claim = one.candidate.payload;
-        found(Source::Claim(claim), words.all_in(&claim_text(claim)), one)
+        // A question without words is in no text.
+        let has_words = !words.is_empty() && {
+            claim_text_lowercase(claim, &mut text);
+            words.all_in_lowercase(&text)
+        };
+        found(Source::Claim(claim), has_words, one)
     }))
 }
 
@@ -695,7 +750,7 @@ fn rank_passages<'a>(
     let candidates = passages.iter().map(|hit| {
         let place = hit.lexical_rank.into_iter().chain(hit.semantic_rank).min();
         Candidate {
-            candidate_key: hit.id.to_string(),
+            candidate_key: hit.id.to_string().into(),
             payload: hit,
             strength: Some(EvidenceStrength::Attested),
             valid_at: None,
@@ -726,7 +781,7 @@ fn words_first<'a>(found: impl Iterator<Item = Found<'a>>) -> Vec<Found<'a>> {
     found
 }
 
-fn found<T>(source: Source<'_>, has_words: bool, ranked: RankedItem<T>) -> Found<'_> {
+fn found<'a, T>(source: Source<'a>, has_words: bool, ranked: RankedItem<'a, T>) -> Found<'a> {
     Found {
         key: ranked.candidate.candidate_key,
         has_words,

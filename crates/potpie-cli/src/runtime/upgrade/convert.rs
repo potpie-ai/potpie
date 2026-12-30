@@ -22,6 +22,8 @@ use potpie_store_local::adopt::WholePot;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::sources::{has_long_integer, rounded};
+
 type Fields = Map<String, Value>;
 type Properties = BTreeMap<String, Value>;
 
@@ -40,11 +42,25 @@ pub struct Document {
     pub graph_journal: Value,
     /// The records that no pot of the old release showed, as it stored them.
     pub strays: Vec<Value>,
+    /// The graphs in the same database that no release reads by this name.
+    pub others: Vec<String>,
+    /// What the reader found in the graph and this document does not have.
+    pub partial: Vec<String>,
 }
 
 impl Document {
     pub fn has_records(&self) -> bool {
         !self.rows.is_empty() || !self.labels.is_empty() || !self.entity_properties.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_records()
+            && self.graph_revisions.is_empty()
+            && self.mutation_receipts.is_empty()
+            && self.strays.is_empty()
+            && self.others.is_empty()
+            && self.partial.is_empty()
+            && !self.has_journal()
     }
 
     fn has_journal(&self) -> bool {
@@ -66,6 +82,8 @@ pub struct Records {
     pub graph: Document,
     pub plans: Vec<Value>,
     pub inbox: Vec<Value>,
+    /// What these records do not have in full (`UPG-17`).
+    pub partial: Vec<String>,
 }
 
 /// The names of a pot that were too long, and the ones that they have now.
@@ -79,6 +97,8 @@ pub struct Converted {
     pub to_propose_again: usize,
     /// How many names were too long for the new stores (`UPG-13`).
     pub shortened: usize,
+    /// What the pots do not have in full (`UPG-17`).
+    pub partial: Vec<String>,
 }
 
 pub fn pots(records: Records) -> Result<Converted, String> {
@@ -86,6 +106,7 @@ pub fn pots(records: Records) -> Result<Converted, String> {
         graph,
         plans,
         inbox,
+        mut partial,
     } = records;
     if graph.schema_version.is_some_and(|version| version != 1) {
         return Err("the graph is in a version that no release wrote".to_owned());
@@ -94,12 +115,13 @@ pub fn pots(records: Records) -> Result<Converted, String> {
         return Err("the graph has a commit journal, which this release cannot convert".to_owned());
     }
     let mut pots: BTreeMap<String, WholePot> = BTreeMap::new();
-    entities(&graph, &mut pots)?;
+    entities(&graph, &mut pots, &mut partial)?;
     let mut ids = BTreeSet::new();
     for (at, row) in graph.rows.into_iter().enumerate() {
-        let (claim, lost) = claim(row, at, &mut ids).map_err(|why| format!("claim {at}: {why}"))?;
+        let (claim, lost) =
+            claim(row, at, &mut ids, &mut partial).map_err(|why| format!("claim {at}: {why}"))?;
         let pot = pots.entry(claim.pot_id.clone()).or_default();
-        keep(pot, "claim", &claim.record_id, lost.into());
+        keep(pot, "claim", &claim.record_id, lost.into(), &mut partial);
         pot.claims.push(claim);
     }
     for (id, revision) in graph.graph_revisions {
@@ -108,7 +130,13 @@ pub fn pots(records: Records) -> Result<Converted, String> {
     for stored in &graph.mutation_receipts {
         let receipt = receipt(stored).ok_or_else(|| format!("unreadable receipt: {stored}"))?;
         let pot = pots.entry(receipt.pot_id.0.clone()).or_default();
-        keep(pot, "receipt", receipt.mutation_id.as_str(), stored.clone());
+        keep(
+            pot,
+            "receipt",
+            receipt.mutation_id.as_str(),
+            stored.clone(),
+            &mut partial,
+        );
         pot.revision = pot.revision.max(receipt.revision);
         pot.receipts.push(receipt);
     }
@@ -116,7 +144,7 @@ pub fn pots(records: Records) -> Result<Converted, String> {
     let mut names = BTreeMap::new();
     for (id, pot) in &mut pots {
         ends(id, pot);
-        let (found, count) = shorten(pot);
+        let (found, count) = shorten(pot, &mut partial);
         shortened += count;
         names.insert(id.clone(), found);
     }
@@ -124,7 +152,7 @@ pub fn pots(records: Records) -> Result<Converted, String> {
         let stored = item;
         let item = inbox_item(item).ok_or_else(|| format!("unreadable inbox item: {item}"))?;
         let pot = pots.entry(item.pot_id.0.clone()).or_default();
-        keep(pot, "inbox", &item.item_id, stored.clone());
+        keep(pot, "inbox", &item.item_id, stored.clone(), &mut partial);
         pot.inbox.push(item);
     }
     let mut reproposed = 0;
@@ -152,7 +180,13 @@ pub fn pots(records: Records) -> Result<Converted, String> {
             let stored = &*stored;
             let plan = plan(stored, &view)
                 .ok_or_else(|| format!("unreadable plan {}", stored["plan_id"]))?;
-            keep(pot, "plan", plan.0.plan_id.as_str(), original.clone());
+            keep(
+                pot,
+                "plan",
+                plan.0.plan_id.as_str(),
+                original.clone(),
+                &mut partial,
+            );
             let ended = ["invalid", "conflict", "committed", "expired", "abandoned"];
             let was_open = text(stored, "status").is_some_and(|one| !ended.contains(&one));
             reproposed += usize::from(was_open && plan.0.status == PlanStatus::Conflict);
@@ -179,20 +213,41 @@ pub fn pots(records: Records) -> Result<Converted, String> {
         pots,
         to_propose_again: reproposed,
         shortened,
+        partial,
     })
 }
 
 /// Keeps what an old record had and its new form cannot hold, under
 /// `<kind>/<id>` in the pot's legacy table (`UPG-14`). An empty object is
-/// nothing, and a second value of one record joins the first.
-fn keep(pot: &mut WholePot, kind: &str, id: &str, value: Value) {
+/// nothing. Two entities can share an ID. The first value then stays, and the
+/// table does not say which of the two had what.
+fn keep(pot: &mut WholePot, kind: &str, id: &str, value: Value, partial: &mut Vec<String>) {
     if value.as_object().is_some_and(Map::is_empty) {
         return;
     }
     let key = format!("{kind}/{id}");
-    match (pot.legacy.get_mut(&key), value) {
-        (Some(Value::Object(kept)), Value::Object(more)) => kept.extend(more),
-        (_, value) => drop(pot.legacy.insert(key, value)),
+    let Some(kept) = pot.legacy.get_mut(&key) else {
+        pot.legacy.insert(key, value);
+        return;
+    };
+    if *kept == value {
+        return;
+    }
+    partial.push(format!("what each {kind} with the shared ID {id} had"));
+    if let (Value::Object(kept), Value::Object(more)) = (kept, value) {
+        for (name, value) in more {
+            kept.entry(name).or_insert(value);
+        }
+    }
+}
+
+/// Adds a property that the upgrade makes. An old one of that name goes.
+fn mark(properties: &mut Properties, name: &str, value: Value, partial: &mut Vec<String>) {
+    let old = properties.insert(name.to_owned(), value);
+    if old.is_some_and(|old| properties[name] != old) {
+        partial.push(format!(
+            "a property named {name}, a name that the upgrade uses"
+        ));
     }
 }
 
@@ -255,6 +310,7 @@ fn entity(
     key: &str,
     labels: &[String],
     mut properties: Properties,
+    partial: &mut Vec<String>,
 ) -> (GraphEntity, Map<String, Value>) {
     let given = given_ids(&properties);
     let id = take_id(&mut properties);
@@ -274,7 +330,7 @@ fn entity(
         known.extend(entity_key_prefix(key).and_then(EntityLabel::from_prefix));
     }
     if !unknown.is_empty() {
-        properties.insert("legacy_labels".to_owned(), unknown.into());
+        mark(&mut properties, "legacy_labels", unknown.into(), partial);
     }
     let entity = GraphEntity {
         key: EntityKey(key.to_owned()),
@@ -285,21 +341,35 @@ fn entity(
     (entity, lost)
 }
 
-fn entities(graph: &Document, pots: &mut BTreeMap<String, WholePot>) -> Result<(), String> {
-    let mut found: BTreeMap<(&str, &str), (&[String], Properties)> = BTreeMap::new();
+fn entities(
+    graph: &Document,
+    pots: &mut BTreeMap<String, WholePot>,
+    partial: &mut Vec<String>,
+) -> Result<(), String> {
+    type Parts<'a> = (Option<&'a [String]>, Option<&'a Properties>);
+    let mut found: BTreeMap<(&str, &str), Parts<'_>> = BTreeMap::new();
+    let mut twice = |key: &str| partial.push(format!("two versions of the entity {key}"));
     for (pot, key, labels) in &graph.labels {
-        found.entry((pot, key)).or_default().0 = labels;
+        let old = found.entry((pot, key)).or_default().0.replace(labels);
+        if old.is_some_and(|old| old != labels) {
+            twice(key);
+        }
     }
     for (pot, key, properties) in &graph.entity_properties {
-        found.entry((pot, key)).or_default().1 = properties.clone();
+        let old = found.entry((pot, key)).or_default().1.replace(properties);
+        if old.is_some_and(|old| old != properties) {
+            twice(key);
+        }
     }
     for ((pot, key), (labels, properties)) in found {
+        let (labels, properties) = (labels.unwrap_or(&[]), properties.cloned());
+        let properties = properties.unwrap_or_default();
         if properties.get("retired") == Some(&Value::Bool(true)) {
             return Err(format!("entity {key} was undone by a journal"));
         }
-        let (entity, lost) = entity(pot, key, labels, properties);
+        let (entity, lost) = entity(pot, key, labels, properties, partial);
         let pot = pots.entry(pot.to_owned()).or_default();
-        keep(pot, "entity", &entity.record_id, lost.into());
+        keep(pot, "entity", &entity.record_id, lost.into(), partial);
         pot.entities.push(entity);
     }
     Ok(())
@@ -313,7 +383,7 @@ fn ends(id: &str, pot: &mut WholePot) {
     let missing: BTreeSet<_> = named.filter(|key| !there.contains(*key)).cloned().collect();
     let made = missing
         .iter()
-        .map(|key| entity(id, key, &[], Properties::new()).0);
+        .map(|key| entity(id, key, &[], Properties::new(), &mut Vec::new()).0);
     let made: Vec<_> = made.collect();
     pot.entities.extend(made);
 }
@@ -321,7 +391,7 @@ fn ends(id: &str, pot: &mut WholePot) {
 /// Shortens every name that is too long for a key of the new stores, and keeps
 /// the full one as a property (`UPG-13`). Returns the new names, also of claim
 /// keys, and how many names the user knows are among them.
-fn shorten(pot: &mut WholePot) -> (Names, usize) {
+fn shorten(pot: &mut WholePot, partial: &mut Vec<String>) -> (Names, usize) {
     let is_long = |name: &&String| name.len() > MAX_NAME_BYTES;
     let keys = pot.entities.iter().map(|one| &one.key.0).filter(is_long);
     let mut names: Names = keys
@@ -347,9 +417,7 @@ fn shorten(pot: &mut WholePot) -> (Names, usize) {
     for entity in &mut pot.entities {
         if let Some(short) = names.get(&entity.key.0) {
             let long = std::mem::replace(&mut entity.key.0, short.clone());
-            entity
-                .properties
-                .insert("legacy_key".to_owned(), long.into());
+            mark(&mut entity.properties, "legacy_key", long.into(), partial);
         }
     }
     for claim in &mut pot.claims {
@@ -368,7 +436,7 @@ fn shorten(pot: &mut WholePot) -> (Names, usize) {
                 Some((one, short))
             }) {
                 let long = std::mem::replace(name, short.clone());
-                claim.properties.insert(kept.to_owned(), long.into());
+                mark(&mut claim.properties, kept, long.into(), partial);
             }
         }
         // A new write of the same claim gets this key.
@@ -377,9 +445,12 @@ fn shorten(pot: &mut WholePot) -> (Names, usize) {
             if new != claim.claim_key {
                 let old = std::mem::replace(&mut claim.claim_key, new.clone());
                 names.insert(old.clone(), new);
-                claim
-                    .properties
-                    .insert("legacy_claim_key".to_owned(), old.into());
+                mark(
+                    &mut claim.properties,
+                    "legacy_claim_key",
+                    old.into(),
+                    partial,
+                );
             }
         }
     }
@@ -422,6 +493,7 @@ fn claim(
     mut row: Fields,
     at: usize,
     ids: &mut BTreeSet<String>,
+    partial: &mut Vec<String>,
 ) -> Result<(ClaimRow, Map<String, Value>), String> {
     let mut lost = Map::new();
     let mut written = Map::new();
@@ -467,12 +539,20 @@ fn claim(
         None => None,
         Some(value) => Some(value.as_f64().ok_or("confidence is not a number")?),
     };
-    let retired = take("retired").is_some_and(|value| value == true);
+    let retired = match take("retired") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("retired is {value}"))?,
+    };
     let mut list = |name: &str| match take(name) {
         None => Ok(Vec::new()),
         Some(Value::Array(list)) => Ok(list),
         // FalkorDB holds no list of maps, so it is there as text.
         Some(Value::String(text)) => {
+            if has_long_integer(text.as_bytes()).unwrap_or(true) {
+                partial.push(rounded(&format!("{name} of a claim")));
+            }
             serde_json::from_str(&text).map_err(|error| format!("{name}: {error}"))
         }
         Some(other) => Err(format!("{name} is {other}")),
@@ -515,7 +595,12 @@ fn claim(
         .unwrap_or_else(derived);
     if !ids.insert(record_id.clone()) {
         // Two rows shared one ID. The first keeps it.
-        properties.insert("legacy_record_id".to_owned(), record_id.into());
+        mark(
+            &mut properties,
+            "legacy_record_id",
+            record_id.into(),
+            partial,
+        );
         record_id = derived();
         ids.insert(record_id.clone());
     }
@@ -537,7 +622,7 @@ fn claim(
         ),
     ] {
         if let Some(old) = old.filter(|_| !is_known) {
-            properties.insert(name.to_owned(), old.into());
+            mark(&mut properties, name, old.into(), partial);
         }
     }
     let claim_key = claim_key.unwrap_or_else(|| {

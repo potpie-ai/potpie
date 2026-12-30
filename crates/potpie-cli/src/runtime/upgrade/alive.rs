@@ -59,6 +59,21 @@ pub fn stop_graph_server(file: &Path) -> Result<(), UpgradeError> {
     let pid = pid.and_then(|text| text.trim().parse::<u32>().ok());
     let runs = |pid: u32| command_of(pid).is_some_and(|command| command.contains("redis"));
     if let Some(pid) = pid.filter(|pid| runs(*pid)) {
+        // In a copy of a home, these are the settings of the server of the
+        // first one, which saves there. A folder that moved is not there.
+        let own = file.parent().and_then(|own| fs::canonicalize(own).ok());
+        let saves_to = settings["dbdir"].as_str().map(Path::new);
+        let other = saves_to.filter(|to| to.is_dir() && fs::canonicalize(to).ok() != own);
+        if let Some(other) = other {
+            let message = format!(
+                "a FalkorDB Lite server (pid {pid}) keeps the graph of {}, and {} is a copy of \
+                 it, so writes can be missing",
+                other.display(),
+                file.display()
+            );
+            return Err(UpgradeError::new("old_graph_unsaved", message)
+                .next("end that process, which saves its graph, and copy the home again"));
+        }
         let is_free = settings["unixsocket"].as_str().is_some_and(save_and_stop);
         if !is_free {
             let message = format!("a FalkorDB Lite server (pid {pid}) has the graph open");

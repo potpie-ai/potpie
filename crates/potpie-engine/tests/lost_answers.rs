@@ -2,7 +2,7 @@
 //! twice, and never makes the engine say that a landed change failed.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
@@ -10,6 +10,7 @@ use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::{
     CommitHeader, JournalState, ResourceGuard, RestorePlan, RestorePreview,
 };
+use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::EntityLabel;
 use potpie_core::protocol::{decode_payload, BoundaryError, Operation, RetryPosture};
 use potpie_core::snapshot::SnapshotV2;
@@ -169,20 +170,109 @@ impl GraphJournal for Flaky {
     }
 }
 
-fn pot() -> (Arc<Flaky>, ScopedPot) {
-    let graph = Arc::new(Flaky {
-        store: MemoryGraphStore::new(),
-        next: AtomicU8::new(WORKS),
-    });
+/// Plans that land together with their change, as in a store that keeps both.
+struct Together {
+    graph: Arc<Flaky>,
+    store: MemoryPlanStore,
+    next: AtomicU8,
+    /// How many plans were added without their change.
+    apart: AtomicUsize,
+}
+
+impl PlanStore for Together {
+    fn add(
+        &self,
+        plan: &PlanRecord,
+        change: &MutationBatch,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        self.apart.fetch_add(1, Ordering::SeqCst);
+        self.store.add(plan, change)
+    }
+
+    fn add_and_apply(
+        &self,
+        _: &dyn GraphStore,
+        plan: &PlanRecord,
+        mutation: &PreparedMutation,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        let fault = self.next.swap(WORKS, Ordering::SeqCst);
+        if fault == FAILS {
+            return gone();
+        }
+        if let Some(owner) = self.store.add(plan, &mutation.batch)? {
+            return Ok(Some(owner));
+        }
+        let (pot, expected) = (&plan.pot_id, plan.expected_revision);
+        let applied = self
+            .graph
+            .compare_and_apply(pot, expected, mutation, None)?;
+        let landed = plan.landed_at(applied.revision);
+        assert!(self.store.compare_and_set(plan, &landed)?);
+        match fault {
+            LOSES_ANSWER => gone(),
+            _ => Ok(Some(landed)),
+        }
+    }
+
+    pass! {
+        get(pot: &PotId, id: &PlanId) -> Result<Option<PlanRecord>, StoreError>;
+        list(pot: &PotId) -> Result<Vec<PlanRecord>, StoreError>;
+        change(pot: &PotId, id: &PlanId) -> Result<Option<MutationBatch>, StoreError>;
+        owner_of(pot: &PotId, key: &str) -> Result<Option<PlanRecord>, StoreError>;
+        compare_and_set(from: &PlanRecord, to: &PlanRecord) -> Result<bool, StoreError>;
+    }
+}
+
+/// PLN-12: a store that fails in the one transaction leaves the answer to the
+/// separate steps, which write the change if it is not there.
+#[test]
+fn a_write_that_fails_at_once_lands_once_in_steps() {
+    for fault in [WORKS, FAILS, LOSES_ANSWER] {
+        for key in [Value::Null, json!("k")] {
+            let graph = Arc::new(Flaky {
+                store: MemoryGraphStore::new(),
+                next: AtomicU8::new(WORKS),
+            });
+            let plans = Arc::new(Together {
+                graph: graph.clone(),
+                store: MemoryPlanStore::new(),
+                next: AtomicU8::new(fault),
+                apart: AtomicUsize::new(0),
+            });
+            let pot = pot_of(graph, plans.clone());
+            let mut request = uses("service:a");
+            request["mutation"]["idempotency_key"] = key;
+            let answer = ask(&pot, "mutate", request).unwrap();
+            assert_eq!(answer["status"], "applied", "{answer}");
+            assert_eq!(claims(&pot), 1);
+            let apart = plans.apart.load(Ordering::SeqCst);
+            assert_eq!(apart, usize::from(fault != WORKS));
+            let stored = plans.list(&"pot".into()).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].status, PlanStatus::Committed);
+        }
+    }
+}
+
+fn pot_of(graph: Arc<Flaky>, plans: Arc<dyn PlanStore>) -> ScopedPot {
     let engine = Engine::new(Stores {
-        graph: graph.clone(),
-        plans: Arc::new(MemoryPlanStore::new()),
+        graph,
+        plans,
         embedder: None,
         inbox: None,
         resources: None,
         profile: "memory",
     });
-    (graph, engine.pot("pot".into(), "test"))
+    engine.pot("pot".into(), "test")
+}
+
+fn pot() -> (Arc<Flaky>, ScopedPot) {
+    let graph = Arc::new(Flaky {
+        store: MemoryGraphStore::new(),
+        next: AtomicU8::new(WORKS),
+    });
+    let pot = pot_of(graph.clone(), Arc::new(MemoryPlanStore::new()));
+    (graph, pot)
 }
 
 fn ask(pot: &ScopedPot, operation: &str, payload: Value) -> Result<Value, BoundaryError> {

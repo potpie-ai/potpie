@@ -157,8 +157,11 @@ fn check(home: &Path) -> usize {
         for (subject, score) in own {
             match (score, wanted[subject]) {
                 (Some(own), Some(wanted)) => {
+                    // The memory store keeps floats. R8 rounds each coordinate
+                    // by at most 0.5 / (127 * 254); the three-token unit query
+                    // has L1 norm at most sqrt(3). Include float roundoff.
                     assert!(
-                        (own - wanted).abs() < 1e-5,
+                        (own - wanted).abs() < 2.8e-5,
                         "{subject}: {own}, not {wanted}"
                     );
                 }

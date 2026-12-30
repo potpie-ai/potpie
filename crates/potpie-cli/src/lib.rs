@@ -37,3 +37,9 @@
 
 pub mod daemon;
 pub mod runtime;
+
+// Both programs run on a threaded runtime, where the system allocator of glibc
+// takes a lock for every call. Reads that build many rows spend most of their
+// time there, so the programs link an allocator that keeps a heap per thread.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

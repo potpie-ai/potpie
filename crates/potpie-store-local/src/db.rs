@@ -9,23 +9,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use heed::byteorder::BE;
-use heed::types::{Bytes, Str, I64, U32, U64};
+use heed::types::{Bytes, Str, Unit, I64, U32, U64};
 use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoRange, RoTxn, RwTxn, WithoutTls};
 use potpie_core::claims::{ClaimInterval, UtcMicros};
 use potpie_core::identity::pot_dir_name;
 use potpie_core::journal::{JournalLimits, JournalState};
-use potpie_store::{ClaimFacts, DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
+use potpie_store::{DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
 use roaring::RoaringBitmap;
 
+use crate::codec;
+use crate::retrieval::KeptPages;
+
 /// Named database capacity for one LMDB environment.
-pub const MAX_NAMED_DBS: u32 = 22;
+pub const MAX_NAMED_DBS: u32 = 25;
 /// How many reads all processes together can have open on one pot. LMDB allows
 /// 126 by default, and the engine runs two for each core. The process that opens
 /// a pot first sets the size for all that join it.
 const MAX_READERS: u32 = 1024;
-/// Bound on retries after map size changes.
-pub const MAX_MAP_RESIZE_ATTEMPTS: usize = 8;
+/// Upper bound on attempts to double a nonempty map, including the attempt
+/// that overflows. Taking over another process's map is not a doubling.
+pub const MAX_MAP_RESIZE_ATTEMPTS: usize = usize::BITS as usize;
 const MAX_CACHED_BITMAPS_PER_BUCKET: usize = 4096;
+
+fn doubled_map_size(size: usize) -> Option<usize> {
+    size.checked_mul(2).filter(|&next| next > size)
+}
+
+fn map_exhausted() -> StoreError {
+    StoreError::Internal("cannot double the LMDB map size".into())
+}
 
 /// Secondary index used to cache sets of claim ordinals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +104,9 @@ impl HotBitmapCache {
 pub struct PotDb {
     /// Pot assigned to this environment.
     pub pot_id: String,
-    /// Shared LMDB environment for transactions.
+    /// Shared LMDB environment for transactions. Use `read_txn`, `write_txn`
+    /// and `force_sync` on `PotDb` when shared. Direct access bypasses the
+    /// resize gate.
     pub env: Env<WithoutTls>,
     /// Metadata such as revision and allocation counters.
     pub meta: Database<Str, Bytes>,
@@ -116,7 +130,8 @@ pub struct PotDb {
     pub idx_minority: Database<Str, Bytes>,
     /// Execution receipts for replay checks.
     pub receipts: Database<Str, Bytes>,
-    /// The header of each commit, under its sequence number.
+    /// The header of each commit, under its sequence number. [`crate::journal`]
+    /// says how this table and the two like it keep their values.
     pub commits: Database<U64<BE>, Bytes>,
     /// What each commit changed, under the sequence number of the commit.
     pub commit_deltas: Database<U64<BE>, Bytes>,
@@ -138,15 +153,22 @@ pub struct PotDb {
     /// The start of each claim that has an end, under [`end_entry`]'s key. It is
     /// only as good as [`PotDb::has_every_end`] says (`MAP-3`).
     pub claim_ends: Database<Bytes, I64<BE>>,
+    /// Secondary indexes for exact questions (`MAP-4`).
+    pub(crate) claim_starts: Database<Bytes, Unit>,
+    pub(crate) idx_service: Database<Str, Bytes>,
+    pub(crate) claim_ranks: Database<U32<BE>, Bytes>,
+    pub(crate) retrieval_checked: OnceLock<()>,
+    /// Shortlists for standing questions, of one revision (`MAP-5`).
+    pub(crate) kept_pages: KeptPages,
     /// What an upgrade read from a Python release and could not put anywhere
     /// else, as JSON under `<kind>/<id>` (`UPG-14`). Only an upgrade writes it.
     pub legacy: Database<Str, Bytes>,
     /// Revision-keyed hot RoaringBitmap cache invalidated on every write commit.
     bitmap_cache: RwLock<HotBitmapCache>,
     write_epoch: AtomicU64,
-    /// Held by every transaction of this process, and alone while the map gets
-    /// another size.
-    resize_gate: RwLock<()>,
+    /// Shared by transactions and syncs, exclusive during resize. LMDB unmaps
+    /// before remapping, so a failed resize makes this handle unusable.
+    resize_gate: RwLock<Result<(), StoreError>>,
     last_used: AtomicU64,
 }
 
@@ -246,17 +268,23 @@ impl PotDb {
             .create_database(&mut wtxn, Some("claim_pending"))
             .map_err(map_heed_err)?;
         wtxn.commit().map_err(map_heed_err)?;
-        // An older build made the pots that lack this table, and one of them can
-        // have a full map.
-        let (claim_ends, legacy) = loop {
+        // An older build can leave a pot without these tables and a full map.
+        let (claim_ends, claim_starts, idx_service, claim_ranks, legacy) = loop {
             let made = env.write_txn().and_then(|mut wtxn| {
-                let ends = env.create_database(&mut wtxn, Some("claim_ends"))?;
-                let legacy = env.create_database(&mut wtxn, Some("legacy"))?;
+                let tables = (
+                    env.create_database(&mut wtxn, Some("claim_ends"))?,
+                    env.create_database(&mut wtxn, Some("claim_starts"))?,
+                    env.create_database(&mut wtxn, Some("idx_service"))?,
+                    env.create_database(&mut wtxn, Some("claim_ranks"))?,
+                    env.create_database(&mut wtxn, Some("legacy"))?,
+                );
                 wtxn.commit()?;
-                Ok((ends, legacy))
+                Ok(tables)
             });
             let size = match made {
-                Err(heed::Error::Mdb(MdbError::MapFull)) => env.info().map_size * 2,
+                Err(heed::Error::Mdb(MdbError::MapFull)) => {
+                    doubled_map_size(env.info().map_size).ok_or_else(map_exhausted)?
+                }
                 Err(heed::Error::Mdb(MdbError::MapResized)) => 0,
                 made => break made.map_err(map_heed_err)?,
             };
@@ -290,15 +318,25 @@ impl PotDb {
             idx_word,
             claim_pending,
             claim_ends,
+            claim_starts,
+            idx_service,
+            claim_ranks,
+            retrieval_checked: OnceLock::new(),
+            kept_pages: KeptPages::default(),
             legacy,
             bitmap_cache: RwLock::new(HotBitmapCache::default()),
             write_epoch: AtomicU64::new(1),
-            resize_gate: RwLock::new(()),
+            resize_gate: RwLock::new(Ok(())),
             last_used: AtomicU64::new(0),
         };
         // A pot with a claim that cannot be read, or on a full disk, still opens.
         // Its questions then read the claims themselves.
         let _ = db.complete_ends();
+        // Start new pots indexed. Don't charge every daemon startup for
+        // decoding every claim of every older pot.
+        if db.read_txn(|txn| db.claims.is_empty(txn).map_err(map_heed_err))? {
+            db.prepare_retrieval();
+        }
         Ok(db)
     }
 
@@ -317,6 +355,20 @@ impl PotDb {
             .map_err(TxnErr::from_heed)
     }
 
+    /// What `claim_ends` has to hold.
+    pub(crate) fn wanted_ends(
+        &self,
+        txn: &RoTxn<'_>,
+    ) -> Result<BTreeMap<TimeKey, i64>, StoreError> {
+        let mut ends = BTreeMap::new();
+        for ordinal in &read_bitmap(&self.idx_minority, txn, "_invalidated")? {
+            if let Some(bytes) = self.claims.get(txn, &ordinal).map_err(map_heed_err)? {
+                ends.extend(end_entry(read_interval(ordinal, bytes)?, ordinal));
+            }
+        }
+        Ok(ends)
+    }
+
     /// Makes `claim_ends` again if an older build wrote to the pot.
     fn complete_ends(&self) -> Result<(), StoreError> {
         if self.read_txn(|rtxn| self.has_every_end(rtxn))? {
@@ -327,13 +379,7 @@ impl PotDb {
             if self.has_every_end(wtxn)? {
                 return Ok(());
             }
-            let mut ends = BTreeMap::new();
-            for ordinal in &read_bitmap(&self.idx_minority, wtxn, "_invalidated")? {
-                let stored = self.claims.get(wtxn, &ordinal);
-                if let Some(bytes) = stored.map_err(TxnErr::from_heed)? {
-                    ends.extend(end_entry(read_interval(ordinal, bytes)?, ordinal));
-                }
-            }
+            let ends = self.wanted_ends(wtxn)?;
             self.claim_ends.clear(wtxn).map_err(TxnErr::from_heed)?;
             for (key, start) in &ends {
                 self.claim_ends
@@ -350,7 +396,7 @@ impl PotDb {
         txn: &'txn RoTxn<'_>,
         at: UtcMicros,
     ) -> Result<RoRange<'txn, Bytes, I64<BE>>, StoreError> {
-        let last = end_key(at, u32::MAX);
+        let last = time_key(at, u32::MAX);
         let after = (Bound::Excluded(&last[..]), Bound::Unbounded);
         self.claim_ends.range(txn, &after).map_err(map_heed_err)
     }
@@ -388,10 +434,13 @@ impl PotDb {
         Ok(bm)
     }
 
-    fn gate(&self) -> RwLockReadGuard<'_, ()> {
-        self.resize_gate
+    fn gate(&self) -> Result<RwLockReadGuard<'_, Result<(), StoreError>>, StoreError> {
+        let gate = self
+            .resize_gate
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        gate.clone()?;
+        Ok(gate)
     }
 
     /// Reads in one transaction. `read` must not wait for the vector files
@@ -401,14 +450,15 @@ impl PotDb {
         F: FnOnce(&RoTxn<'_>) -> Result<T, StoreError>,
     {
         loop {
-            let gate = self.gate();
+            let gate = self.gate()?;
             match self.env.read_txn() {
                 Ok(txn) => return read(&txn),
                 Err(heed::Error::Mdb(MdbError::MapResized)) => {}
                 Err(error) => return Err(map_heed_err(error)),
             }
+            let size = self.env.info().map_size;
             drop(gate);
-            self.adopt_map()?;
+            self.resize_map(size, 0)?;
         }
     }
 
@@ -418,8 +468,9 @@ impl PotDb {
     where
         F: FnMut(&mut RwTxn<'_>) -> Result<T, TxnErr>,
     {
-        for _ in 0..MAX_MAP_RESIZE_ATTEMPTS {
-            let gate = self.gate();
+        // A whole pot can take many doublings. Retry only with a larger map.
+        loop {
+            let gate = self.gate()?;
             let size = self.env.info().map_size;
             let written = match self.env.write_txn() {
                 Ok(mut txn) => match write(&mut txn) {
@@ -437,42 +488,47 @@ impl PotDb {
                     self.write_epoch.fetch_add(1, Ordering::Release);
                     return Ok(value);
                 }
-                Err(TxnErr::MapFull) => self.grow_map(size)?,
-                Err(TxnErr::MapResized) => self.adopt_map()?,
+                Err(TxnErr::MapFull) => {
+                    self.resize_map(size, doubled_map_size(size).ok_or_else(map_exhausted)?)?
+                }
+                Err(TxnErr::MapResized) => self.resize_map(size, 0)?,
                 Err(TxnErr::Store(error)) => return Err(error),
             }
         }
-        Err(StoreError::Internal(
-            "the LMDB map is still too small after every attempt to grow it".into(),
-        ))
     }
 
-    /// Doubles the map, unless another thread did so since it had `size`.
-    fn grow_map(&self, size: usize) -> Result<(), StoreError> {
-        let _alone = self
+    /// Grow from `size` to `next`, or adopt another process's size (`next == 0`).
+    fn resize_map(&self, size: usize, next: usize) -> Result<(), StoreError> {
+        let mut gate = self
             .resize_gate
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        self.env.clear_stale_readers().map_err(map_heed_err)?;
-        if self.env.info().map_size > size {
+        gate.clone()?;
+        let info = self.env.info();
+        // Another thread got here first. Even resize(0) could undo its growth
+        // because LMDB publishes the new size only at the next commit.
+        if info.map_size > size {
             return Ok(());
         }
-        // SAFETY: the gate is held alone, so this process has no transaction.
-        unsafe { self.env.resize(size.saturating_mul(2)) }.map_err(map_heed_err)
-    }
-
-    /// Takes over the size that another process gave the map.
-    fn adopt_map(&self) -> Result<(), StoreError> {
-        let _alone = self
-            .resize_gate
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        // SAFETY: the gate is held alone, so this process has no transaction.
-        unsafe { self.env.resize(0) }.map_err(map_heed_err)
+        if next == 0 {
+            // MapResized means committed pages extend beyond this mapping.
+            // Never adopt a smaller map or spin without making progress.
+            if info.last_page_number < size / self.env.stat().page_size as usize {
+                return Err(StoreError::Internal("no larger LMDB map to adopt".into()));
+            }
+        } else {
+            self.env.clear_stale_readers().map_err(map_heed_err)?;
+        }
+        // SAFETY: every local transaction and sync has left the gate, and no
+        // new one can enter until we record the result of the remap.
+        *gate = unsafe { self.env.resize(next) }.map_err(map_heed_err);
+        gate.clone()
     }
 
     /// Flushes pending LMDB changes to disk.
     pub fn force_sync(&self) -> Result<(), StoreError> {
+        // mdb_env_sync reads the mapped metadata even without a transaction.
+        let _gate = self.gate()?;
         self.env.force_sync().map_err(map_heed_err)
     }
 
@@ -491,13 +547,17 @@ impl PotDb {
     /// Sets the graph version in the current write.
     pub fn write_revision(&self, wtxn: &mut RwTxn<'_>, rev: Revision) -> Result<(), TxnErr> {
         let had_every_end = self.has_every_end(wtxn)?;
+        let indexed = self.has_retrieval(wtxn)?;
         self.meta
             .put(wtxn, "revision", &rev.0.to_le_bytes())
             .map_err(TxnErr::from_heed)?;
-        match had_every_end {
-            true => self.mark_every_end(wtxn),
-            false => Ok(()),
+        if had_every_end {
+            self.mark_every_end(wtxn)?;
         }
+        if indexed {
+            self.mark_retrieval(wtxn)?;
+        }
+        Ok(())
     }
 
     /// Allocates a prefixed identifier within this transaction.
@@ -601,41 +661,48 @@ pub fn map_heed_err(err: heed::Error) -> StoreError {
     StoreError::Internal(format!("LMDB error: {err}"))
 }
 
-/// Sorts by the end, and then by the claim.
-type EndKey = [u8; 12];
+/// Sorts by the time, and then by the claim.
+pub(crate) type TimeKey = [u8; 12];
 
-fn end_key(end: UtcMicros, ordinal: u32) -> EndKey {
+pub(crate) fn time_key(at: UtcMicros, ordinal: u32) -> TimeKey {
     let mut key = [0; 12];
     // With the sign bit flipped, the bytes are in the order of the times.
-    key[..8].copy_from_slice(&(end.0 ^ i64::MIN).to_be_bytes());
+    key[..8].copy_from_slice(&(at.0 ^ i64::MIN).to_be_bytes());
     key[8..].copy_from_slice(&ordinal.to_be_bytes());
     key
 }
 
 /// The entry of a claim in `claim_ends`. No start is the same as the first one.
-pub fn end_entry(interval: ClaimInterval, ordinal: u32) -> Option<(EndKey, i64)> {
+pub fn end_entry(interval: ClaimInterval, ordinal: u32) -> Option<(TimeKey, i64)> {
     let start = interval.valid_at.map_or(i64::MIN, |start| start.0);
-    Some((end_key(interval.end()?, ordinal), start))
+    Some((time_key(interval.end()?, ordinal), start))
+}
+
+pub(crate) fn read_time_key(key: &[u8]) -> Result<(u32, UtcMicros), StoreError> {
+    let parts = key.split_first_chunk::<8>();
+    let parts = parts.and_then(|(time, ordinal)| Some((time, ordinal.try_into().ok()?)));
+    let (time, ordinal) = parts.ok_or_else(|| StoreError::Internal("corrupt claim time".into()))?;
+    Ok((
+        u32::from_be_bytes(ordinal),
+        UtcMicros(i64::from_be_bytes(*time) ^ i64::MIN),
+    ))
 }
 
 /// The claim of an entry, and an interval that holds when the claim does.
 pub fn read_end(key: &[u8], start: i64) -> Result<(u32, ClaimInterval), StoreError> {
-    let parts = key.split_first_chunk::<8>();
-    let parts = parts.and_then(|(end, ordinal)| Some((end, ordinal.try_into().ok()?)));
-    let (end, ordinal) = parts.ok_or_else(|| StoreError::Internal("corrupt claim end".into()))?;
+    let (ordinal, end) = read_time_key(key)?;
     let interval = ClaimInterval {
         valid_at: Some(UtcMicros(start)),
-        invalid_at: Some(UtcMicros(i64::from_be_bytes(*end) ^ i64::MIN)),
+        invalid_at: Some(end),
         valid_until: None,
     };
-    Ok((u32::from_be_bytes(ordinal), interval))
+    Ok((ordinal, interval))
 }
 
 /// The times of a stored claim.
 pub fn read_interval(ordinal: u32, bytes: &[u8]) -> Result<ClaimInterval, StoreError> {
-    let claim: ClaimFacts<'_> = serde_json::from_slice(bytes)
-        .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))?;
-    Ok(claim.interval)
+    codec::claim_interval(bytes)
+        .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))
 }
 
 /// LMDB refuses an empty key and a longer one, so none is stored.
@@ -671,17 +738,20 @@ pub fn read_bitmap(
     }
 }
 
-/// Stores a set of ordinals or removes the key for an empty set.
+/// Stores a set of ordinals or removes the key for an empty set. Claims get
+/// their ordinals in order, so many sets hold long runs, which take a few bytes
+/// each when they are stored as runs.
 pub fn write_bitmap(
     db: &Database<Str, Bytes>,
     wtxn: &mut RwTxn<'_>,
     key: &str,
-    bm: &RoaringBitmap,
+    mut bm: RoaringBitmap,
 ) -> Result<(), TxnErr> {
     if bm.is_empty() {
         db.delete(wtxn, key).map_err(TxnErr::from_heed)?;
         return Ok(());
     }
+    bm.optimize();
     let mut buf = Vec::with_capacity(bm.serialized_size());
     bm.serialize_into(&mut buf)
         .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
@@ -766,5 +836,90 @@ impl PotPool {
             }
         }
         opened.clone()
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// MAP-1: the next retry has more space, or the size cannot be doubled.
+    #[kani::proof]
+    fn growth_never_wraps_or_stalls() {
+        let size: usize = kani::any();
+        match doubled_map_size(size) {
+            Some(next) => assert!(next > size && next - size == size),
+            None => assert!(size == 0 || size > usize::MAX / 2),
+        }
+    }
+
+    /// LMDB compares unsigned bytes, including across the epoch and on ties.
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn claim_end_order_and_round_trip() {
+        let (t, id): (i64, u32) = kani::any();
+        let (other, tie): (i64, u32) = kani::any();
+        let key = time_key(UtcMicros(t), id);
+        assert!((key < time_key(UtcMicros(other), tie)) == ((t, id) < (other, tie)));
+        let start: i64 = kani::any();
+        let Ok((ordinal, interval)) = read_end(&key, start) else {
+            panic!("a generated key must decode");
+        };
+        assert!(ordinal == id);
+        assert!(interval.valid_at == Some(UtcMicros(start)));
+        assert!(interval.end() == Some(UtcMicros(t)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_malformed_claim_end_keys() {
+        for len in [0, 7, 8, 11, 13] {
+            assert!(read_end(&[0; 13][..len], 0).is_err());
+        }
+    }
+
+    #[test]
+    fn transactions_exclude_resize_and_stale_requests_cannot_shrink_the_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = PotDb::open("pot", dir.path(), LocalStoreOptions::default()).unwrap();
+        let size = db.env.info().map_size;
+        db.read_txn(|_| {
+            assert!(db.resize_gate.try_write().is_err());
+            Ok(())
+        })
+        .unwrap();
+        db.write_txn(|_| {
+            assert!(db.resize_gate.try_write().is_err());
+            Ok(())
+        })
+        .unwrap();
+
+        // A writer grew twice before the threads that saw the old size got
+        // the gate. Neither another doubling nor an adoption may undo that.
+        db.resize_map(size, size * 2).unwrap();
+        db.resize_map(size * 2, size * 4).unwrap();
+        db.resize_map(size, size * 2).unwrap();
+        db.resize_map(size, 0).unwrap();
+        assert_eq!(db.env.info().map_size, size * 4);
+        assert!(db.resize_map(size * 4, 0).is_err());
+        assert_eq!(db.env.info().map_size, size * 4);
+    }
+
+    #[test]
+    fn no_access_to_the_mapping_after_a_failed_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = PotDb::open("pot", dir.path(), LocalStoreOptions::default()).unwrap();
+        let size = db.env.info().map_size;
+        // An unaligned size gets a real heed error without exhausting memory.
+        let failed = db.resize_map(size, size + 1);
+        assert!(failed.is_err());
+        assert_eq!(db.read_txn(|_| Ok(())), failed);
+        assert_eq!(db.write_txn(|_| Ok(())), failed);
+        assert_eq!(db.force_sync(), failed);
+        assert_eq!(db.resize_map(size, size * 2), failed);
     }
 }

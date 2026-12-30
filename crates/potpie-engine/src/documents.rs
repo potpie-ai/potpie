@@ -1,6 +1,6 @@
 //! The `resource_*` operations: documents, their claims and their index.
 //!
-//! The rules are `DOC-1` to `DOC-9` in `spec/rust-port/core-invariants.md`. The
+//! The rules are `DOC-1` to `DOC-10` in `spec/rust-port/core-invariants.md`. The
 //! wire calls a document a resource.
 
 use std::collections::{BTreeMap, BTreeSet};

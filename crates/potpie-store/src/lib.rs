@@ -50,6 +50,7 @@ use potpie_core::document::{self, DocumentError, Imported, Manifest, ResourceId,
 use potpie_core::fts::{split_embedding_windows, EMBED_WINDOW_CHARS, EMBED_WINDOW_OVERLAP_CHARS};
 use potpie_core::inbox::refuse_change;
 pub use potpie_core::inbox::{InboxRefusal, InboxStatus};
+use potpie_core::include::Include;
 use potpie_core::inspection::{Drawn, Overview, Walk};
 use potpie_core::journal::{
     AccessLevel, CommitHeader, JournalError, JournalState, ResourceGuard, RestorePlan,
@@ -57,6 +58,7 @@ use potpie_core::journal::{
 };
 use potpie_core::mutations::{batch_fingerprint, MutationBatch, MutationRisk};
 use potpie_core::ontology::EntityLabel;
+use potpie_core::ranking::{FreshnessPreference, ScoreBreakdown};
 use potpie_core::search::QueryWords;
 use potpie_core::snapshot::SnapshotV2;
 use potpie_core::visibility::{Allowed, Origin};
@@ -534,6 +536,10 @@ pub struct ClaimFacts<'a> {
     pub retired: bool,
 }
 
+/// Sees the facts of a claim, and can read the whole row.
+pub type FactVisitor<'a> = dyn FnMut(&ClaimFacts<'_>, &dyn Fn() -> Result<ClaimRow, StoreError>) -> Result<(), StoreError>
+    + 'a;
+
 impl<'a> From<&'a ClaimRow> for ClaimFacts<'a> {
     fn from(claim: &'a ClaimRow) -> Self {
         Self {
@@ -588,18 +594,19 @@ impl ClaimCounter<'_> {
     }
 
     /// Adds one non-retired claim to the running totals.
-    pub fn observe(&mut self, claim: &ClaimRow) {
+    pub fn observe(&mut self, claim: &ClaimFacts<'_>) {
         if claim.retired {
             return;
         }
         self.count(claim.interval);
         for key in [&claim.subject_key, &claim.object_key] {
-            if !self.entities.contains(key.as_str()) {
-                self.entities.insert(Cow::Owned(key.clone()));
+            if !self.entities.contains(key.as_ref()) {
+                self.entities.insert(Cow::Owned(key.to_string()));
             }
         }
-        if !self.predicates.contains(claim.predicate.as_str()) {
-            self.predicates.insert(Cow::Owned(claim.predicate.clone()));
+        if !self.predicates.contains(claim.predicate.as_ref()) {
+            let predicate = claim.predicate.to_string();
+            self.predicates.insert(Cow::Owned(predicate));
         }
     }
 
@@ -705,6 +712,26 @@ pub struct PlanRecord {
     pub expires_at: UtcMicros,
     /// When the plan was started, or else when its status last changed.
     pub updated_at: UtcMicros,
+}
+
+impl PlanRecord {
+    /// What the journal says about the write of the plan. Its time is the start
+    /// of the plan, also for a caller that takes it over.
+    pub fn write_provenance(&self) -> ProvenanceContext {
+        ProvenanceContext {
+            committed_at: Some(self.updated_at),
+            ..self.provenance.clone()
+        }
+    }
+
+    /// The plan after its change landed.
+    pub fn landed_at(&self, revision: Revision) -> Self {
+        Self {
+            status: PlanStatus::Committed,
+            committed_revision: Some(revision),
+            ..self.clone()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -821,6 +848,21 @@ pub trait ClaimQuery: Send + Sync {
         self.find_claims(reader, filter)?
             .into_iter()
             .for_each(visit);
+        Ok(())
+    }
+
+    /// Visits the facts of the same rows, as [`ClaimQuery::visit_claims`] does.
+    /// The second argument of the visitor reads the whole row, which costs much
+    /// more than its facts.
+    fn visit_facts(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        visit: &mut FactVisitor<'_>,
+    ) -> Result<(), StoreError> {
+        for claim in self.find_claims(reader, filter)? {
+            visit(&(&claim).into(), &|| Ok(claim.clone()))?;
+        }
         Ok(())
     }
 
@@ -977,6 +1019,22 @@ pub trait PlanStore: Send + Sync {
         change: &MutationBatch,
     ) -> Result<Option<PlanRecord>, StoreError>;
 
+    /// Adds a new plan, writes its change to `graph` and marks the plan as
+    /// committed, all in one transaction (`PLN-12`). It returns the plan as it
+    /// landed, or the owner of its key as [`PlanStore::add`] does.
+    ///
+    /// `None` means that this store does not keep `graph` too, and nothing is
+    /// stored. The errors are those of [`PlanStore::add`] and of
+    /// [`GraphMutationDoor::compare_and_apply`]. A refusal stores nothing either.
+    fn add_and_apply(
+        &self,
+        _graph: &dyn GraphStore,
+        _plan: &PlanRecord,
+        _mutation: &PreparedMutation,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        Ok(None)
+    }
+
     /// The plan that owns an idempotency key.
     fn owner_of(
         &self,
@@ -1043,6 +1101,33 @@ impl Candidates {
     }
 }
 
+/// An exact read of active claims (RET-5). A service scope has both canonical
+/// names for code and literal starting keys for the topology walk.
+pub struct ExactLookup<'a> {
+    pub families: &'a [Include],
+    pub open: bool,
+    pub services: Vec<String>,
+    pub topology: Option<ClaimPaths>,
+    pub query: &'a str,
+    pub near: Option<Near<'a>>,
+    pub freshness: FreshnessPreference,
+    pub limit: usize,
+}
+
+/// Before applying the shared page budget or merging overlapping families.
+pub struct ClaimPage {
+    pub matches: usize,
+    pub distinct: usize,
+    pub best: Vec<RankedClaim>,
+}
+
+pub struct RankedClaim {
+    pub claim: ClaimRow,
+    pub score: f64,
+    pub breakdown: ScoreBreakdown,
+    pub has_words: bool,
+}
+
 /// The vectors of a pot's claims (`IDX-1` to `IDX-8`).
 ///
 /// A write marks what it changes as pending in its own transaction, so a store
@@ -1102,10 +1187,20 @@ pub trait ClaimIndex: Send + Sync {
         filter: &ClaimQueryFilter,
         lookup: &Lookup<'_>,
     ) -> Result<Candidates, StoreError>;
+
+    /// Return an exact page per claim family, or `None` to rank full rows in
+    /// the engine. The vector cutoff applies to the filter, before the scope.
+    fn exact_pages(
+        &self,
+        _reader: &Reader,
+        _filter: &ClaimQueryFilter,
+        _lookup: &ExactLookup<'_>,
+    ) -> Result<Option<BTreeMap<Include, ClaimPage>>, StoreError> {
+        Ok(None)
+    }
 }
 
-/// The text that the vector of a claim is made from.
-pub fn claim_text(claim: &ClaimRow) -> String {
+fn claim_texts(claim: &ClaimRow) -> impl Iterator<Item = &str> {
     let parts = [
         Some(claim.subject_key.as_str()),
         Some(claim.predicate.as_str()),
@@ -1114,8 +1209,33 @@ pub fn claim_text(claim: &ClaimRow) -> String {
         claim.description.as_deref(),
         claim.environment.as_deref(),
     ];
-    let parts: Vec<_> = parts.into_iter().flatten().collect();
+    parts.into_iter().flatten()
+}
+
+/// The text that the vector of a claim is made from.
+pub fn claim_text(claim: &ClaimRow) -> String {
+    let parts: Vec<_> = claim_texts(claim).collect();
     parts.join(" ")
+}
+
+/// Puts [`claim_text`] in lowercase into `text`, whose memory a caller can use
+/// for one claim after another.
+pub fn claim_text_lowercase(claim: &ClaimRow, text: &mut String) {
+    text.clear();
+    for (at, part) in claim_texts(claim).enumerate() {
+        if at > 0 {
+            text.push(' ');
+        }
+        if part.is_ascii() {
+            let start = text.len();
+            text.push_str(part);
+            text[start..].make_ascii_lowercase();
+        } else {
+            // Not letter by letter, because a sigma at the end of a word has a
+            // form of its own. The space between two parts ends a word.
+            text.push_str(&part.to_lowercase());
+        }
+    }
 }
 
 /// Converts text into vectors of a fixed width for one model identity.

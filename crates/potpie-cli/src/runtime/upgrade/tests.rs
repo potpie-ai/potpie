@@ -10,6 +10,11 @@ use tempfile::TempDir;
 use super::*;
 use crate::runtime::local::open_stores;
 
+mod leftovers;
+mod native;
+#[cfg(unix)]
+mod paths;
+
 const POT_1: &str = "pot_e558ed18112f";
 const POT_3: &str = "pot_a42832706d8a";
 
@@ -41,6 +46,16 @@ fn home(release: &str) -> TempDir {
     dir
 }
 
+/// A home whose upgrade keeps its backup, because only the backup has this row.
+fn home_with_backup(release: &str) -> TempDir {
+    let dir = home(release);
+    let file = dir.path().join("rollback_previews.sqlite");
+    let database = rusqlite::Connection::open(file).unwrap();
+    let rows = "CREATE TABLE previews (id INTEGER); INSERT INTO previews VALUES (1)";
+    database.execute_batch(rows).unwrap();
+    dir
+}
+
 fn old_rows(home: &Path) -> Vec<Value> {
     let graph: Value = read_json(&home.join("graph.json")).unwrap().unwrap();
     graph["rows"].as_array().unwrap().clone()
@@ -52,6 +67,11 @@ fn files(home: &Path) -> BTreeMap<String, String> {
     sources::hash(home, "", &mut found).unwrap();
     found.retain(|name, _| !name.starts_with("/backups"));
     found
+}
+
+/// A message with its paths as they are on Unix. Windows writes them with `\`.
+fn slashed(message: &str) -> String {
+    message.replace('\\', "/")
 }
 
 fn ask(home: &Path, pot: &str, operation: &str, payload: Value) -> Value {
@@ -364,7 +384,8 @@ fn an_upgrade_that_stopped_goes_on() {
         let Found::Current(marker) = find(home).unwrap() else {
             panic!("the switch is gone");
         };
-        assert_eq!(marker.upgrade.unwrap().late, Some(Vec::new()));
+        assert_eq!(marker.upgrade, None);
+        assert!(!home.join("backups").exists());
         assert!(home.join("graph.json").is_dir());
     }
 }
@@ -541,10 +562,9 @@ fn a_write_during_the_upgrade_reaches_the_new_stores() {
     let report = attempt.switch(None, &no_env).unwrap();
     assert_eq!(report.late_writes, ["graph.json", "graph_inbox.json"]);
     assert_eq!(report.claims, claims + 1);
-    assert_eq!(
-        fs::read(report.backup.join("graph.json")).unwrap(),
-        written.to_string().as_bytes()
-    );
+    // The second conversion was compared too, so nothing is only in the backup.
+    assert_eq!(report.backup, None);
+    assert!(!home.join("backups").exists());
     let options = LocalStoreOptions::default();
     let store = LmdbStore::open(home.join(STORES).join("graphs"), options).unwrap();
     let whole = store.whole(&PotId(POT_3.to_owned())).unwrap();
@@ -573,7 +593,7 @@ fn a_file_that_is_new_during_the_upgrade_is_never_lost() {
         (&named, true, &at_outside),
     ];
     for (name, is_graph, env) in cases {
-        let dir = home("2.1.0");
+        let dir = home_with_backup("2.1.0");
         let home = &fs::canonicalize(dir.path()).unwrap();
         let file = home.join(name);
         remove(&home.join("graph_inbox.json")).unwrap();
@@ -607,7 +627,7 @@ fn a_file_that_is_new_during_the_upgrade_is_never_lost() {
 #[test]
 fn a_restore_gives_the_old_home_until_there_is_a_new_write() {
     for (release, pot) in [("2.0.0", POT_1), ("2.1.0", POT_3)] {
-        let dir = home(release);
+        let dir = home_with_backup(release);
         let before = files(dir.path());
         assert_eq!(restore(dir.path()).unwrap_err().code, "no_backup");
         upgrade(dir.path(), None, &no_env).unwrap();
@@ -640,7 +660,7 @@ fn a_home_in_use_or_from_the_future_is_left_alone() {
     drop(daemon);
     assert_eq!(files(dir.path()), before);
 
-    let marker = br#"{"format": 5, "written_by": "potpie 9"}"#;
+    let marker = br#"{"format": 6, "written_by": "potpie 9"}"#;
     fs::write(dir.path().join(FORMAT_FILE), marker).unwrap();
     for refused in [
         stores_folder(dir.path()).unwrap_err(),
@@ -651,8 +671,8 @@ fn a_home_in_use_or_from_the_future_is_left_alone() {
 }
 
 #[test]
-fn an_upgrade_needs_room_for_four_copies() {
-    let needed = 4 * 1_000 + SPARE_BYTES;
+fn an_upgrade_needs_room_for_its_copies() {
+    let needed = 1_000 + SPARE_BYTES;
     assert!(check_space(1_000, needed).is_ok());
     let refused = check_space(1_000, needed - 1).unwrap_err();
     assert_eq!(refused.code, "disk_full");
@@ -697,22 +717,25 @@ fn a_graph_that_nobody_can_read_stops_the_upgrade() {
     assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
 }
 
-/// A document without its manifest stops the upgrade, and is not left out.
+/// A document or an older revision without its manifest stops the upgrade, and
+/// is not left out.
 #[test]
 fn a_damaged_document_stops_the_upgrade() {
-    let dir = home("2.1.0");
-    let runbook = dir
-        .path()
-        .join("resources")
-        .join(pot_dir_name(POT_3))
-        .join("runbook");
-    fs::remove_file(runbook.join("meta.json")).unwrap();
-    let before = files(dir.path());
-    let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
-    assert_eq!(refused.code, "old_document_unreadable");
-    assert!(refused.message.contains("runbook"), "{}", refused.message);
-    assert_eq!(files(dir.path()), before);
-    assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
+    for damaged in ["runbook", "runbook/.versions/1"] {
+        let dir = home("2.1.0");
+        let resources = dir.path().join("resources").join(pot_dir_name(POT_3));
+        let folder = resources.join(damaged);
+        fs::create_dir_all(&folder).unwrap();
+        let _ = fs::remove_file(folder.join("meta.json"));
+        fs::write(folder.join("extra.bin"), b"something").unwrap();
+        let before = files(dir.path());
+        let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+        assert_eq!(refused.code, "old_document_unreadable");
+        let missing = format!("{damaged}/meta.json is missing");
+        assert!(slashed(&refused.message).ends_with(&missing), "{refused}");
+        assert_eq!(files(dir.path()), before);
+        assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
+    }
 }
 
 /// An import that stopped leaves `.<slug>.staging.<id>` or `.<slug>.trash.<id>`.
@@ -734,7 +757,7 @@ fn an_upgrade_reads_documents_as_an_import_that_stopped_left_them() {
         (".runbook.staging.abc", true),
         (".runbook.trash.abc", false),
     ] {
-        let dir = home("2.1.0");
+        let dir = home_with_backup("2.1.0");
         let pot = dir.path().join("resources").join(pot_dir_name(POT_3));
         sources::copy(&pot.join("runbook"), &pot.join(left)).unwrap();
         if !live {
@@ -845,8 +868,12 @@ fn a_restore_needs_every_file_of_the_backup() {
     ];
     for name in ["graph.json", "graph_inbox.json", "pots.json", FORMAT_FILE] {
         for (what, damage) in damages {
-            let dir = home("2.1.0");
-            let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+            let dir = home_with_backup("2.1.0");
+            let backup = upgrade(dir.path(), None, &no_env)
+                .unwrap()
+                .unwrap()
+                .backup
+                .unwrap();
             damage(&backup.join(name));
             let before = files(dir.path());
             let refused = restore(dir.path()).unwrap_err();
@@ -869,10 +896,14 @@ fn a_restore_refuses_files_that_the_old_home_did_not_have() {
         ("graph_plans.sqlite-wal", b"a write"),
         ("resources/pot-new/meta.json", b"{}"),
     ] {
-        let dir = home("2.0.0");
+        let dir = home_with_backup("2.0.0");
         remove(&dir.path().join(name)).unwrap();
         let old = files(dir.path());
-        let backup = upgrade(dir.path(), None, &env).unwrap().unwrap().backup;
+        let backup = upgrade(dir.path(), None, &env)
+            .unwrap()
+            .unwrap()
+            .backup
+            .unwrap();
         fs::create_dir_all(backup.join(name).parent().unwrap()).unwrap();
         fs::write(backup.join(name), added).unwrap();
         let before = files(dir.path());
@@ -888,8 +919,9 @@ fn a_restore_refuses_files_that_the_old_home_did_not_have() {
 /// UPG-10: the pot had documents already, so only the new one is damage.
 #[test]
 fn a_restore_refuses_a_document_added_beside_the_old_ones() {
-    let dir = home("2.1.0");
-    let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+    let dir = home_with_backup("2.1.0");
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    let backup = report.backup.unwrap();
     let pot = backup.join("resources").join(pot_dir_name(POT_3));
     assert!(pot.join("runbook/meta.json").is_file());
     sources::copy(&pot.join("runbook"), &pot.join("extra")).unwrap();
@@ -903,8 +935,9 @@ fn a_restore_refuses_a_document_added_beside_the_old_ones() {
 /// UPG-10: a look at the backup, or an old release that ran since, is no damage.
 #[test]
 fn a_restore_allows_files_without_old_data() {
-    let dir = home("2.1.0");
-    let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+    let dir = home_with_backup("2.1.0");
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    let backup = report.backup.unwrap();
     fs::write(backup.join("graph_plans.sqlite-shm"), b"index").unwrap();
     fs::write(backup.join("graph_plans.sqlite-wal"), b"").unwrap();
     fs::write(dir.path().join("nudge_sessions.json"), b"{}").unwrap();
@@ -914,11 +947,15 @@ fn a_restore_allows_files_without_old_data() {
 /// UPG-8: a restore that stopped goes on, and still checks what it moved.
 #[test]
 fn a_restore_that_stopped_goes_on() {
-    let expected = files(home("2.1.0").path()).into_keys();
+    let expected = files(home_with_backup("2.1.0").path()).into_keys();
     let expected: BTreeSet<_> = expected.collect();
     for moved in 0..=OLD.len() {
-        let dir = home("2.1.0");
-        let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+        let dir = home_with_backup("2.1.0");
+        let backup = upgrade(dir.path(), None, &no_env)
+            .unwrap()
+            .unwrap()
+            .backup
+            .unwrap();
         let Found::Current(mut marker) = find(dir.path()).unwrap() else {
             panic!("it was upgraded");
         };
@@ -951,7 +988,7 @@ fn a_restore_that_stopped_goes_on() {
 /// UPG-8: the stores say which pots there are, also without the catalog.
 #[test]
 fn a_restore_sees_a_pot_that_the_catalog_lost() {
-    let dir = home("2.1.0");
+    let dir = home_with_backup("2.1.0");
     upgrade(dir.path(), None, &no_env).unwrap();
     let catalog = LocalPotCatalog::new(dir.path());
     let before = fs::read(catalog.path()).unwrap();
@@ -982,7 +1019,7 @@ fn a_restore_sees_a_pot_that_the_catalog_lost() {
 /// UPG-11: the pots of the new home do not stay beside the old graph.
 #[test]
 fn a_restore_puts_the_pots_and_settings_of_the_old_home_back() {
-    let dir = home("2.1.0");
+    let dir = home_with_backup("2.1.0");
     let before = files(dir.path());
     upgrade(dir.path(), None, &no_env).unwrap();
     let catalog = LocalPotCatalog::new(dir.path());
@@ -994,6 +1031,38 @@ fn a_restore_puts_the_pots_and_settings_of_the_old_home_back() {
     let kept = restored.set_aside.iter();
     let kept: Vec<_> = kept.map(|path| fs::read(path).unwrap()).collect();
     assert!(kept.contains(&changed), "{:?}", restored.set_aside);
+}
+
+/// UPG-3: the server of the home that this one is a copy of has the last writes,
+/// and saves them there.
+#[cfg(unix)]
+#[test]
+fn a_copy_of_a_home_whose_graph_server_runs_is_refused() {
+    use std::os::unix::process::CommandExt;
+
+    let (first, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut server = std::process::Command::new("sleep")
+        .arg0("redis-server")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid_file = first.path().join("redis.pid");
+    fs::write(&pid_file, server.id().to_string()).unwrap();
+    let settings = serde_json::json!({
+        "pidfile": pid_file, "unixsocket": first.path().join("none"), "dbdir": first.path(),
+    });
+    let refused = |home: &Path| {
+        let file = home.join("falkordb.db");
+        fs::write(sources::beside(&file, ".settings"), settings.to_string()).unwrap();
+        alive::stop_graph_server(&file).unwrap_err().code
+    };
+    let codes = [refused(copy.path()), refused(first.path())];
+    let is_alive = server.try_wait().unwrap().is_none();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(is_alive);
+    // Nobody answers for the first one, so somebody else can use it.
+    assert_eq!(codes, ["old_graph_unsaved", "home_in_use"]);
 }
 
 /// UPG-12: `config set` of this release moves the settings into `global`.
@@ -1030,6 +1099,19 @@ fn an_upgrade_asks_which_graph_is_meant() {
     let env = |name: &str| (name == "CONTEXT_ENGINE_BACKEND").then(|| "embedded".to_owned());
     let report = upgrade(dir.path(), None, &env).unwrap().unwrap();
     assert_eq!(report.claims, 3);
+
+    // These have no claims to choose, so they are no reason to ask.
+    for text in [r#"{"graph_revisions":{"one":7}}"#, "damaged"] {
+        let dir = home("2.0.0");
+        fs::write(dir.path().join(CONFIG_FILENAME), settings).unwrap();
+        fs::write(dir.path().join("graph.json"), text).unwrap();
+        let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+        let only = &report.only_in_backup;
+        assert!(
+            only.iter().any(|one| one.starts_with("graph.json")),
+            "{only:?}"
+        );
+    }
 }
 
 /// The reader runs in another folder than the command that names it.

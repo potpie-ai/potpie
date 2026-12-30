@@ -3,10 +3,9 @@
 //! Each pot has a directory with these files:
 //!
 //! - `vectors.sq8`: one `i8` vector for each slot, for the coarse scan
-//! - `vectors.f32`: the same vectors as `f32`, of which a search reads only the
-//!   best candidates of the scan
+//! - `vectors.r8`: signed corrections for rescoring the best SQ8 candidates
 //! - `vectors.slots`: the `u32` ID in each slot, or 0 if the slot is free
-//! - `vectors.meta.json`: the embedder and its size
+//! - `vectors.meta.json`: the layout, embedder and its size
 //! - `vectors.lock`: the lock of the files, which holds their generation
 //! - `vectors.turn`: the turnstile in front of the lock
 //!
@@ -14,7 +13,11 @@
 //! `memory_budget_mb` that `vectors.sq8` exceeds, a scan reads chunks of 4 MiB
 //! and maps nothing.
 
-use std::collections::{BTreeMap, HashMap};
+mod upgrade;
+pub use upgrade::{compare_v4, upgrade_v4};
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 #[cfg(not(unix))]
@@ -29,13 +32,65 @@ use potpie_store::{DurabilityMode, Embedder, LocalStoreOptions, PotId, StoreErro
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-/// How many candidates of the coarse scan are compared exactly.
+/// Minimum number of coarse candidates to rescore at higher precision.
 const RESCORED: usize = 80;
 
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// The ID in a free slot. A block that a power failure left empty reads as free.
 const FREE: u32 = 0;
+
+type Dot = fn(&[i8], &[u8]) -> i32;
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot384(a: &[i8], b: &[u8]) -> i32 {
+    use std::arch::aarch64::*;
+    assert_eq!(a.len(), 384);
+    assert_eq!(b.len(), 384);
+    let mut sums = [vdupq_n_s32(0); 4];
+    for i in 0..24 {
+        // SAFETY: each load ends within the checked 384 bytes.
+        let x = unsafe { vld1q_s8(a.as_ptr().add(i * 16)) };
+        let y = unsafe { vld1q_s8(b.as_ptr().add(i * 16).cast()) };
+        // vdotq_s32 needs Rust 1.98. SAFETY: the caller checked dotprod;
+        // SDOT only changes the four accumulator lanes, not memory or flags.
+        unsafe {
+            std::arch::asm!(
+                "sdot {sum:v}.4s, {x:v}.16b, {y:v}.16b",
+                sum = inout(vreg) sums[i % 4],
+                x = in(vreg) x,
+                y = in(vreg) y,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+    }
+    vaddvq_s32(vaddq_s32(
+        vaddq_s32(sums[0], sums[1]),
+        vaddq_s32(sums[2], sums[3]),
+    ))
+}
+
+fn kernel(_dims: usize) -> Dot {
+    #[cfg(target_arch = "aarch64")]
+    if _dims == 384 && std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: only called after runtime detection.
+        return |a, b| unsafe { dot384(a, b) };
+    }
+    dot_i8_bytes
+}
+
+// The worst retained hit is on top: lowest score, then highest ID.
+type Top = BinaryHeap<(Reverse<i32>, u32, u32)>;
+#[inline]
+fn offer(top: &mut Top, k: usize, id: u32, slot: u32, score: i32) {
+    let item = (Reverse(score), id, slot);
+    if top.len() < k {
+        top.push(item);
+    } else if item < *top.peek().unwrap() {
+        *top.peek_mut().unwrap() = item;
+    }
+}
 
 /// Normalize `v` to unit L2 length and quantize to symmetric `i8` (`[-127, 127]`).
 fn normalize_and_quantize_sq8(v: &[f32]) -> (Vec<f32>, Vec<i8>) {
@@ -82,14 +137,22 @@ fn dot_i8_bytes(query_q: &[i8], raw_slot: &[u8]) -> i32 {
     total
 }
 
-#[inline]
-fn dot_f32_le_bytes(query_unit: &[f32], raw_le: &[u8]) -> f32 {
-    let mut acc = 0.0_f64;
-    for (&q, chunk) in query_unit.iter().zip(raw_le.as_chunks::<4>().0) {
-        let v = f32::from_le_bytes(*chunk);
-        acc += (q as f64) * (v as f64);
-    }
-    acc as f32
+// SQ8 rounds to the nearest integer, so the residual is in [-0.5, 0.5].
+// Reserve the full symmetric signed byte range for that interval.
+fn correction(unit: f32, code: u8) -> u8 {
+    ((unit * 127.0 - code as i8 as f32) * 254.0).round_ties_even() as i8 as u8
+}
+
+fn dot_r8(query: &[f32], codes: &[u8], corrections: &[u8]) -> f32 {
+    query
+        .iter()
+        .zip(codes)
+        .zip(corrections)
+        .map(|((&q, &code), &low)| {
+            let x = code as i8 as f32 + low as i8 as f32 / 254.0;
+            f64::from(q) * f64::from(x / 127.0)
+        })
+        .sum::<f64>() as f32
 }
 
 fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
@@ -154,6 +217,24 @@ struct Binding {
     dims: usize,
 }
 
+// Nest the binding so format-4 readers cannot silently ignore the layout tag.
+#[derive(Serialize, Deserialize)]
+enum Layout {
+    #[serde(rename = "r8")]
+    R8(Option<Binding>),
+}
+
+fn write_binding(dir: &Path, binding: &Option<Binding>) -> Result<(), StoreError> {
+    let stored = serde_json::to_vec(&Layout::R8(binding.clone()))
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    let new = dir.join("vectors.meta.json.tmp");
+    let mut file = File::create(&new).map_err(io_error("write the embedder"))?;
+    file.write_all(&stored)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&new, dir.join("vectors.meta.json")))
+        .map_err(io_error("write the embedder"))
+}
+
 /// A file lock that ends with this value, or with the process.
 struct Held(Arc<File>);
 
@@ -183,7 +264,7 @@ impl Drop for Held {
 }
 
 /// The vectors of one pot. Its methods need the lock of the files.
-pub struct PotVectors {
+pub(crate) struct PotVectors {
     dir: PathBuf,
     binding: Option<Binding>,
     /// The generation that `binding`, `slot_of`, `free` and `slots` are from.
@@ -192,17 +273,18 @@ pub struct PotVectors {
     free: Vec<u32>,
     slots: u32,
     sq8_file: File,
-    f32_file: File,
+    r8_file: File,
     slots_file: File,
     lock: Arc<File>,
     turn: Arc<File>,
     map: OnceLock<Mmap>,
     is_changed: bool,
     durability: DurabilityMode,
+    memory_budget_mb: Option<usize>,
 }
 
 impl PotVectors {
-    fn open(dir: &Path, durability: DurabilityMode) -> Result<Self, StoreError> {
+    fn open(dir: &Path, options: LocalStoreOptions) -> Result<Self, StoreError> {
         fs::create_dir_all(dir).map_err(io_error("create"))?;
         let open = |name: &str| {
             let mut options = OpenOptions::new();
@@ -217,13 +299,14 @@ impl PotVectors {
             free: Vec::new(),
             slots: 0,
             sq8_file: open("vectors.sq8")?,
-            f32_file: open("vectors.f32")?,
+            r8_file: open("vectors.r8")?,
             slots_file: open("vectors.slots")?,
             lock: Arc::new(open("vectors.lock")?),
             turn: Arc::new(open("vectors.turn")?),
             map: OnceLock::new(),
             is_changed: false,
-            durability,
+            durability: options.durability,
+            memory_budget_mb: options.memory_budget_mb,
         })
     }
 
@@ -243,8 +326,12 @@ impl PotVectors {
         }
         self.map.take();
         self.binding = match fs::read(self.dir.join("vectors.meta.json")) {
-            Ok(stored) => serde_json::from_slice(&stored)
-                .map_err(|error| StoreError::Internal(format!("corrupt vector meta: {error}")))?,
+            Ok(stored) => {
+                let Layout::R8(binding) = serde_json::from_slice(&stored).map_err(|error| {
+                    StoreError::Internal(format!("unsupported or corrupt vector layout: {error}"))
+                })?;
+                binding
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(io_error("read the embedder")(error)),
         };
@@ -262,6 +349,11 @@ impl PotVectors {
                 }
             }
             self.slots += 1;
+        }
+        if self.binding.is_none() && !self.slot_of.is_empty() {
+            return Err(StoreError::Internal(
+                "missing vector layout for occupied slots".into(),
+            ));
         }
         self.generation = Some(generation);
         Ok(())
@@ -281,19 +373,8 @@ impl PotVectors {
         Ok(())
     }
 
-    fn write_binding(&self) -> Result<(), StoreError> {
-        let stored = serde_json::to_vec(&self.binding)
-            .map_err(|error| StoreError::Internal(error.to_string()))?;
-        let new = self.dir.join("vectors.meta.json.tmp");
-        let mut file = File::create(&new).map_err(io_error("write the embedder"))?;
-        file.write_all(&stored)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&new, self.dir.join("vectors.meta.json")))
-            .map_err(io_error("write the embedder"))
-    }
-
     /// Refuses the vectors of another embedder (`IDX-8`).
-    fn check(&self, embedder_id: &str, dims: usize) -> Result<(), StoreError> {
+    pub(super) fn check(&self, embedder_id: &str, dims: usize) -> Result<(), StoreError> {
         match &self.binding {
             Some(own) if own.embedder_id != embedder_id || own.dims != dims => {
                 Err(StoreError::EmbedderMismatch {
@@ -319,7 +400,7 @@ impl PotVectors {
                 embedder_id: embedder_id.to_owned(),
                 dims,
             });
-            self.write_binding()?;
+            write_binding(&self.dir, &self.binding)?;
         }
         Ok(())
     }
@@ -340,10 +421,14 @@ impl PotVectors {
         };
         let (unit, quantized) = normalize_and_quantize_sq8(vector);
         let quantized: Vec<u8> = quantized.iter().map(|&one| one as u8).collect();
-        let unit: Vec<u8> = unit.iter().flat_map(|one| one.to_le_bytes()).collect();
+        let low: Vec<u8> = unit
+            .iter()
+            .zip(&quantized)
+            .map(|(&x, &code)| correction(x, code))
+            .collect();
         let start = u64::from(slot) * dims as u64;
         write_all_at(&self.sq8_file, start, &quantized)?;
-        write_all_at(&self.f32_file, start * 4, &unit)?;
+        write_all_at(&self.r8_file, start, &low)?;
         write_all_at(&self.slots_file, u64::from(slot) * 4, &id.to_le_bytes())?;
         self.slots = self.slots.max(slot + 1);
         self.slot_of.insert(id, slot);
@@ -369,7 +454,7 @@ impl PotVectors {
         self.slot_of.clear();
         self.free = (0..self.slots).collect();
         self.binding = None;
-        self.write_binding()
+        write_binding(&self.dir, &self.binding)
     }
 
     /// Makes the changes safe against a power failure. A caller clears its marks
@@ -382,24 +467,148 @@ impl PotVectors {
     }
 
     fn sync_always(&self) -> Result<(), StoreError> {
-        for file in [&self.sq8_file, &self.f32_file, &self.slots_file] {
+        for file in [&self.sq8_file, &self.r8_file, &self.slots_file] {
             file.sync_data().map_err(io_error("sync"))?;
         }
         Ok(())
     }
 
-    fn search(
+    fn mapped(&self) -> Result<&Mmap, StoreError> {
+        if let Some(map) = self.map.get() {
+            return Ok(map);
+        }
+        // SAFETY: files never shrink and writers are excluded while scanning.
+        let map = unsafe { Mmap::map(&self.sq8_file) }.map_err(io_error("map"))?;
+        Ok(self.map.get_or_init(|| map))
+    }
+
+    /// Visit eligible IDs in slot order under the generation lock (`IDX-5`).
+    fn visit_slots(
         &self,
+        range: std::ops::Range<u32>,
+        ids: &RoaringBitmap,
+        mut visit: impl FnMut(u32, u32),
+    ) -> Result<(), StoreError> {
+        let mut slot = range.start;
+        let mut bytes = vec![0; range.len().min(64 * 1024) * 4];
+        while slot < range.end {
+            bytes.truncate((range.end - slot) as usize * 4);
+            read_exact_at(&self.slots_file, u64::from(slot) * 4, &mut bytes)?;
+            for raw in bytes.as_chunks::<4>().0 {
+                let id = u32::from_le_bytes(*raw);
+                if id != FREE && ids.contains(id) {
+                    visit(slot, id);
+                }
+                slot += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// A separate open description per scan lets competing processes and threads
+    /// signal demand without changing the generation lock. This is only a hint:
+    /// two simultaneous arrivals can both see an idle pot. Never wait for cores.
+    fn scan_workers(&self, bytes: u64) -> (u32, Option<File>) {
+        // The seek fallback cannot read disjoint ranges concurrently. Small
+        // scans do not amortize spawning threads either.
+        if !cfg!(unix) || bytes < 32 * 1024 * 1024 {
+            return (1, None);
+        }
+        let Ok(file) = File::open(self.dir.join("vectors.sq8")) else {
+            return (1, None);
+        };
+        let idle = file.try_lock().is_ok();
+        if idle && file.unlock().is_err() {
+            return (1, None);
+        }
+        if file.try_lock_shared().is_err() {
+            return (1, None);
+        }
+        let workers = if idle {
+            let limit = if bytes < 128 * 1024 * 1024 { 2 } else { 4 };
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(limit) as u32)
+        } else {
+            1
+        };
+        (workers, Some(file))
+    }
+
+    pub(super) fn search(
+        &self,
+        embedder_id: &str,
         query: &[f32],
         candidates: &RoaringBitmap,
         k: usize,
-        memory_budget_mb: Option<usize>,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
+        self.check(embedder_id, query.len())?;
         if k == 0 || candidates.is_empty() || self.slot_of.is_empty() {
             return Ok(Vec::new());
         }
+        let dims = query.len();
+        let (unit, quantized) = normalize_and_quantize_sq8(query);
+        let size = u64::from(self.slots) * dims as u64;
+        let stream = self
+            .memory_budget_mb
+            .is_some_and(|budget| size > budget as u64 * 1024 * 1024);
+        let dot = kernel(dims);
+        let kept = k.max(RESCORED);
+        let sparse = candidates.len() * 8 < u64::from(self.slots);
+        // Dense scans ask about every slot. Expand runs once rather than
+        // searching among runs for every ID. Sparse scans only iterate IDs.
+        let mut plain;
+        let candidates = if sparse {
+            candidates
+        } else {
+            plain = candidates.clone();
+            plain.remove_run_compression();
+            &plain
+        };
+        if !stream && !sparse && kept < self.slots as usize {
+            // Score in place instead of collecting one pair and score per slot.
+            let map = self.mapped()?;
+            let (workers, _activity) = self.scan_workers(size);
+            let scan = |range| -> Result<Top, StoreError> {
+                let mut best = Top::new();
+                self.visit_slots(range, candidates, |slot, id| {
+                    let start = slot as usize * dims;
+                    if let Some(row) = map.get(start..start + dims) {
+                        offer(&mut best, kept, id, slot, dot(&quantized, row));
+                    }
+                })?;
+                Ok(best)
+            };
+            let best = if workers == 1 {
+                scan(0..self.slots)?
+            } else {
+                // Every global winner must win its own range. Merge by SQ8
+                // score and ID before rescoring or applying any scope filter.
+                std::thread::scope(|scope| -> Result<Top, StoreError> {
+                    let part = self.slots / workers;
+                    let mut jobs = Vec::new();
+                    let mut start = 0;
+                    for _ in 1..workers {
+                        let range = start..start + part;
+                        let Ok(job) =
+                            std::thread::Builder::new().spawn_scoped(scope, move || scan(range))
+                        else {
+                            break;
+                        };
+                        jobs.push(job);
+                        start += part;
+                    }
+                    let mut best = scan(start..self.slots)?;
+                    for job in jobs {
+                        for (Reverse(score), id, slot) in job.join().unwrap()? {
+                            offer(&mut best, kept, id, slot, score);
+                        }
+                    }
+                    Ok(best)
+                })?
+            };
+            return self.rescore(&unit, best.into_iter().map(|(_, id, slot)| (id, slot)), k);
+        }
         let mut found = Vec::with_capacity(self.slot_of.len().min(candidates.len() as usize));
-        if candidates.len() * 8 < u64::from(self.slots) {
+        if sparse {
             // A sparse filter can skip most of the slot file.
             found.extend(
                 candidates
@@ -408,64 +617,50 @@ impl PotVectors {
             );
             found.sort_unstable();
         } else {
-            // Read IDs in slot order under the same generation lock as the
-            // scores. This avoids a hash probe per candidate and a large sort.
-            let mut bytes = vec![0; (self.slots as usize).min(64 * 1024) * 4];
-            let mut slot = 0;
-            while slot < self.slots {
-                bytes.truncate((self.slots - slot) as usize * 4);
-                read_exact_at(&self.slots_file, u64::from(slot) * 4, &mut bytes)?;
-                for raw in bytes.as_chunks::<4>().0 {
-                    let id = u32::from_le_bytes(*raw);
-                    if id != FREE && candidates.contains(id) {
-                        found.push((slot, id));
-                    }
-                    slot += 1;
-                }
-            }
+            self.visit_slots(0..self.slots, candidates, |slot, id| found.push((slot, id)))?;
         }
         if found.is_empty() {
             return Ok(Vec::new());
         }
-        let dims = query.len();
-        let (unit, quantized) = normalize_and_quantize_sq8(query);
-        let size = u64::from(self.slots) * dims as u64;
-        let stream = memory_budget_mb.is_some_and(|budget| size > budget as u64 * 1024 * 1024);
         let mut coarse: Vec<(u32, u32, i32)> = if stream {
-            self.scan_chunks(&quantized, &found)?
+            self.scan_chunks(&quantized, &found, dot)?
         } else {
-            let map = if let Some(map) = self.map.get() {
-                map
-            } else {
-                // SAFETY: the files never shrink, and nobody writes them while
-                // this process holds their lock. It reads the map only then.
-                let map = unsafe { Mmap::map(&self.sq8_file) }.map_err(io_error("map"))?;
-                self.map.get_or_init(|| map)
-            };
+            let map = self.mapped()?;
             let score = |&(slot, id): &(u32, u32)| {
                 let start = slot as usize * dims;
                 let stored = map.get(start..start + dims)?;
-                Some((id, slot, dot_i8_bytes(&quantized, stored)))
+                Some((id, slot, dot(&quantized, stored)))
             };
             found.iter().filter_map(score).collect()
         };
-        let kept = k.max(RESCORED);
         if coarse.len() > kept {
             let best_first =
                 |a: &(u32, u32, i32), b: &(u32, u32, i32)| b.2.cmp(&a.2).then(a.0.cmp(&b.0));
             coarse.select_nth_unstable_by(kept, best_first);
             coarse.truncate(kept);
         }
-        let mut stored = vec![0; dims * 4];
-        let mut exact = Vec::with_capacity(coarse.len());
-        for (id, slot, _) in coarse {
-            let start = u64::from(slot) * dims as u64 * 4;
-            read_exact_at(&self.f32_file, start, &mut stored)?;
-            exact.push((id, dot_f32_le_bytes(&unit, &stored)));
+        self.rescore(&unit, coarse.into_iter().map(|(id, slot, _)| (id, slot)), k)
+    }
+
+    fn rescore(
+        &self,
+        unit: &[f32],
+        coarse: impl ExactSizeIterator<Item = (u32, u32)>,
+        k: usize,
+    ) -> Result<Vec<(u32, f32)>, StoreError> {
+        let dims = unit.len();
+        let mut codes = vec![0; dims];
+        let mut low = vec![0; dims];
+        let mut hits = Vec::with_capacity(coarse.len());
+        for (id, slot) in coarse {
+            let start = u64::from(slot) * dims as u64;
+            read_exact_at(&self.sq8_file, start, &mut codes)?;
+            read_exact_at(&self.r8_file, start, &mut low)?;
+            hits.push((id, dot_r8(unit, &codes, &low)));
         }
-        exact.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        exact.truncate(k);
-        Ok(exact)
+        hits.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        hits.truncate(k);
+        Ok(hits)
     }
 
     /// Scores `found`, which is in the order of the slots, chunk by chunk.
@@ -473,6 +668,7 @@ impl PotVectors {
         &self,
         query: &[i8],
         found: &[(u32, u32)],
+        dot: Dot,
     ) -> Result<Vec<(u32, u32, i32)>, StoreError> {
         let dims = query.len();
         let per_chunk = (STREAM_CHUNK_BYTES / dims).max(1) as u32;
@@ -486,7 +682,7 @@ impl PotVectors {
             for &(slot, id) in wanted {
                 let start = (slot - first) as usize * dims;
                 let stored = &chunk[start..start + dims];
-                scored.push((id, slot, dot_i8_bytes(query, stored)));
+                scored.push((id, slot, dot(query, stored)));
             }
         }
         Ok(scored)
@@ -510,7 +706,7 @@ impl Handle {
 ///
 /// Its calls wait for other processes. Never call one inside a transaction of a
 /// store (`IDX-6`).
-pub struct VectorFiles {
+pub(crate) struct VectorFiles {
     root: PathBuf,
     options: LocalStoreOptions,
     open: Mutex<BTreeMap<String, Arc<Handle>>>,
@@ -542,7 +738,7 @@ impl VectorFiles {
             open.remove(&key);
         }
         let dir = self.root.join(pot_dir_name(pot_id.as_str()));
-        let pot = PotVectors::open(&dir, self.options.durability)?;
+        let pot = PotVectors::open(&dir, self.options)?;
         let handle = Arc::new(Handle {
             entry: Mutex::new(0),
             files: RwLock::new(pot),
@@ -575,7 +771,7 @@ impl VectorFiles {
         changed
     }
 
-    fn read<T>(
+    pub(super) fn read<T>(
         &self,
         pot_id: &PotId,
         read: impl FnOnce(&PotVectors) -> Result<T, StoreError>,
@@ -624,10 +820,7 @@ impl VectorFiles {
         candidates: &RoaringBitmap,
         k: usize,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
-        self.read(pot_id, |pot| {
-            pot.check(embedder_id, query.len())?;
-            pot.search(query, candidates, k, self.options.memory_budget_mb)
-        })
+        self.read(pot_id, |pot| pot.search(embedder_id, query, candidates, k))
     }
 
     /// Syncs what a store in bulk mode has left unsynced.
@@ -641,6 +834,22 @@ mod tests {
     use super::*;
     use potpie_store::HashEmbedder;
     use tempfile::TempDir;
+
+    #[test]
+    fn signed_products() {
+        for d in [383, 384, 385] {
+            let q: Vec<i8> = (0..d).map(|i| (i * 73) as i8).collect();
+            for seed in 0..256 {
+                let row: Vec<u8> = (0..d).map(|i| (i * 17 + seed) as u8).collect();
+                let expected: i32 = q
+                    .iter()
+                    .zip(&row)
+                    .map(|(&a, &b)| i32::from(a) * i32::from(b as i8))
+                    .sum();
+                assert_eq!(kernel(d)(&q, &row), expected);
+            }
+        }
+    }
 
     fn files(dir: &TempDir, memory_budget_mb: Option<usize>) -> VectorFiles {
         let options = LocalStoreOptions {
@@ -761,12 +970,92 @@ mod tests {
                 assert!(hits.iter().all(|hit| hit.1 > 0.999));
             }
         };
-        check((0..=150).collect(), &[2, 3, 4]);
+        let mut dense: RoaringBitmap = (0..=150).collect();
+        assert!(dense.optimize());
+        check(dense, &[2, 3, 4]);
         writer.change(&pot, |files| files.remove(2)).unwrap();
         writer.change(&pot, |files| files.remove(4)).unwrap();
         put(&writer, &pot, [(1, 1)]);
         check((0..=150).filter(|&id| id != 3).collect(), &[1, 5, 6]);
         check([0, 1, 2, 4, 5, 6].into_iter().collect(), &[1, 5, 6]);
+    }
+
+    #[test]
+    fn upgraded_and_new_vectors_match_the_correction_byte_reference() {
+        let home = TempDir::new().unwrap();
+        let pot = PotId::from("pot");
+        let roots = ["graphs", "documents/_resource_vectors"];
+        let meta = br#"{"embedder_id":"hash:v1:8","dims":8}"#;
+        for root in roots {
+            let root = home.path().join(root);
+            let dir = root.join(pot_dir_name(pot.as_str()));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("vectors.meta.json"), meta).unwrap();
+            fs::write(dir.join("vectors.slots"), 7_u32.to_le_bytes()).unwrap();
+            fs::write(dir.join("vectors.sq8"), [180, 102, 0, 0, 0, 0, 0, 0]).unwrap();
+            let floats = [-0.6_f32, 0.8, 0., 0., 0., 0., 0., 0.];
+            let bytes: Vec<_> = floats.into_iter().flat_map(f32::to_le_bytes).collect();
+            fs::write(dir.join("vectors.f32"), &bytes).unwrap();
+            fs::write(dir.join("vectors.meta.json"), b"{").unwrap();
+            assert!(upgrade_v4(home.path()).is_err());
+            assert_eq!(fs::read(dir.join("vectors.f32")).unwrap(), bytes);
+            fs::write(dir.join("vectors.meta.json"), meta).unwrap();
+            let files = VectorFiles::new(root, LocalStoreOptions::default());
+            assert!(files.embedder(&pot).is_err());
+        }
+        let before = TempDir::new().unwrap();
+        for root in roots {
+            let dir = home.path().join(root).join(pot_dir_name(pot.as_str()));
+            let to = before.path().join(root);
+            fs::create_dir_all(&to).unwrap();
+            for file in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                fs::copy(file.path(), to.join(file.file_name())).unwrap();
+            }
+        }
+        upgrade_v4(home.path()).unwrap();
+        upgrade_v4(home.path()).unwrap();
+        for root in roots {
+            let old = before.path().join(root);
+            let root = home.path().join(root);
+            let dir = root.join(pot_dir_name(pot.as_str()));
+            assert!(!dir.join("vectors.f32").exists());
+            for from in [&old, &dir] {
+                assert_eq!(compare_v4(from, &dir).unwrap(), None);
+            }
+            for name in [
+                "vectors.slots",
+                "vectors.sq8",
+                "vectors.r8",
+                "vectors.meta.json",
+            ] {
+                let file = dir.join(name);
+                let whole = fs::read(&file).unwrap();
+                // Two steps of a number are too far, and so is a file that ends.
+                let mut other = whole.clone();
+                other[0] = other[0].wrapping_add(2);
+                for damaged in [&other[..], &whole[..whole.len() - 1]] {
+                    fs::write(&file, damaged).unwrap();
+                    assert!(compare_v4(&old, &dir).unwrap().is_some(), "{name}");
+                }
+                fs::write(&file, whole).unwrap();
+            }
+            let meta = fs::read(dir.join("vectors.meta.json")).unwrap();
+            assert!(serde_json::from_slice::<Option<Binding>>(&meta).is_err());
+            let files = VectorFiles::new(root, LocalStoreOptions::default());
+            files
+                .change(&pot, |p| p.put(8, &[-3., 4., 0., 0., 0., 0., 0., 0.]))
+                .unwrap();
+            // Reference: round-to-even residuals (-51, -102), reconstructed
+            // in f32 and dotted with (0.6, 0.8) using an f64 accumulator.
+            let low = [205, 154, 0, 0, 0, 0, 0, 0];
+            assert_eq!(fs::read(dir.join("vectors.r8")).unwrap(), low.repeat(2));
+            let query = [3., 4., 0., 0., 0., 0., 0., 0.];
+            let hits = files
+                .search(&pot, "hash:v1:8", &query, &(7..=8).collect(), 2)
+                .unwrap();
+            let score = f32::from_bits(0x3e8f_5a5f);
+            assert_eq!(hits, [(7, score), (8, score)]);
+        }
     }
 
     #[test]
@@ -787,19 +1076,10 @@ mod tests {
             let query = vector(seed);
             let hits = search(None, &query);
             assert_eq!(hits, search(Some(0), &query));
-            // The same as an exact comparison with every candidate.
-            let (unit, _) = normalize_and_quantize_sq8(&query);
-            let mut exact: Vec<(u32, f32)> = even
-                .iter()
-                .map(|id| {
-                    let (own, _) = normalize_and_quantize_sq8(&vector(id));
-                    let bytes: Vec<u8> = own.iter().flat_map(|one| one.to_le_bytes()).collect();
-                    (id, dot_f32_le_bytes(&unit, &bytes))
-                })
-                .collect();
-            exact.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            exact.truncate(20);
-            assert_eq!(hits, exact);
+            let all = files(&dir, None)
+                .search(&pot, &embedder, &query, &even, usize::MAX)
+                .unwrap();
+            assert_eq!(hits, all[..20]);
         }
     }
 }

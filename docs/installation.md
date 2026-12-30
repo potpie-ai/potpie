@@ -65,6 +65,19 @@ potpie skills update --all --agent <agent>
 
 Replace `<agent>` with `claude`, `codex`, `cursor`, or `opencode`. This command updates the global skills. If you installed skills into a repository, also run it from the repository root with `--scope project --path .`.
 
+## Move from an older 2.2 release
+
+A release can store its data in a new format. Until you run `potpie setup`, its other commands refuse such a home with `home_needs_upgrade` and change nothing. Stop the daemon first:
+
+```bash
+potpie daemon stop
+potpie setup
+```
+
+Setup needs free disk space for a second copy of `~/.potpie/stores`, a third copy of `~/.potpie/stores/documents`, and 50 MB more. It deletes the old copy when the conversion is over. If setup stops early, run it again and it finishes.
+
+An older `potpie` refuses the new format, and `potpie setup --restore-backup` cannot bring the old one back. If you may want to go back to the older release, copy `~/.potpie` before you run `potpie setup`.
+
 ## Move from a Python release
 
 Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie setup` converts the home once. Until then, graph commands return `home_needs_upgrade`. If you set `CONTEXT_ENGINE_HOME`, keep the same value throughout the upgrade.
@@ -79,9 +92,13 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
    To stop a daemon of Potpie 2.0.0, end its process.
 
-   Back up custom Ladybug and FalkorDB Lite paths separately, even inside the Potpie home. Include the adjacent Ladybug `.wal` file or FalkorDB Lite `appendonlydir` directory if present. Keep these files available for a restore.
+   If you may want to go back to this release, copy `~/.potpie` now. Setup deletes the old data after the conversion.
 
-   On Unix, back up the targets of symbolic links separately. If `resources` is a symbolic link, setup saves the link without copying the data it points to. A restore still needs that data.
+   With Potpie 2.0.0, first end the `redis-server` process that its daemon leaves behind. That process saves the latest changes only when it ends, so a copy made before that lacks them.
+
+   The copy has a custom Ladybug or FalkorDB Lite path that is inside the home. Copy a path outside the home separately. Include the adjacent Ladybug `.wal` file or FalkorDB Lite `appendonlydir` directory if present.
+
+   On Unix, copy the targets of symbolic links separately. If `resources` is a symbolic link, setup reads the documents through the link and leaves its target as it is. A copy of the home can hold only the link.
 
 3. [Install](#install) the native programs. Keep agents and scripts stopped until you verify the conversion.
 
@@ -101,6 +118,8 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
    If you run your own FalkorDB server, set `CONTEXT_ENGINE_FALKORDB_MODE=server` and `CONTEXT_ENGINE_FALKORDB_URL` for this command. Setup copies the graph from the server and does not change it.
 
+   If the Python release used a graph path of its own, set `CONTEXT_ENGINE_LADYBUG_PATH` or `CONTEXT_ENGINE_FALKORDB_LITE_PATH` to the same value for this command. Without it, setup does not find that graph.
+
 5. With the same native executable, list the pots and search for a known phrase in the original pot:
 
    ```bash
@@ -110,13 +129,15 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
 6. If the results match, remove the Python release with `uv tool uninstall potpie` or `python3 -m pip uninstall potpie` in its environment. Check `potpie --version` in a new terminal.
 
-Setup moves standard store directories into the home's `backups` directory with all their contents. For example, `$CONTEXT_ENGINE_HOME/context_graph/custom.db` moves with `context_graph`. A custom file outside the standard store locations, such as `$CONTEXT_ENGINE_HOME/graph.db`, stays in place.
+Setup moves standard store directories into the home's `backups` directory with all their contents. For example, `$CONTEXT_ENGINE_HOME/context_graph/custom.db` moves with `context_graph`. If that file is the graph of your settings, setup converts it. If setup did not read it, the backup stays and setup names the file. A custom file outside the standard store locations, such as `$CONTEXT_ENGINE_HOME/graph.db`, stays in place.
 
-Setup keeps pots, records, history, and documents. Each pot also keeps the original form of every plan, receipt, and inbox item, and any part of a record that the new format has no place for. Records and documents that belonged to no pot are kept too, and setup names the pot that holds them. A graph plan that was proposed and not committed becomes a conflict, so propose it again. Its original status stays with the plan. If an older Potpie writes during the upgrade, setup converts the home again so that the write is kept.
+Setup keeps pots, records, history, and documents. It compares the converted data with the old data, and then deletes the backup. Each pot also keeps the original form of every plan, receipt, and inbox item, and any part of a record that the new format has no place for. Records and documents that belonged to no pot are kept too, and setup names the pot that holds them. A graph plan that was proposed and not committed becomes a conflict, so propose it again. Its original status stays with the plan. If an older Potpie writes during the upgrade, setup converts the home again so that the write is kept.
+
+If the old home has data that setup cannot convert in full, setup keeps the backup and says what only it contains. Examples are the graph of another backend, a file that no Potpie release wrote, and two entities that share one record ID. Setup stops and changes nothing if it cannot read a record, or if a symbolic link points to something that is not there.
 
 Setup shortens names over 511 bytes, such as the key of a decision with a long summary, and says how many it changed. The full name stays on the record as `legacy_key`. Commands and writes that use the full name reach the shortened record.
 
-To go back before any native graph writes, run `potpie daemon stop` and `potpie setup --restore-backup` with the native executable. Then switch back to the Python CLI. Potpie refuses to restore after a write or if the backup is damaged or incomplete. `set_aside` lists any files that preserve newer settings or pot changes.
+To go back to the Python release, use the copy of `~/.potpie` from step 2. If setup kept a backup, you can also go back before any native graph writes: run `potpie daemon stop` and `potpie setup --restore-backup` with the native executable, then switch back to the Python CLI. Potpie refuses to restore after a write or if the backup is damaged or incomplete. `set_aside` lists any files that preserve newer settings or pot changes.
 
 ### Update scripts
 

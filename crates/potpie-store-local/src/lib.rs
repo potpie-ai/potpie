@@ -30,9 +30,13 @@
 //! ```
 
 pub mod adopt;
+mod codec;
 pub mod db;
+pub mod journal;
 pub mod resources;
-mod vector;
+mod retrieval;
+pub mod upgrade;
+pub mod vector;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -40,8 +44,9 @@ use std::path::PathBuf;
 
 use heed::byteorder::BE;
 use heed::types::{Bytes, Str, U64};
-use heed::{Database, RoTxn, RwTxn};
+use heed::{Database, PutFlags, RoTxn, RwTxn};
 use potpie_core::claims::{ClaimInterval, ClaimRow, UtcMicros};
+use potpie_core::include::Include;
 use potpie_core::inspection::{Overview, Walk, MAX_NODES};
 use potpie_core::journal::{
     CommitHeader, JournalState, ResourceGuard, RestorePlan, RestorePreview,
@@ -58,13 +63,14 @@ use potpie_store::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store::{
-    claim_text, AppliedMutation, Candidates, ClaimCounter, ClaimIndex, ClaimIndexStatus,
-    ClaimPaths, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint,
-    GraphAnalytics, GraphCounts, GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor,
-    GraphSlice, GraphSnapshot, InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore,
-    LocalStoreOptions, Lookup, MutationExecutionLookup, MutationId, MutationReceipt,
-    MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
-    ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
+    claim_text, AppliedMutation, Candidates, ClaimCounter, ClaimIndex, ClaimIndexStatus, ClaimPage,
+    ClaimPaths, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, ExactLookup,
+    FactVisitor, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphInspection,
+    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, GraphStore, InboxChange,
+    InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, Lookup,
+    MutationExecutionLookup, MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord,
+    PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, Revision, StoreError,
+    WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::ser::{SerializeSeq, Serializer};
@@ -114,9 +120,7 @@ fn load_all_entities(
     let iter = db.entities.iter(txn).map_err(map_heed_err)?;
     for item in iter {
         let (k, bytes) = item.map_err(map_heed_err)?;
-        let ent: GraphEntity = serde_json::from_slice(bytes)
-            .map_err(|e| StoreError::Internal(format!("corrupt entity {k:?}: {e}")))?;
-        out.insert(k.to_string(), ent);
+        out.insert(k.to_string(), codec::decode_entity(k, bytes)?);
     }
     Ok(out)
 }
@@ -126,8 +130,7 @@ fn load_all_claims(db: &PotDb, txn: &RoTxn<'_>) -> Result<BTreeMap<String, Claim
     let iter = db.claims.iter(txn).map_err(map_heed_err)?;
     for item in iter {
         let (_ord, bytes) = item.map_err(map_heed_err)?;
-        let row: ClaimRow = serde_json::from_slice(bytes)
-            .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
+        let row = codec::decode_claim(&db.pot_id, bytes)?;
         out.insert(row.record_id.clone(), row);
     }
     Ok(out)
@@ -221,7 +224,7 @@ fn read_commit<T: serde::de::DeserializeOwned>(
     sequence: u64,
 ) -> Result<Option<T>, StoreError> {
     let stored = table.get(txn, &sequence).map_err(map_heed_err)?;
-    stored.map(decode).transpose()
+    stored.map(journal::read).transpose()
 }
 
 fn claim_ordinal(db: &PotDb, txn: &RoTxn<'_>, record_id: &str) -> Result<Option<u32>, StoreError> {
@@ -242,7 +245,8 @@ fn read_claim(
         return Ok(None);
     };
     let stored = db.claims.get(txn, &ordinal).map_err(map_heed_err)?;
-    stored.map(decode).transpose()
+    let claim = stored.map(|bytes| codec::decode_claim(&db.pot_id, bytes));
+    claim.transpose()
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
@@ -266,10 +270,11 @@ enum Index {
     Environment,
     Minority,
     Word,
+    Service,
 }
 
 impl Index {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::All,
         Self::Predicate,
         Self::Subject,
@@ -278,6 +283,7 @@ impl Index {
         Self::Environment,
         Self::Minority,
         Self::Word,
+        Self::Service,
     ];
 
     fn name(self) -> &'static str {
@@ -290,6 +296,7 @@ impl Index {
             Self::Environment => "environments",
             Self::Minority => "ended claims",
             Self::Word => "words",
+            Self::Service => "services",
         }
     }
 
@@ -303,6 +310,7 @@ impl Index {
             Self::Environment => &db.idx_environment,
             Self::Minority => &db.idx_minority,
             Self::Word => &db.idx_word,
+            Self::Service => &db.idx_service,
         }
     }
 }
@@ -331,6 +339,8 @@ struct Broken {
     bitmaps: Vec<(Index, String, RoaringBitmap)>,
     record_ids: Vec<(String, Option<u32>)>,
     ends: Vec<(Vec<u8>, Option<i64>)>,
+    starts: Vec<(Vec<u8>, bool)>,
+    ranks: Vec<(u32, Option<Vec<u8>>)>,
 }
 
 impl Broken {
@@ -338,9 +348,14 @@ impl Broken {
         let mut wanted: BTreeMap<(Index, String), RoaringBitmap> = BTreeMap::new();
         let mut ordinals = BTreeMap::new();
         let mut ends = BTreeMap::new();
+        let mut starts = BTreeSet::new();
+        let mut ranked = RoaringBitmap::new();
+        // An older pot that has not built the optional indexes is sound.
+        let indexed = db.has_retrieval(txn)?;
+        let mut broken = Self::default();
         for item in db.claims.iter(txn).map_err(map_heed_err)? {
             let (ordinal, bytes) = item.map_err(map_heed_err)?;
-            let claim: ClaimRow = decode(bytes)?;
+            let claim = codec::decode_claim(&db.pot_id, bytes)?;
             let words = QueryWords::new(&claim_text(&claim));
             let words = words.iter().map(|word| (Index::Word, Some(word)));
             for (index, key) in index_keys(&claim).into_iter().chain(words) {
@@ -349,11 +364,29 @@ impl Broken {
                     claims.insert(ordinal);
                 }
             }
+            if indexed {
+                let (names, rank) = retrieval::entry(&claim)?;
+                for name in names {
+                    wanted
+                        .entry((Index::Service, name))
+                        .or_default()
+                        .insert(ordinal);
+                }
+                if let Some(time) = claim.interval.valid_at {
+                    starts.insert(db::time_key(time, ordinal));
+                }
+                ranked.insert(ordinal);
+                if db.claim_ranks.get(txn, &ordinal).map_err(map_heed_err)? != Some(&rank) {
+                    broken.ranks.push((ordinal, Some(rank)));
+                }
+            }
             ends.extend(end_entry(claim.interval, ordinal));
             ordinals.insert(claim.record_id, ordinal);
         }
-        let mut broken = Self::default();
         for index in Index::ALL {
+            if index == Index::Service && !indexed {
+                continue;
+            }
             for item in index.table(db).iter(txn).map_err(map_heed_err)? {
                 let (key, bytes) = item.map_err(map_heed_err)?;
                 if index == Index::All && key != ALL_CLAIMS {
@@ -390,6 +423,23 @@ impl Broken {
         let missing = ends.into_iter();
         let missing = missing.map(|(key, start)| (key.to_vec(), Some(start)));
         broken.ends.extend(missing);
+        if indexed {
+            for item in db.claim_starts.iter(txn).map_err(map_heed_err)? {
+                let (key, ()) = item.map_err(map_heed_err)?;
+                if !starts.remove(key) {
+                    broken.starts.push((key.to_vec(), false));
+                }
+            }
+            broken
+                .starts
+                .extend(starts.into_iter().map(|key| (key.to_vec(), true)));
+            for item in db.claim_ranks.iter(txn).map_err(map_heed_err)? {
+                let (id, _) = item.map_err(map_heed_err)?;
+                if !ranked.contains(id) {
+                    broken.ranks.push((id, None));
+                }
+            }
+        }
         Ok(broken)
     }
 
@@ -404,12 +454,18 @@ impl Broken {
         if !self.ends.is_empty() {
             counts.insert("claim ends".to_owned(), self.ends.len());
         }
+        if !self.starts.is_empty() {
+            counts.insert("claim starts".to_owned(), self.starts.len());
+        }
+        if !self.ranks.is_empty() {
+            counts.insert("claim ranks".to_owned(), self.ranks.len());
+        }
         counts
     }
 
     fn repair(&self, db: &PotDb, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
         for (index, key, claims) in &self.bitmaps {
-            write_bitmap(index.table(db), wtxn, key, claims)?;
+            write_bitmap(index.table(db), wtxn, key, claims.clone())?;
         }
         for (id, ordinal) in &self.record_ids {
             let table = &db.claim_by_record_id;
@@ -423,6 +479,20 @@ impl Broken {
             match start {
                 Some(start) => db.claim_ends.put(wtxn, key, start),
                 None => db.claim_ends.delete(wtxn, key).map(drop),
+            }
+            .map_err(TxnErr::from_heed)?;
+        }
+        for (key, present) in &self.starts {
+            match present {
+                true => db.claim_starts.put(wtxn, key, &()),
+                false => db.claim_starts.delete(wtxn, key).map(drop),
+            }
+            .map_err(TxnErr::from_heed)?;
+        }
+        for (id, rank) in &self.ranks {
+            match rank {
+                Some(rank) => db.claim_ranks.put(wtxn, id, rank),
+                None => db.claim_ranks.delete(wtxn, id).map(drop),
             }
             .map_err(TxnErr::from_heed)?;
         }
@@ -453,7 +523,7 @@ impl IndexMoves {
             let mut bitmap = read_bitmap(index, wtxn, &key)?;
             bitmap -= gone;
             bitmap |= new;
-            write_bitmap(index, wtxn, &key, &bitmap)?;
+            write_bitmap(index, wtxn, &key, bitmap)?;
         }
         Ok(())
     }
@@ -472,10 +542,13 @@ fn write_claim(
     let Some(claim) = after.or(before) else {
         return Ok(());
     };
-    let ordinal = match claim_ordinal(db, wtxn, &claim.record_id)? {
-        Some(ordinal) => ordinal,
-        None => db.alloc_ordinal(wtxn)?,
+    let (ordinal, is_new) = match claim_ordinal(db, wtxn, &claim.record_id)? {
+        Some(ordinal) => (ordinal, false),
+        None => (db.alloc_ordinal(wtxn)?, true),
     };
+    if db.has_retrieval(wtxn)? {
+        db.index_claim(wtxn, moves, ordinal, before, after)?;
+    }
     let (old_text, new_text) = (before.map(claim_text), after.map(claim_text));
     if old_text != new_text {
         db.claim_pending
@@ -492,10 +565,16 @@ fn write_claim(
     }
     match after {
         Some(after) => {
-            let bytes = encode(after)?;
-            db.claims
-                .put(wtxn, &ordinal, &bytes)
-                .map_err(TxnErr::from_heed)?;
+            let bytes = codec::encode_claim(&db.pot_id, after)?;
+            if is_new {
+                db.claims
+                    .put_with_flags(wtxn, PutFlags::APPEND, &ordinal, &bytes)
+                    .map_err(TxnErr::from_heed)?;
+            } else {
+                db.claims
+                    .put(wtxn, &ordinal, &bytes)
+                    .map_err(TxnErr::from_heed)?;
+            }
             db.claim_by_record_id
                 .put(wtxn, &after.record_id, &ordinal)
                 .map_err(TxnErr::from_heed)?;
@@ -618,7 +697,7 @@ fn commit(
     for change in &delta.entities {
         match (&change.before, &change.after) {
             (_, Some(entity)) => {
-                let bytes = encode(entity)?;
+                let bytes = codec::encode_entity(entity)?;
                 db.entities
                     .put(wtxn, entity.key.as_str(), &bytes)
                     .map_err(TxnErr::from_heed)?;
@@ -648,16 +727,86 @@ fn commit(
         fingerprint,
         &delta_bytes,
     );
+    let packed = journal::pack(&encode(&header)?)?;
     db.commits
-        .put(wtxn, &header.sequence, &encode(&header)?)
+        .put_with_flags(wtxn, PutFlags::APPEND, &header.sequence, &packed)
         .map_err(TxnErr::from_heed)?;
+    let packed = journal::pack(&delta_bytes)?;
     db.commit_deltas
-        .put(wtxn, &header.sequence, &delta_bytes)
+        .put_with_flags(wtxn, PutFlags::APPEND, &header.sequence, &packed)
         .map_err(TxnErr::from_heed)?;
     journal.sequence = header.sequence;
     journal.head = Some(header.commit_id.clone());
     db.write_journal_state(wtxn, &journal)?;
     Ok((revision, header))
+}
+
+/// The door of `GraphWrite.tla`, inside the transaction of its caller.
+fn apply(
+    db: &PotDb,
+    wtxn: &mut RwTxn<'_>,
+    pot_id: &PotId,
+    expected_version: Revision,
+    prepared: &PreparedMutation,
+    provenance: Option<&ProvenanceContext>,
+) -> Result<AppliedMutation, TxnErr> {
+    // Step 1 (GraphWrite.tla): Check receipt BEFORE expected_version CAS.
+    if let Some(mid) = &prepared.mutation_id {
+        if let Some(before) = replay(db, wtxn, mid, &prepared.batch_fingerprint)? {
+            return Ok(before);
+        }
+    }
+
+    // Step 2: Optimistic concurrency version check.
+    let current_rev = db.read_revision(wtxn).map_err(TxnErr::Store)?;
+    if current_rev != expected_version {
+        return Err(TxnErr::Store(StoreError::VersionConflict {
+            expected: expected_version,
+            actual: current_rev,
+        }));
+    }
+
+    if !prepared.batch.has_work() {
+        let result = MutationResult::default();
+        if let Some(mid) = &prepared.mutation_id {
+            keep_receipt(
+                db,
+                wtxn,
+                mid,
+                &prepared.batch_fingerprint,
+                current_rev,
+                &result,
+            )?;
+        }
+        return Ok(AppliedMutation {
+            disposition: WriteDisposition::Applied,
+            revision: current_rev,
+            result,
+        });
+    }
+
+    let mut view = TxnView { db, txn: wtxn };
+    let mutation_id = prepared.mutation_id.as_ref();
+    let (delta, mut result) = Delta::of_batch(&mut view, pot_id, mutation_id, &prepared.batch)?;
+    let fingerprint = prepared.batch_fingerprint.as_str();
+    let (next_rev, header) = commit(db, wtxn, &delta, provenance, true, fingerprint)?;
+    result.commit_id = Some(header.commit_id);
+    if let Some(mid) = &prepared.mutation_id {
+        keep_receipt(
+            db,
+            wtxn,
+            mid,
+            &prepared.batch_fingerprint,
+            next_rev,
+            &result,
+        )?;
+    }
+
+    Ok(AppliedMutation {
+        disposition: WriteDisposition::Applied,
+        revision: next_rev,
+        result,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -702,66 +851,7 @@ impl GraphMutationDoor for LmdbStore {
         provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
-        db.write_txn(|wtxn| {
-            // Step 1 (GraphWrite.tla): Check receipt BEFORE expected_version CAS.
-            if let Some(mid) = &prepared.mutation_id {
-                if let Some(before) = replay(&db, wtxn, mid, &prepared.batch_fingerprint)? {
-                    return Ok(before);
-                }
-            }
-
-            // Step 2: Optimistic concurrency version check.
-            let current_rev = db.read_revision(wtxn).map_err(TxnErr::Store)?;
-            if current_rev != expected_version {
-                return Err(TxnErr::Store(StoreError::VersionConflict {
-                    expected: expected_version,
-                    actual: current_rev,
-                }));
-            }
-
-            if !prepared.batch.has_work() {
-                let result = MutationResult::default();
-                if let Some(mid) = &prepared.mutation_id {
-                    keep_receipt(
-                        &db,
-                        wtxn,
-                        mid,
-                        &prepared.batch_fingerprint,
-                        current_rev,
-                        &result,
-                    )?;
-                }
-                return Ok(AppliedMutation {
-                    disposition: WriteDisposition::Applied,
-                    revision: current_rev,
-                    result,
-                });
-            }
-
-            let mut view = TxnView { db: &db, txn: wtxn };
-            let mutation_id = prepared.mutation_id.as_ref();
-            let (delta, mut result) =
-                Delta::of_batch(&mut view, pot_id, mutation_id, &prepared.batch)?;
-            let fingerprint = prepared.batch_fingerprint.as_str();
-            let (next_rev, header) = commit(&db, wtxn, &delta, provenance, true, fingerprint)?;
-            result.commit_id = Some(header.commit_id);
-            if let Some(mid) = &prepared.mutation_id {
-                keep_receipt(
-                    &db,
-                    wtxn,
-                    mid,
-                    &prepared.batch_fingerprint,
-                    next_rev,
-                    &result,
-                )?;
-            }
-
-            Ok(AppliedMutation {
-                disposition: WriteDisposition::Applied,
-                revision: next_rev,
-                result,
-            })
-        })
+        db.write_txn(|wtxn| apply(&db, wtxn, pot_id, expected_version, prepared, provenance))
     }
 
     fn reset_pot(
@@ -878,8 +968,7 @@ fn holding_by_end(
     Ok(Some(found))
 }
 
-/// The claims that `filter` allows, as far as the indexes can tell. Only the
-/// claim itself shows whether it has begun at `active_at`, and who may see it.
+/// The claims that `filter` allows before checking starts and visibility.
 fn allowed_claims(
     db: &PotDb,
     rtxn: &RoTxn<'_>,
@@ -890,6 +979,9 @@ fn allowed_claims(
     if candidates.is_empty() {
         return Ok(candidates);
     }
+    // Walks and filters take claims out of the result one at a time, which is
+    // slow in runs.
+    candidates.remove_run_compression();
 
     // Subtract rare minority bitmaps first (served from revision-keyed hot cache).
     if !filter.include_retired {
@@ -999,12 +1091,20 @@ fn incident(
     inward: bool,
 ) -> Result<RoaringBitmap, StoreError> {
     let mut touching = RoaringBitmap::new();
+    // One list of runs would turn the union into runs, and each claim of a later
+    // list would then be inserted among them on its own.
+    let mut add = |index, key| {
+        let mut claims = read_bitmap(index, rtxn, key)?;
+        claims.remove_run_compression();
+        touching |= claims;
+        Ok::<_, StoreError>(())
+    };
     for key in frontier {
         if outward {
-            touching |= read_bitmap(&db.idx_subject, rtxn, key)?;
+            add(&db.idx_subject, key)?;
         }
         if inward {
-            touching |= read_bitmap(&db.idx_object, rtxn, key)?;
+            add(&db.idx_object, key)?;
         }
     }
     Ok(touching)
@@ -1021,8 +1121,7 @@ fn visit_allowed(
 ) -> Result<(), StoreError> {
     for ord in allowed {
         if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
-            let row: ClaimRow = serde_json::from_slice(bytes)
-                .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
+            let row = codec::decode_claim(&db.pot_id, bytes)?;
             if filter.allows(row.interval) && reader.sees(&row.properties) {
                 visit(ord, row);
             }
@@ -1039,7 +1138,7 @@ fn read_allowed(
     filter: &ClaimQueryFilter,
     allowed: &RoaringBitmap,
 ) -> Result<Vec<(u32, ClaimRow)>, StoreError> {
-    let mut out = Vec::with_capacity(allowed.len().min(256) as usize);
+    let mut out = Vec::with_capacity(allowed.len() as usize);
     visit_allowed(db, rtxn, reader, filter, allowed, |ord, row| {
         out.push((ord, row))
     })?;
@@ -1092,8 +1191,17 @@ impl ClaimQuery for LmdbStore {
     ) -> Result<Vec<ClaimRow>, StoreError> {
         let db = self.pool.get_or_open(&reader.pot_id)?;
         db.read_txn(|rtxn| {
-            let found = matching_claims(&db, rtxn, reader, filter)?;
-            Ok(found.into_iter().map(|(_, claim)| claim).collect())
+            let allowed = allowed_claims(&db, rtxn, filter)?;
+            // A second list without the ordinals would copy every row.
+            let mut found = Vec::with_capacity(allowed.len() as usize);
+            visit_allowed(&db, rtxn, reader, filter, &allowed, |_, row| {
+                found.push(row)
+            })?;
+            found.sort_by(|a, b| a.record_id.cmp(&b.record_id));
+            if let Some(limit) = filter.limit {
+                found.truncate(limit);
+            }
+            Ok(found)
         })
     }
 
@@ -1156,6 +1264,38 @@ impl ClaimQuery for LmdbStore {
         })
     }
 
+    fn visit_facts(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        visit: &mut FactVisitor<'_>,
+    ) -> Result<(), StoreError> {
+        if filter.limit.is_some() {
+            for claim in self.find_claims(reader, filter)? {
+                visit(&(&claim).into(), &|| Ok(claim.clone()))?;
+            }
+            return Ok(());
+        }
+        let db = self.pool.get_or_open(&reader.pot_id)?;
+        db.read_txn(|rtxn| {
+            // Whoever looks for the newest claims finds most of them at the end,
+            // and then needs no other whole row.
+            for ord in allowed_claims(&db, rtxn, filter)?.iter().rev() {
+                let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? else {
+                    continue;
+                };
+                let facts = codec::claim_facts(bytes)?;
+                let read = || codec::decode_claim(&db.pot_id, bytes);
+                if filter.allows(facts.interval)
+                    && (reader.allowed.is_none() || reader.sees(&read()?.properties))
+                {
+                    visit(&facts, &read)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn claims_by_id(
         &self,
         reader: &Reader,
@@ -1212,8 +1352,9 @@ impl ClaimQuery for LmdbStore {
 // ClaimIndex (marks in LMDB, vectors in files)
 // ---------------------------------------------------------------------------
 
-/// How many claims one call to the embedder takes.
-const EMBED_BATCH: usize = 64;
+/// Amortize the file syncs over a burst, but release the lock between batches
+/// so searches can pass (IDX-4, IDX-7).
+const EMBED_BATCH: usize = 256;
 
 struct Pending {
     ordinal: u32,
@@ -1230,7 +1371,8 @@ fn pending(db: &PotDb, rtxn: &RoTxn<'_>, limit: usize) -> Result<Vec<Pending>, S
         .map(|mark| {
             let (ordinal, since) = mark.map_err(map_heed_err)?;
             let stored = db.claims.get(rtxn, &ordinal).map_err(map_heed_err)?;
-            let claim: Option<ClaimRow> = stored.map(decode).transpose()?;
+            let claim = stored.map(|bytes| codec::decode_claim(&db.pot_id, bytes));
+            let claim = claim.transpose()?;
             Ok(Pending {
                 ordinal,
                 since,
@@ -1251,13 +1393,16 @@ impl LmdbStore {
         mut batch: Vec<Pending>,
     ) -> Result<usize, StoreError> {
         let texts: Vec<_> = batch.iter().filter_map(|one| one.text.as_deref()).collect();
-        let vectors = match texts.as_slice() {
-            [] => Vec::new(),
-            texts => embedder.embed_batch(texts)?,
-        };
-        if vectors.len() != texts.len() {
-            let message = "the embedder did not return one vector for each text".to_owned();
-            return Err(StoreError::Internal(message));
+        // Keep the model's working set and time holding its session separate
+        // from the number of vectors that share a file sync.
+        let mut vectors = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(64) {
+            let embedded = embedder.embed_batch(chunk)?;
+            if embedded.len() != chunk.len() {
+                let message = "the embedder did not return one vector for each text".to_owned();
+                return Err(StoreError::Internal(message));
+            }
+            vectors.extend(embedded);
         }
         let mut vectors = vectors.into_iter();
         let mut vector_of: BTreeMap<u32, Vec<f32>> = batch
@@ -1371,6 +1516,27 @@ impl ClaimIndex for LmdbStore {
         self.score_matching(reader, filter, near, None, &|_| true)
     }
 
+    fn exact_pages(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        lookup: &ExactLookup<'_>,
+    ) -> Result<Option<BTreeMap<Include, ClaimPage>>, StoreError> {
+        if reader.allowed.is_some() || filter.include_invalidated || filter.limit.is_some() {
+            return Ok(None);
+        }
+        let db = self.pool.get_or_open(&reader.pot_id)?;
+        db.prepare_retrieval();
+        // Take the file lock *before* opening the one read transaction for
+        // selection, scoring and the page (IDX-6, RET-6).
+        match lookup.near {
+            Some(_) => self.vectors.read(&reader.pot_id, |files| {
+                db.read_txn(|txn| db.pages(txn, filter, lookup, Some(files)))
+            }),
+            None => db.read_txn(|txn| db.pages(txn, filter, lookup, None)),
+        }
+    }
+
     fn score_matching(
         &self,
         reader: &Reader,
@@ -1467,7 +1633,8 @@ impl ClaimIndex for LmdbStore {
                 let vectors = &self.vectors;
                 vectors.search(&reader.pot_id, near.embedder_id, near.vector, among, limit)
             };
-            similarity.extend(search(&(&picked & &measured), usize::MAX)?);
+            let extra = &picked & &measured;
+            similarity.extend(search(&extra, usize::MAX)?);
             similarity.extend(search(&measured, near.limit)?);
             picked.extend(similarity.keys());
         }
@@ -1508,7 +1675,8 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError>
 
 fn read_entity(db: &PotDb, rtxn: &RoTxn<'_>, key: &str) -> Result<Option<GraphEntity>, StoreError> {
     let bytes = lookup(&db.entities, rtxn, key)?;
-    bytes.map(decode).transpose()
+    let entity = bytes.map(|bytes| codec::decode_entity(key, bytes));
+    entity.transpose()
 }
 
 fn read_claims(
@@ -1519,7 +1687,7 @@ fn read_claims(
     let mut claims = Vec::with_capacity(ordinals.len() as usize);
     for ordinal in ordinals {
         if let Some(bytes) = db.claims.get(rtxn, &ordinal).map_err(map_heed_err)? {
-            claims.push(decode(bytes)?);
+            claims.push(codec::decode_claim(&db.pot_id, bytes)?);
         }
     }
     Ok(claims)
@@ -1587,7 +1755,7 @@ impl GraphInspection for LmdbStore {
                     if Overview::comes_last(key) != last {
                         continue;
                     }
-                    let entity: GraphEntity = decode(bytes)?;
+                    let entity = codec::decode_entity(key, bytes)?;
                     if !reader.sees(&entity.properties) {
                         continue;
                     }
@@ -1636,9 +1804,8 @@ impl GraphAnalytics for LmdbStore {
         db.read_txn(|rtxn| {
             let entities = db.entities.iter(rtxn).map_err(map_heed_err)?;
             let labels = entities.map(|item| {
-                let (_, bytes) = item.map_err(map_heed_err)?;
-                let entity: GraphEntity = decode(bytes)?;
-                Ok((entity.key, entity.labels))
+                let (key, bytes) = item.map_err(map_heed_err)?;
+                codec::entity_labels(key, bytes)
             });
             labels.collect()
         })
@@ -1650,6 +1817,9 @@ impl GraphAnalytics for LmdbStore {
         repair: bool,
     ) -> Result<BTreeMap<String, usize>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
+        if repair {
+            db.complete_retrieval()?;
+        }
         let counts = db.read_txn(|rtxn| Ok(Broken::find(&db, rtxn)?.count()))?;
         if !repair || counts.is_empty() {
             return Ok(counts);
@@ -1669,17 +1839,16 @@ impl GraphAnalytics for LmdbStore {
                 let mut counts = ClaimCounter::default();
                 for item in claims {
                     let (_, bytes) = item.map_err(map_heed_err)?;
-                    let claim: ClaimRow = decode(bytes)?;
+                    let claim = codec::decode_claim(&db.pot_id, bytes)?;
                     if reader.sees(&claim.properties) {
-                        counts.observe(&claim);
+                        counts.observe(&(&claim).into());
                     }
                 }
                 return Ok(counts.finish());
             }
             ClaimSummary::of(claims.map(|item| {
-                let (ordinal, bytes) = item.map_err(map_heed_err)?;
-                serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))
+                let (_, bytes) = item.map_err(map_heed_err)?;
+                codec::claim_facts(bytes)
             }))
         })
     }
@@ -1703,14 +1872,20 @@ impl GraphAnalytics for LmdbStore {
             let mut by_label: BTreeMap<String, usize> = BTreeMap::new();
             let mut entity_count = 0usize;
             for item in db.entities.iter(rtxn).map_err(map_heed_err)? {
-                let (_, bytes) = item.map_err(map_heed_err)?;
-                let ent: GraphEntity = serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                if !reader.sees(&ent.properties) {
-                    continue;
-                }
+                let (key, bytes) = item.map_err(map_heed_err)?;
+                // Whoever sees the whole pot needs only the labels.
+                let labels = match reader.allowed {
+                    None => codec::entity_labels(key, bytes)?.1,
+                    Some(_) => {
+                        let entity = codec::decode_entity(key, bytes)?;
+                        if !reader.sees(&entity.properties) {
+                            continue;
+                        }
+                        entity.labels
+                    }
+                };
                 entity_count += 1;
-                for lbl in ent.labels {
+                for lbl in labels {
                     *by_label.entry(lbl.spec().name.to_string()).or_insert(0) += 1;
                 }
             }
@@ -1762,7 +1937,7 @@ fn snapshot_entities<'a>(
     let entities = db.entities.iter(txn).map_err(map_heed_err)?;
     Ok(entities.map(|item| {
         let (key, bytes) = item.map_err(map_heed_err)?;
-        let mut e: GraphEntity = decode(bytes)?;
+        let mut e = codec::decode_entity(key, bytes)?;
         if e.key.as_str() != key {
             return Err(StoreError::Internal(format!("wrong entity at {key:?}")));
         }
@@ -1791,7 +1966,7 @@ fn snapshot_claims<'a>(
     let rows = ids.iter(txn).map_err(map_heed_err)?.map(move |item| {
         let (id, ordinal) = item.map_err(map_heed_err)?;
         let bytes = db.claims.get(txn, &ordinal).map_err(map_heed_err)?;
-        let c: ClaimRow = decode(bytes.ok_or_else(broken)?)?;
+        let c = codec::decode_claim(&db.pot_id, bytes.ok_or_else(broken)?)?;
         if c.record_id != id {
             return Err(broken());
         }
@@ -1979,7 +2154,7 @@ impl GraphJournal for LmdbStore {
         db.read_txn(|rtxn| {
             let older = ..filter.before.unwrap_or(u64::MAX);
             let stored = db.commits.rev_range(rtxn, &older).map_err(map_heed_err)?;
-            let headers = stored.map(|item| decode(item.map_err(map_heed_err)?.1));
+            let headers = stored.map(|item| journal::read(item.map_err(map_heed_err)?.1));
             CommitPage::read(headers, filter)
         })
     }
@@ -2036,6 +2211,59 @@ fn decode_plan(bytes: &[u8]) -> Result<PlanRecord, StoreError> {
     serde_json::from_slice(bytes).map_err(|e| StoreError::Internal(format!("corrupt plan: {e}")))
 }
 
+/// What [`PlanStore::add`] does, inside the transaction of its caller.
+fn add_plan(
+    db: &PotDb,
+    wtxn: &mut RwTxn<'_>,
+    plan: &PlanRecord,
+    change: &MutationBatch,
+) -> Result<Option<PlanRecord>, TxnErr> {
+    let id = plan.plan_id.as_str();
+    if let Some(key) = plan.idempotency_key.as_deref() {
+        if !is_key(key) {
+            let message = "an idempotency key has 1 to 511 bytes".to_owned();
+            return Err(TxnErr::Store(StoreError::Validation(message)));
+        }
+        let owner = match db
+            .plan_reservations
+            .get(wtxn, key)
+            .map_err(TxnErr::from_heed)?
+        {
+            Some(owner) => db.plans.get(wtxn, owner).map_err(TxnErr::from_heed)?,
+            None => None,
+        };
+        let owner = owner.map(decode_plan).transpose().map_err(TxnErr::Store)?;
+        if let Some(mut owner) = owner {
+            if owner.request_fingerprint != plan.request_fingerprint {
+                return Err(TxnErr::Store(StoreError::IdempotencyConflict {
+                    key: key.to_owned(),
+                }));
+            }
+            if !owner.status.has_failed() {
+                return Ok(Some(owner));
+            }
+            owner.reserves_idempotency = false;
+            db.plans
+                .put(
+                    wtxn,
+                    owner.plan_id.as_str(),
+                    &encode(&owner).map_err(TxnErr::Store)?,
+                )
+                .map_err(TxnErr::from_heed)?;
+        }
+        db.plan_reservations
+            .put(wtxn, key, id)
+            .map_err(TxnErr::from_heed)?;
+    }
+    db.plans
+        .put(wtxn, id, &encode(plan).map_err(TxnErr::Store)?)
+        .map_err(TxnErr::from_heed)?;
+    db.plan_changes
+        .put(wtxn, id, &journal::pack(&encode(change)?)?)
+        .map_err(TxnErr::from_heed)?;
+    Ok(None)
+}
+
 impl PlanStore for LmdbStore {
     fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
@@ -2063,11 +2291,7 @@ impl PlanStore for LmdbStore {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
             let found = lookup(&db.plan_changes, rtxn, plan_id.as_str())?;
-            let read = |bytes| {
-                serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}")))
-            };
-            found.map(read).transpose()
+            found.map(journal::read).transpose()
         })
     }
 
@@ -2077,51 +2301,31 @@ impl PlanStore for LmdbStore {
         change: &MutationBatch,
     ) -> Result<Option<PlanRecord>, StoreError> {
         let db = self.pool.get_or_open(&plan.pot_id)?;
-        let id = plan.plan_id.as_str();
+        db.write_txn(|wtxn| add_plan(&db, wtxn, plan, change))
+    }
+
+    fn add_and_apply(
+        &self,
+        graph: &dyn GraphStore,
+        plan: &PlanRecord,
+        mutation: &PreparedMutation,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        if !std::ptr::addr_eq(graph, self) {
+            return Ok(None);
+        }
+        let db = self.pool.get_or_open(&plan.pot_id)?;
+        let provenance = plan.write_provenance();
         db.write_txn(|wtxn| {
-            if let Some(key) = plan.idempotency_key.as_deref() {
-                if !is_key(key) {
-                    let message = "an idempotency key has 1 to 511 bytes".to_owned();
-                    return Err(TxnErr::Store(StoreError::Validation(message)));
-                }
-                let owner = match db
-                    .plan_reservations
-                    .get(wtxn, key)
-                    .map_err(TxnErr::from_heed)?
-                {
-                    Some(owner) => db.plans.get(wtxn, owner).map_err(TxnErr::from_heed)?,
-                    None => None,
-                };
-                let owner = owner.map(decode_plan).transpose().map_err(TxnErr::Store)?;
-                if let Some(mut owner) = owner {
-                    if owner.request_fingerprint != plan.request_fingerprint {
-                        return Err(TxnErr::Store(StoreError::IdempotencyConflict {
-                            key: key.to_owned(),
-                        }));
-                    }
-                    if !owner.status.has_failed() {
-                        return Ok(Some(owner));
-                    }
-                    owner.reserves_idempotency = false;
-                    db.plans
-                        .put(
-                            wtxn,
-                            owner.plan_id.as_str(),
-                            &encode(&owner).map_err(TxnErr::Store)?,
-                        )
-                        .map_err(TxnErr::from_heed)?;
-                }
-                db.plan_reservations
-                    .put(wtxn, key, id)
-                    .map_err(TxnErr::from_heed)?;
+            if let Some(owner) = add_plan(&db, wtxn, plan, &mutation.batch)? {
+                return Ok(Some(owner));
             }
+            let (pot_id, expected) = (&plan.pot_id, plan.expected_revision);
+            let applied = apply(&db, wtxn, pot_id, expected, mutation, Some(&provenance))?;
+            let landed = plan.landed_at(applied.revision);
             db.plans
-                .put(wtxn, id, &encode(plan).map_err(TxnErr::Store)?)
+                .put(wtxn, plan.plan_id.as_str(), &encode(&landed)?)
                 .map_err(TxnErr::from_heed)?;
-            db.plan_changes
-                .put(wtxn, id, &encode(change).map_err(TxnErr::Store)?)
-                .map_err(TxnErr::from_heed)?;
-            Ok(None)
+            Ok(Some(landed))
         })
     }
 
@@ -2263,7 +2467,7 @@ mod tests {
     use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
     use potpie_store::memory::MemoryGraphStore;
     use potpie_store::HashEmbedder;
-    use potpie_store::{conformance, ResourceIndex};
+    use potpie_store::{conformance, PlanStatus, ResourceIndex};
     use proptest::prelude::*;
     use tempfile::TempDir;
 
@@ -2271,6 +2475,29 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn adopt_outgrows_the_eighth_map_and_survives_reopen() {
+        let (dir, store) = temp_store();
+        let id = PotId::from("large");
+        let db = store.pool.get_or_open(&id).unwrap();
+        // Scale down the starting map, not the number of real MapFull retries.
+        // SAFETY: this test alone owns the store and no transaction is open.
+        unsafe { db.env.resize(64 * 1024) }.unwrap();
+        let eighth = db.env.info().map_size << 7;
+        drop(db);
+        let pot = adopt::WholePot {
+            revision: Revision(42),
+            legacy: (0..128)
+                .map(|i| (format!("record/{i}"), "x".repeat(eighth / 128).into()))
+                .collect(),
+            ..Default::default()
+        };
+        store.adopt(&id, &pot).unwrap();
+        drop(store);
+        let reopened = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        assert_eq!(reopened.whole(&id).unwrap(), pot);
     }
 
     #[test]
@@ -2284,6 +2511,84 @@ mod tests {
     fn lmdb_passes_plan_store_conformance() {
         let (_dir, store) = temp_store();
         conformance::verify_plan_store_contract(&store);
+    }
+
+    /// PLN-12.
+    #[test]
+    fn a_plan_lands_with_its_change_or_not_at_all() {
+        let (_dir, store) = temp_store();
+        let pot = PotId::from("pot-at-once");
+        let write = |id: &str, expected: u64, entity: &str| {
+            let entity = EntityUpsert {
+                entity_key: entity.to_owned(),
+                labels: vec![EntityLabel::Service],
+                properties: BTreeMap::new(),
+            };
+            let batch = MutationBatch {
+                entity_upserts: vec![entity],
+                ..MutationBatch::default()
+            };
+            let mutation = PreparedMutation::from_batch(Some(MutationId::from(id)), batch);
+            let plan = PlanRecord {
+                plan_id: PlanId::from(id),
+                pot_id: pot.clone(),
+                mutation_id: MutationId::from(id),
+                idempotency_key: Some(id.to_owned()),
+                reserves_idempotency: true,
+                request_fingerprint: Fingerprint::from("request"),
+                batch_fingerprint: mutation.batch_fingerprint.clone(),
+                status: PlanStatus::Committing,
+                risk: potpie_core::mutations::MutationRisk::Low,
+                approval: None,
+                expected_revision: Revision(expected),
+                committed_revision: None,
+                provenance: ProvenanceContext::default(),
+                created_at: UtcMicros(1),
+                expires_at: UtcMicros(9),
+                updated_at: UtcMicros(1),
+            };
+            (plan, mutation)
+        };
+        let transactions = || {
+            let db = store.pool.get_or_open(&pot).unwrap();
+            db.env.info().last_txn_id
+        };
+        let (plan, mutation) = write("one", 0, "service:a");
+        let elsewhere = temp_store();
+        let apart = store.add_and_apply(&elsewhere.1, &plan, &mutation);
+        assert_eq!(apart.unwrap(), None);
+
+        let before = transactions();
+        let landed = store.add_and_apply(&store, &plan, &mutation).unwrap();
+        assert_eq!(transactions(), before + 1);
+        assert_eq!(landed, Some(plan.landed_at(Revision(1))));
+        assert_eq!(store.get(&pot, &plan.plan_id).unwrap(), landed);
+        assert_eq!(
+            store.change(&pot, &plan.plan_id).unwrap(),
+            Some(mutation.batch.clone())
+        );
+        let found = store.lookup_execution(&pot, &plan.mutation_id, &plan.batch_fingerprint);
+        assert!(matches!(found.unwrap(), MutationExecutionLookup::Found(_)));
+
+        // The owner of the key is the answer, and nothing else is written.
+        let (mut other, change) = write("two", 1, "service:b");
+        other.idempotency_key = plan.idempotency_key;
+        let owner = store.add_and_apply(&store, &other, &change).unwrap();
+        assert_eq!(owner, landed);
+
+        let refused = [
+            write("late", 0, "service:b"),
+            write("long", 1, &format!("service:{}", "n".repeat(600))),
+        ];
+        let refused = refused.map(|(plan, mutation)| {
+            let error = store.add_and_apply(&store, &plan, &mutation).unwrap_err();
+            assert_eq!(store.owner_of(&pot, plan.plan_id.as_str()).unwrap(), None);
+            error
+        });
+        assert!(matches!(refused[0], StoreError::VersionConflict { .. }));
+        assert!(matches!(refused[1], StoreError::Validation(_)));
+        assert_eq!(store.list(&pot).unwrap().len(), 1);
+        assert_eq!(store.current_version(&pot).unwrap(), Revision(1));
     }
 
     #[test]
@@ -2381,7 +2686,13 @@ mod tests {
             gone.map_err(TxnErr::from_heed)?;
             db.idx_word.clear(wtxn).map_err(TxnErr::from_heed)?;
             let ghost = RoaringBitmap::from_iter([9_999]);
-            write_bitmap(&db.idx_subject, wtxn, "service:ghost", &ghost)?;
+            write_bitmap(&db.idx_subject, wtxn, "service:ghost", ghost.clone())?;
+            write_bitmap(&db.idx_service, wtxn, "ghost", ghost)?;
+            let start = db::time_key(UtcMicros(-1), 9_999);
+            db.claim_starts.put(wtxn, &start, &()).unwrap();
+            let first = claim_ordinal(&db, wtxn, &before[0].record_id)?.unwrap();
+            db.claim_ranks.put(wtxn, &first, b"broken").unwrap();
+            db.claim_ranks.put(wtxn, &9_999, b"ghost").unwrap();
             let ids = &db.claim_by_record_id;
             ids.delete(wtxn, &before[0].record_id)
                 .map_err(TxnErr::from_heed)?;
@@ -2401,8 +2712,11 @@ mod tests {
         let found = store.check_indexes(&pot, false).unwrap();
         assert_eq!(found["predicates"], 1);
         assert_eq!(found["subjects"], 1);
+        assert_eq!(found["services"], 1);
         assert_eq!(found["record IDs"], 2);
         assert_eq!(found["claim ends"], 2);
+        assert_eq!(found["claim starts"], 1);
+        assert_eq!(found["claim ranks"], 2);
         assert!(found["words"] > 3);
         assert_eq!(store.current_version(&pot).unwrap(), revision);
         // There are as many record IDs as claims, but one points to another row.
@@ -2413,6 +2727,37 @@ mod tests {
         assert!(store.current_version(&pot).unwrap() > revision);
         assert_eq!(find(), before);
         store.write_snapshot(&pot, &mut std::io::sink()).unwrap();
+    }
+
+    /// An older build stored the same list without runs. Both are sound.
+    #[test]
+    fn a_list_of_claims_is_stored_as_runs() {
+        let (_dir, store) = temp_store();
+        let pot = PotId::from("pot-runs");
+        let change = |number| (number, None, Some([Some(1), None, None]));
+        let changes: Vec<_> = (0..5_000).map(change).collect();
+        set_times(&store, &pot, &changes, false);
+        let db = store.pool.get_or_open(&pot).unwrap();
+        let stored = |txn: &RoTxn<'_>| {
+            let bytes = lookup(&db.idx_object, txn, "service:hub")?;
+            Ok(bytes.unwrap().len())
+        };
+        assert!(db.read_txn(stored).unwrap() < 100);
+        db.write_txn(|wtxn| {
+            let mut plain = read_bitmap(&db.idx_object, wtxn, "service:hub")?;
+            assert_eq!(plain.len(), 5_000);
+            plain.remove_run_compression();
+            let mut bytes = Vec::new();
+            plain.serialize_into(&mut bytes).unwrap();
+            assert!(bytes.len() > 8_000);
+            let put = db.idx_object.put(wtxn, "service:hub", &bytes);
+            put.map_err(TxnErr::from_heed)
+        })
+        .unwrap();
+        assert_eq!(store.check_indexes(&pot, false).unwrap(), BTreeMap::new());
+        set_times(&store, &pot, &[change(5_000)], false);
+        assert!(db.read_txn(stored).unwrap() < 100);
+        assert_eq!(store.check_indexes(&pot, false).unwrap(), BTreeMap::new());
     }
 
     #[test]
@@ -2617,8 +2962,8 @@ reviews: vec![],
     /// The times of a claim, or `None` if there is no claim.
     type Times = Option<[Option<i64>; 3]>;
 
-    /// Gives some claims other times in one commit. An older build does not know
-    /// `claim_ends`, so it leaves the table and its mark as they were.
+    /// Gives some claims other times in one commit. An older build leaves
+    /// the time and retrieval indexes and their marks as they were.
     fn set_times(store: &LmdbStore, pot: &PotId, changes: &[(usize, Times, Times)], older: bool) {
         let row = |number: usize, times: Times| {
             let [valid_at, invalid_at, valid_until] = times?.map(|time| time.map(UtcMicros));
@@ -2667,8 +3012,19 @@ reviews: vec![],
             let ends = db.claim_ends.iter(wtxn).unwrap();
             let ends = ends.map(|one| one.map(|(key, start)| (key.to_owned(), start)));
             let ends: Vec<_> = ends.collect::<Result<_, _>>().unwrap();
+            let stamp = db
+                .meta
+                .get(wtxn, "retrieval_revision")
+                .unwrap()
+                .map(<[u8]>::to_owned);
+            if older {
+                db.meta.delete(wtxn, "retrieval_revision").unwrap();
+            }
             commit(&db, wtxn, &delta, None, true, "times")?;
             if older {
+                db.meta
+                    .put(wtxn, "retrieval_revision", &stamp.unwrap())
+                    .unwrap();
                 db.meta.put(wtxn, "ends_revision", &mark.unwrap()).unwrap();
                 db.claim_ends.clear(wtxn).unwrap();
                 for (key, start) in &ends {
@@ -2678,6 +3034,47 @@ reviews: vec![],
             Ok(())
         })
         .unwrap();
+    }
+
+    /// MAP-4: neither a live reader nor a later writer trusts the old page.
+    #[test]
+    fn an_older_write_invalidates_exact_pages_until_they_are_rebuilt() {
+        let (dir, store) = temp_store();
+        let pot = PotId::from("pot-pages");
+        let page = |store: &LmdbStore, at| {
+            let filter = ClaimQueryFilter {
+                active_at: Some(UtcMicros(at)),
+                ..Default::default()
+            };
+            let lookup = ExactLookup {
+                families: &[Include::RawGraph],
+                open: true,
+                services: vec!["s0".into()],
+                topology: None,
+                query: "",
+                near: None,
+                freshness: potpie_core::ranking::FreshnessPreference::Balanced,
+                limit: 1,
+            };
+            store
+                .exact_pages(&Reader::whole(&pot), &filter, &lookup)
+                .unwrap()
+                .map(|pages| pages[&Include::RawGraph].matches)
+        };
+        let first = Some([Some(-2), None, None]);
+        let later = Some([Some(1), None, Some(3)]);
+        set_times(&store, &pot, &[(0, None, first)], false);
+        assert_eq!(page(&store, 0), Some(1));
+        set_times(&store, &pot, &[(0, first, later)], true);
+        assert_eq!(page(&store, 0), None);
+        set_times(&store, &pot, &[(1, None, first)], false);
+        assert_eq!(page(&store, 0), None);
+        drop(store);
+        let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        assert_eq!(page(&store, 0), Some(0));
+        assert_eq!(page(&store, 1), Some(1));
+        assert_eq!(page(&store, 3), Some(0));
+        assert!(store.check_indexes(&pot, false).unwrap().is_empty());
     }
 
     proptest! {
@@ -2744,7 +3141,7 @@ reviews: vec![],
                             };
                             let allows = |[start, invalid, until]: [Option<i64>; 3]| match at {
                                 None => invalid.is_none(),
-                                // No index shows whether it has begun (`RET-4`).
+                                // The shortlist does not check starts (`RET-4`).
                                 Some(_) if invalid.or(until).is_none() => true,
                                 Some(at) => {
                                     start.is_none_or(|start| start <= at)

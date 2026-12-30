@@ -99,6 +99,8 @@ pub(crate) struct Planned {
     warnings: Vec<Issue>,
     /// An earlier call with the same idempotency key made the plan.
     is_known: bool,
+    /// The change landed together with the plan (`PLN-12`).
+    has_landed: bool,
 }
 
 /// How a commit ended.
@@ -200,8 +202,9 @@ pub(crate) struct Plans<'a> {
 impl Plans<'_> {
     /// Checks and settles a request, and stores its plan (`PLN-1`).
     ///
-    /// With `start`, a plan that needs nothing more is stored as started, which
-    /// saves the commit one write.
+    /// With `start`, a plan that needs nothing more lands at once if the stores
+    /// can do that (`PLN-12`). Otherwise it is stored as started, which saves the
+    /// commit one write.
     pub fn prepare(
         &self,
         ask: &Ask<'_>,
@@ -349,12 +352,35 @@ impl Plans<'_> {
             expires_at: UtcMicros(now.0 + life * 1_000_000),
             updated_at: now,
         };
+        let change = if plan.status == PlanStatus::Committing {
+            let mutation = mutation_of(&plan, change);
+            let stored = self.plans.add_and_apply(self.graph, &plan, &mutation);
+            let change = mutation.batch;
+            match stored {
+                Ok(Some(stored)) if stored.plan_id == plan.plan_id => {
+                    return Ok(Ok(Planned {
+                        plan: stored,
+                        change,
+                        warnings: issues,
+                        is_known: false,
+                        has_landed: true,
+                    }));
+                }
+                Ok(Some(owner)) => return self.known(owner, issues),
+                // The separate steps give the answer. If the store failed after
+                // the write, they find its receipt.
+                Ok(None) | Err(_) => change,
+            }
+        } else {
+            change
+        };
         match self.plans.add(&plan, &change) {
             Ok(None) => Ok(Ok(Planned {
                 plan,
                 change,
                 warnings: issues,
                 is_known: false,
+                has_landed: false,
             })),
             Ok(Some(owner)) => self.known(owner, issues),
             Err(StoreError::IdempotencyConflict { key }) => Ok(Err(key_reused(&key))),
@@ -426,6 +452,7 @@ impl Plans<'_> {
             plan,
             warnings,
             is_known: true,
+            has_landed: false,
         }))
     }
 
@@ -642,16 +669,8 @@ impl Plans<'_> {
                 }
             }
 
-            let prepared = PreparedMutation {
-                mutation_id: Some(plan.mutation_id.clone()),
-                batch: change,
-                batch_fingerprint: plan.batch_fingerprint.clone(),
-            };
-            // The start of the plan, also for the caller that takes it over.
-            let provenance = ProvenanceContext {
-                committed_at: Some(plan.updated_at),
-                ..plan.provenance.clone()
-            };
+            let prepared = mutation_of(&plan, change);
+            let provenance = plan.write_provenance();
             let written = self.graph.compare_and_apply(
                 self.pot_id,
                 plan.expected_revision,
@@ -673,8 +692,7 @@ impl Plans<'_> {
             let mut next = plan.clone();
             match written {
                 Ok((revision, before)) => {
-                    next.status = PlanStatus::Committed;
-                    next.committed_revision = Some(revision);
+                    let next = plan.landed_at(revision);
                     // The receipt decides, so a lost status change is harmless.
                     let _ = self.plans.compare_and_set(&plan, &next);
                     return Ok(Commit {
@@ -738,6 +756,13 @@ impl Plans<'_> {
             if planned.plan.status == PlanStatus::ReviewRequired && approved_by.is_none() {
                 return Ok(Written::Waiting(planned));
             }
+            if planned.has_landed {
+                return Ok(Written::Ended(Commit {
+                    plan: planned.plan,
+                    change: planned.change,
+                    end: End::Landed { before: false },
+                }));
+            }
             let commit = self.commit_change(planned.plan, planned.change, approved_by, true)?;
             if commit.landed() || attempts == ATTEMPTS {
                 return Ok(Written::Ended(commit));
@@ -790,6 +815,7 @@ impl Plans<'_> {
             change,
             warnings,
             is_known,
+            ..
         } = match prepared {
             Ok(planned) => planned,
             Err(refusal) => {
@@ -1066,6 +1092,15 @@ fn key_reused(key: &str) -> Refusal {
     }
 }
 
+/// The change of a plan as the graph store takes it.
+fn mutation_of(plan: &PlanRecord, change: MutationBatch) -> PreparedMutation {
+    PreparedMutation {
+        mutation_id: Some(plan.mutation_id.clone()),
+        batch: change,
+        batch_fingerprint: plan.batch_fingerprint.clone(),
+    }
+}
+
 /// The command that commits this plan.
 fn commit_command(plan: &PlanRecord) -> String {
     let id = plan.plan_id.as_str();
@@ -1185,7 +1220,8 @@ fn diff(change: &MutationBatch) -> GraphMutationDiff {
 #[cfg(test)]
 mod tests {
     use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
-    use potpie_store::{ClaimQuery, ClaimQueryFilter};
+    use potpie_store::{ClaimQuery, ClaimQueryFilter, GraphJournal, LocalStoreOptions};
+    use potpie_store_local::LmdbStore;
 
     use super::*;
 
@@ -1389,6 +1425,137 @@ mod tests {
         let retry = pot.mutate(keyed(uses("service:a"), "k"));
         assert_eq!(retry.mutation_id, first.mutation_id);
         assert_eq!(pot.open_claims().len(), 2);
+    }
+
+    /// PLN-12: what a write in one call answers and leaves behind, with the plans
+    /// in the store of the graph or in another one.
+    fn trace_of_writes(graph: &LmdbStore, plans: &LmdbStore) -> Vec<Value> {
+        let id = PotId::from("pot");
+        let whole = Reader::whole(&id);
+        let writes = Plans {
+            seen: ScopedGraph {
+                store: graph,
+                reader: &whole,
+            },
+            graph,
+            plans,
+            pot_id: &id,
+            origin: None,
+        };
+        let request = |object: &str, key: &str| {
+            let mutation = keyed(uses(object), key);
+            let parsed = parse(&id, mutation.as_object().unwrap(), None);
+            parsed.unwrap_or_else(|refusal| panic!("{}", refusal.detail))
+        };
+        let interfere = |object: &str| {
+            let ask = asking(request(object, object));
+            assert!(matches!(writes.write(&ask), Ok(Written::Ended(one)) if one.is_new()));
+        };
+        let mut trace = Vec::new();
+        let mut write = |object: &str, key: &str, settle: Option<Settle<'_>>| {
+            let ask = Ask {
+                settle,
+                ..asking(request(object, key))
+            };
+            let answer = match writes.write(&ask) {
+                Ok(Written::Ended(commit)) => json!({
+                    "landed": commit.landed(), "new": commit.is_new(),
+                    "status": commit.plan.status, "revision": commit.plan.committed_revision,
+                    "is_stored": plans.get(&id, &commit.plan.plan_id).unwrap()
+                        == Some(commit.plan),
+                }),
+                Ok(Written::Refused(refusal)) => json!({ "refused": refusal.code() }),
+                Ok(Written::Waiting(_)) => json!("waiting"),
+                Err(error) => json!({
+                    "code": error.code, "message": error.message,
+                    "names_plan": error.details.contains_key("plan_id"),
+                }),
+            };
+            let stored = plans.list(&id).unwrap();
+            let mut left: Vec<_> = stored
+                .iter()
+                .map(|plan| {
+                    assert!(plans.change(&id, &plan.plan_id).unwrap().is_some());
+                    let owner = plans.owner_of(&id, key).unwrap();
+                    json!([
+                        plan.idempotency_key,
+                        plan.status,
+                        plan.reserves_idempotency,
+                        plan.expected_revision,
+                        plan.committed_revision,
+                        owner.is_some_and(|owner| owner.plan_id == plan.plan_id),
+                    ])
+                    .to_string()
+                })
+                .collect();
+            left.sort_unstable();
+            let filter = CommitFilter {
+                limit: 100,
+                ..Default::default()
+            };
+            let commits = graph.list_commits(&id, &filter).unwrap().commits;
+            for commit in &commits {
+                let is_start = |plan: &PlanRecord| plan.updated_at == commit.committed_at;
+                assert!(stored.iter().any(is_start), "{commit:?}");
+            }
+            let ids: Vec<_> = commits.into_iter().map(|one| one.commit_id).collect();
+            trace.push(json!({ "answer": answer, "plans": left, "commits": ids }));
+        };
+
+        write("service:a", "a", None);
+        write("service:a", "a", None);
+        write("service:x", "a", None);
+        // Another write comes between the plan and its change, once and always.
+        let first = std::cell::Cell::new(true);
+        let once = |_: &mut MutationBatch, _: UtcMicros| {
+            if first.replace(false) {
+                interfere("service:between");
+            }
+            Ok(())
+        };
+        write("service:b", "b", Some(&once));
+        let count = std::cell::Cell::new(0);
+        let always = |_: &mut MutationBatch, _: UtcMicros| {
+            count.set(count.get() + 1);
+            interfere(&format!("service:between-{}", count.get()));
+            Ok(())
+        };
+        write("service:c", "c", Some(&always));
+        write("service:c", "c", None);
+        // The store refuses a name that LMDB cannot take (`PLN-11`).
+        let too_long = |change: &mut MutationBatch, _: UtcMicros| {
+            change.entity_upserts[0].entity_key = format!("service:{}", "n".repeat(600));
+            Ok(())
+        };
+        write("service:d", "d", Some(&too_long));
+        write("service:d", "d", None);
+        write("service:e", &"k".repeat(600), None);
+        trace
+    }
+
+    #[test]
+    fn a_write_in_one_transaction_answers_as_one_in_steps() {
+        let open = || {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+            (dir, store)
+        };
+        let ((_one, whole), (_two, graph), (_three, plans)) = (open(), open(), open());
+        let (at_once, in_steps) = (
+            trace_of_writes(&whole, &whole),
+            trace_of_writes(&graph, &plans),
+        );
+        for (at_once, in_steps) in at_once.iter().zip(&in_steps) {
+            assert_eq!(at_once, in_steps);
+        }
+        let ended = |at: usize| at_once[at]["answer"]["status"].as_str();
+        assert_eq!((ended(0), ended(3)), (Some("committed"), Some("committed")));
+        assert_eq!((ended(4), ended(5)), (Some("conflict"), Some("committed")));
+        assert_eq!(at_once[1]["answer"]["new"], false);
+        assert_eq!(at_once[2]["answer"]["refused"], "idempotency_key_reused");
+        assert_eq!(at_once[6]["answer"]["code"], "validation_error");
+        assert_eq!(at_once[7]["answer"]["new"], true);
+        assert_eq!(at_once[8]["answer"]["refused"], "invalid_mutation_payload");
     }
 
     #[test]

@@ -194,17 +194,33 @@ fn setup_upgrades_a_python_home_and_puts_it_back() {
         let file = file.unwrap();
         std::fs::copy(file.path(), user.path("potpie").join(file.file_name())).unwrap();
     }
+    // No upgrade can read it, so it keeps the backup.
+    let folder = user.path("potpie").join("context_graph");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("own-notes.txt"), "mine").unwrap();
     let (code, refused) = user.run(&["search", "queue"]);
     assert_eq!((code, &refused["code"]), (2, &json!("home_needs_upgrade")));
 
     let setup = ["setup", "--in-process", "--agent", "default"];
     let step = &user.ok(&setup)["steps"][0];
     assert_eq!(step["state"], "done", "{step}");
-    assert_eq!(user.ok(&setup)["steps"][0]["state"], "skipped");
+    let again = &user.ok(&setup)["steps"][0];
+    assert_eq!(again["state"], "skipped");
+    for said in [step, again] {
+        assert!(said.to_string().contains("own-notes.txt"), "{said}");
+    }
     let back = user.ok(&["setup", "--restore-backup"]);
     assert_eq!(back["restored_format"], 1);
     let (_, refused) = user.run(&["search", "queue"]);
     assert_eq!(refused["code"], "home_needs_upgrade");
+
+    // Without that file, the new stores have everything.
+    std::fs::remove_file(folder.join("own-notes.txt")).unwrap();
+    std::fs::remove_dir_all(user.path("potpie").join("backups")).unwrap();
+    assert_eq!(user.ok(&setup)["steps"][0]["state"], "done");
+    assert!(!user.path("potpie").join("backups").exists());
+    let (code, refused) = user.run(&["setup", "--restore-backup"]);
+    assert_eq!((code, &refused["code"]), (2, &json!("no_backup")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

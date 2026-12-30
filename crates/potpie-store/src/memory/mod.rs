@@ -1315,4 +1315,29 @@ mod tests {
         let norm: f32 = v1.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
     }
+
+    /// RET-3: a reused buffer has what the whole text has in lowercase, also
+    /// where a letter depends on its neighbours or changes its length.
+    #[test]
+    fn a_claim_text_has_one_lowercase_form() {
+        let mut claim: ClaimRow = serde_json::from_value(serde_json::json!({
+            "record_id": "r", "claim_key": "k", "pot_id": "p",
+            "subject_key": "service:Web", "predicate": "USES", "object_key": "team:ΟΔΟΣ",
+            "evidence_strength": "stated", "interval": {}, "retired": false,
+            "source_refs": [], "evidence": [], "properties": {},
+        }))
+        .unwrap();
+        let mut text = String::new();
+        for fact in [
+            Some("ΣΟΦΟΣ Σ İzmir ΑΣ."),
+            Some("Plain WORDS"),
+            Some(""),
+            None,
+        ] {
+            claim.fact = fact.map(str::to_owned);
+            claim.environment = fact.map(|_| "ΣProd".to_owned());
+            crate::claim_text_lowercase(&claim, &mut text);
+            assert_eq!(text, claim_text(&claim).to_lowercase());
+        }
+    }
 }

@@ -32,7 +32,7 @@ install
 PATH="$work/potpie/bin:$PATH"
 potpie --version
 potpie-daemon --version
-trap 'potpie daemon stop || true; tail -50 "$HOME/.potpie/logs/potpied.log" || true' ERR
+trap 'potpie daemon stop || true; tail -50 "${old:-$HOME/.potpie}/logs/potpied.log" || true' ERR
 
 cd "$work/repo"
 git init -q
@@ -100,6 +100,34 @@ potpie daemon stop
 install
 found="$(potpie --json search 'invoices in Postgres')"
 expect 'Keep invoices' "$found" <<<"$found"
+potpie daemon stop
+
+echo "--- a home in format 4"
+old="$work/format-4"
+cp -R "$here/../crates/potpie-cli/tests/homes/2.2.0" "$old"
+export CONTEXT_ENGINE_HOME="$old"
+if [[ "$archive" == *.zip ]]; then CONTEXT_ENGINE_HOME="$(cygpath -w "$old")"; fi
+said="$(potpie setup --embeddings local --agent default 2>&1)" || { echo "$said" >&2; false; }
+expect 'upgraded from format 4 to 5: 2 pots, 5 entities, 4 claims, 5 plans, 1 inbox items and 1 documents' "$said" <<<"$said"
+expect '"format": 5' "$(cat "$old/format.json")" <"$old/format.json"
+for left in stores.partial stores.replaced; do
+    if [ -e "$old/$left" ]; then
+        echo "the upgrade left $left" >&2
+        ls -R "$old/$left" >&2
+        false
+    fi
+done
+# Setup makes the pot 'default' the active one, and the data is in 'first'.
+found="$(potpie --json search --pot first 'what does web call to pay')"
+expect 'service:billing' "$found" <<<"$found"
+found="$(potpie --json status --pot first)"
+expect '"claims":4,"entities":5' "$found" <<<"$found"
+found="$(potpie --json graph inbox list --pot first)"
+expect 'Look at the retries of billing' "$found" <<<"$found"
+runbook=potpie://res/runbook/runbook/0000
+found="$(potpie --json resource get --pot first "$runbook@rev1" "$runbook@rev2")"
+expect 'after a deploy."' "$found" <<<"$found"
+expect 'after a deploy.\nScale it to three."' "$found" <<<"$found"
 potpie daemon stop
 # Windows keeps the files of a daemon that is still ending.
 rm -rf "$work" || true
