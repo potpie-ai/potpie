@@ -166,7 +166,7 @@ fn a_backup_stays_while_a_revision_counter_was_not_read() {
             let named = only[0]
                 .strip_suffix(", which the upgrade did not read")
                 .unwrap();
-            assert!(name.starts_with(named), "{name}: {only:?}");
+            assert!(name.starts_with(&slashed(named)), "{name}: {only:?}");
             assert_eq!(fs::read(report.backup.unwrap().join(&name)).unwrap(), text);
             continue;
         }
@@ -263,7 +263,7 @@ fn a_backup_stays_while_something_is_only_there() {
         let report = upgrade(home, None, &no_env).unwrap().unwrap();
         let only = &report.only_in_backup;
         assert_eq!(only.len(), 1, "{expected}: {only:?}");
-        assert!(only[0].contains(expected), "{expected}: {only:?}");
+        assert!(slashed(&only[0]).contains(expected), "{expected}: {only:?}");
         assert!(report.backup.as_ref().unwrap().is_dir(), "{expected}");
         // Setup says so now and each time after that.
         assert!(report.summary().contains(&only[0]));
@@ -361,13 +361,14 @@ fn a_late_write_that_the_new_stores_cannot_have_keeps_the_backup() {
         let report = attempt.switch(None, &no_env).unwrap();
         assert_eq!(report.late_writes, [name]);
         assert_eq!(report.only_in_backup.len(), 1, "{name}");
-        assert!(report.only_in_backup[0].contains(name), "{name}");
+        let only = slashed(&report.only_in_backup[0]);
+        assert!(only.contains(name), "{name}: {only}");
         // The old stores were converted again, but not this file.
         let said = report.summary();
         let again = format!("the upgrade converted the old stores again: {name}");
         assert!(said.contains(&again), "{said}");
         assert_eq!(fs::read(report.backup.unwrap().join(name)).unwrap(), before);
-        assert!(kept_backup(home).unwrap().contains(name));
+        assert!(slashed(&kept_backup(home).unwrap()).contains(name));
     }
 }
 

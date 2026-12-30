@@ -69,6 +69,11 @@ fn files(home: &Path) -> BTreeMap<String, String> {
     found
 }
 
+/// A message with its paths as they are on Unix. Windows writes them with `\`.
+fn slashed(message: &str) -> String {
+    message.replace('\\', "/")
+}
+
 fn ask(home: &Path, pot: &str, operation: &str, payload: Value) -> Value {
     let stores = open_stores(home, LocalStoreOptions::default(), None).unwrap();
     let operation = Operation::from_name(operation).unwrap();
@@ -727,7 +732,7 @@ fn a_damaged_document_stops_the_upgrade() {
         let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
         assert_eq!(refused.code, "old_document_unreadable");
         let missing = format!("{damaged}/meta.json is missing");
-        assert!(refused.message.ends_with(&missing), "{refused}");
+        assert!(slashed(&refused.message).ends_with(&missing), "{refused}");
         assert_eq!(files(dir.path()), before);
         assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
     }
