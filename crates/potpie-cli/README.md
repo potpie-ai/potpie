@@ -1,6 +1,6 @@
 # Potpie programs and local runtime
 
-The `potpie` package builds two programs, `potpie` and `potpie-daemon`. Install both with `cargo install potpie --locked`, which needs Rust 1.89 or newer and a C compiler. Keep `--locked`, so Cargo builds the dependency versions this release was tested with. Use [the command reference](https://github.com/potpie-ai/potpie/blob/main/docs/reference/cli.md) for flags and [the configuration reference](https://github.com/potpie-ai/potpie/blob/main/docs/reference/configuration.md) for settings. A Cargo build does not include the graph explorer's web pages, so `potpie ui` shows a placeholder page. To include the explorer, run `make programs` at the root of a checkout.
+The `potpie` package builds two programs, `potpie` and `potpie-daemon`. Install both with `cargo install potpie --locked`, which needs Rust 1.92 or newer and a C compiler. Keep `--locked`, so Cargo builds the dependency versions this release was tested with. Use [the command reference](https://github.com/potpie-ai/potpie/blob/main/docs/reference/cli.md) for flags and [the configuration reference](https://github.com/potpie-ai/potpie/blob/main/docs/reference/configuration.md) for settings. A Cargo build does not include the graph explorer's web pages, so `potpie ui` shows a placeholder page. For the explorer, run `make programs` at the root of a checkout, stop any running daemon with `potpie daemon stop`, and then run `target/release/potpie ui`. That `potpie` starts the `potpie-daemon` beside it, which finds the `ui` folder there.
 
 ## Library entry points
 

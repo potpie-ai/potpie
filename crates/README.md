@@ -23,7 +23,7 @@ An embedded application takes the host's place. It must authorize the caller bef
 
 ## Build the API reference
 
-Run these commands at the repository root with stable Rust and a C/C++ toolchain. The workspace declares Rust 1.89 as its minimum.
+Run these commands at the repository root with stable Rust and a C/C++ toolchain. The workspace declares Rust 1.92 as its minimum.
 
 ```sh
 cargo doc --workspace --no-deps --locked

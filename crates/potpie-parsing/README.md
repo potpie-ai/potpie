@@ -87,7 +87,7 @@ Python, Rust, JavaScript, TypeScript, Go, Java, C, C++, Ruby, PHP, C#, Elixir, O
 
 ## Build
 
-Source builds require Rust 1.89 or later. The parser pins AnyDoc 0.2.5 and
+Source builds require Rust 1.92 or later. The parser pins AnyDoc 0.2.5 and
 pdf-inspector 1.27.1 under MIT, Calamine 0.39.0 under MIT, and scraper 0.27
 under ISC. Calamine preserves sparse spreadsheet rows without materializing
 the entire cell grid. The PDF build uses text extraction and no rasterizer.
