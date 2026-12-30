@@ -2160,7 +2160,7 @@ dev = [
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'hatchet'", specifier = ">=3.14.3" },
     { name = "falkordb", marker = "extra == 'local'", specifier = ">=1.8" },
-    { name = "falkordblite", marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'local') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'local')", specifier = ">=0.13.1" },
+    { name = "falkordblite", marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'local') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'local')", specifier = ">=0.13.1,<1" },
     { name = "fastapi", marker = "extra == 'http'", specifier = ">=0.115.0" },
     { name = "fastembed", marker = "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'embeddings-gpu') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32' and extra == 'embeddings-gpu') or (sys_platform == 'darwin' and extra == 'embeddings-gpu')", specifier = ">=0.10,<0.11" },
     { name = "fastembed", marker = "extra == 'embeddings'", specifier = ">=0.10,<0.11" },

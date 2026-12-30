@@ -13,9 +13,15 @@ Potpie runs on these systems, on x64 and ARM64. It needs no Python and no databa
 - Linux with glibc 2.28 or newer, such as Debian 10, Ubuntu 20.04, or RHEL 8
 - Windows
 
+## Install
+
+```bash
+cargo install potpie --locked
+```
+
 ## Build from source
 
-The native installers and release archives are pending. To use the Rust CLI now, install Git, stable Rust, a C/C++ toolchain, Make, Node.js 22 or later, and npm. Run these commands in a POSIX shell:
+Install Git, stable Rust, a C/C++ toolchain, Make, Node.js 22 or later, and npm. Run these commands in a POSIX shell:
 
 ```bash
 git clone https://github.com/potpie-ai/potpie.git
@@ -26,54 +32,9 @@ potpie --version
 potpie-daemon --version
 ```
 
-Both programs should print the same version. Keep the `ui` folder beside `potpie-daemon`. Add the absolute path of `target/release` to your shell profile to keep using this build in new terminals.
+Both programs should print the same version. Keep the `ui` folder beside `potpie-daemon`. If a daemon from a Cargo installation is already running, run `potpie daemon restart` with this build's `potpie`, so its own daemon serves the graph explorer. Add the absolute path of `target/release` to your shell profile to keep using this build in new terminals.
 
 For a new installation, open your project and [run setup](./quickstart.md). If you have a Python installation, [convert its data first](#move-from-a-python-release).
-
-## Install a native release
-
-The recommended installers are pending publication on [GitHub Releases](https://github.com/potpie-ai/potpie/releases). Wait until the latest release includes the scripts before using these commands. `pip install potpie` and `uv tool upgrade potpie` stay on the Python CLI.
-
-On macOS and Linux, run the install script:
-
-```bash
-curl -fsSL https://github.com/potpie-ai/potpie/releases/latest/download/install.sh | sh
-```
-
-On Windows, run this command in PowerShell:
-
-```powershell
-irm https://github.com/potpie-ai/potpie/releases/latest/download/install.ps1 | iex
-```
-
-The script downloads the release for your system, compares it with the SHA-256 that the release publishes, and installs two programs: `potpie` and `potpie-daemon`. You run `potpie`, which starts `potpie-daemon` when it needs it. To install one release, set `POTPIE_VERSION`, such as `POTPIE_VERSION=2.2.0`, for the shell that runs the script.
-
-Check the install:
-
-```bash
-potpie --version
-```
-
-On macOS and Linux, the installer links the programs in `~/.local/bin` if those names are free. On Windows, it uses `%LOCALAPPDATA%\Programs\potpie\bin`. If your shell cannot find `potpie`, add the directory the installer prints to `PATH` and open a new terminal.
-
-To move from Potpie 2.1 or earlier, follow [Move from a Python release](#move-from-a-python-release).
-
-### Install without the script
-
-Choose the archive for your operating system and CPU. For example, Linux on x64 uses `potpie-linux-x86_64.tar.gz`. Compare its SHA-256 digest with the entry in `SHA256SUMS` from the same release. If they differ, discard the archive. To check where the archive was built, run `gh attestation verify <archive> --repo potpie-ai/potpie`.
-
-The 2.2.0 release requires signed and notarized macOS programs and signed Windows programs. If your operating system blocks a download, check the release and archive before proceeding.
-
-Extract both programs and the `ui` folder into one directory on `PATH`. Run `potpie --version` and `potpie-daemon --version` to check that the versions match.
-
-### Install with Cargo or pip
-
-These package commands are pending publication:
-
-| Package | Planned command | What you get |
-| --- | --- | --- |
-| `potpie` on crates.io | `cargo install potpie --locked` | The Rust CLI and daemon. The planned 2.2.0 crate omits the explorer pages. For `potpie ui`, use the GitHub archive or `make programs`. |
-| `potpie-sdk` on PyPI | `python -m pip install potpie-sdk` | The [Python client](./reference/python-sdk.md) only. It connects to an installed daemon or a managed host. |
 
 ## Embedding model
 
@@ -95,7 +56,7 @@ Setup exits with `3` if a required step fails. A repository, agent, ONNX runtime
 
 ## Upgrade
 
-For a source build, update your checkout and rerun `make programs`. For a native release, rerun the installer. Then restart the daemon and refresh the skills of your coding agent:
+Rerun `cargo install potpie --locked`, or for a source build, update your checkout and rerun `make programs`. Then restart the daemon and refresh the skills of your coding agent:
 
 ```bash
 potpie daemon restart
@@ -122,15 +83,15 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
    On Unix, back up the targets of symbolic links separately. If `resources` is a symbolic link, setup saves the link without copying the data it points to. A restore still needs that data.
 
-3. [Build from source](#build-from-source) or use the installer once published. Keep agents and scripts stopped until you verify the conversion.
+3. [Install](#install) the native programs. Keep agents and scripts stopped until you verify the conversion.
 
-4. Return to your project. For the default macOS or Linux installer, put its directory first in this shell. The installer leaves the Python command in place:
+4. Return to your project. Put Cargo's directory first in this shell, because Cargo leaves the Python command in place:
 
    ```bash
-   export PATH="$HOME/.local/share/potpie/bin:$PATH"
+   export PATH="$HOME/.cargo/bin:$PATH"
    ```
 
-   On Windows, open a new PowerShell session. For a source build, keep the `PATH` from the build step. Run `potpie --version` and check that it reports the native version before running `potpie setup`.
+   For a source build, keep the `PATH` from the build step. Run `potpie --version` and check that it reports the native version before running `potpie setup`.
 
    If setup cannot find the Python release, pass its interpreter with `--reader`. For example, with `uv tool` on Linux:
 
@@ -147,7 +108,7 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
    potpie search "<phrase>" --pot <name>
    ```
 
-6. If the results match, remove the Python release with `uv tool uninstall potpie` or `python3 -m pip uninstall potpie` in its environment. If the installer left the old command on `PATH`, rerun the installer. Check `potpie --version` in a new terminal.
+6. If the results match, remove the Python release with `uv tool uninstall potpie` or `python3 -m pip uninstall potpie` in its environment. Check `potpie --version` in a new terminal.
 
 Setup moves standard store directories into the home's `backups` directory with all their contents. For example, `$CONTEXT_ENGINE_HOME/context_graph/custom.db` moves with `context_graph`. A custom file outside the standard store locations, such as `$CONTEXT_ENGINE_HOME/graph.db`, stays in place.
 
@@ -177,11 +138,8 @@ This command removes the global skills. It keeps files that you wrote or changed
 
 Run `potpie daemon stop`. Remove the programs according to your installation method:
 
-- For a source build, remove `target/release` from `PATH`. Delete `potpie`, `potpie-daemon`, and the `ui` directory from `target/release`.
-- For an extracted archive, remove its directory from `PATH`. Delete the two programs and the bundled `ui` directory. Delete the directory itself only if it contains nothing else.
-- For the default macOS or Linux installer, remove only the links in `~/.local/bin` that point into `~/.local/share/potpie`. Then remove `~/.local/share/potpie`.
-- For the Windows installer, delete `%LOCALAPPDATA%\Programs\potpie` and remove its `bin` folder from your `Path`.
 - For a Cargo installation, run `cargo uninstall potpie`.
+- For a source build, remove `target/release` from `PATH`. Delete `potpie`, `potpie-daemon`, and the `ui` directory from `target/release`.
 
 Uninstalling keeps your data. To delete the data, remove two directories:
 

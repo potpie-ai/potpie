@@ -55,7 +55,9 @@ function recordedValue(
     if (snapshot) {
       let value: FieldValue = { present: true, value: snapshot.fields };
       for (const key of path) value = childValue(value.value, key);
-      return value;
+      // A snapshot leaves out fields it does not store, such as the record IDs
+      // of a claim's ends, so the display context supplies them.
+      return value.present ? value : undefined;
     }
   }
 }
