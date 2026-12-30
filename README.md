@@ -18,7 +18,13 @@
 
 ## Get started
 
-The Rust CLI and daemon run without Python. The native release installers are pending. [Build both programs from source](docs/installation.md#build-from-source) or [move from a Python release](docs/installation.md#move-from-a-python-release). To call the daemon from Python, use the separate [Python SDK](docs/reference/python-sdk.md).
+Install Potpie:
+
+```bash
+cargo install potpie --locked
+```
+
+To call the daemon from Python, use the separate [Python SDK](docs/reference/python-sdk.md).
 
 In the repository that you want your coding agent to work on, run setup, and name the agent: `claude`, `codex`, `cursor`, or `opencode`:
 

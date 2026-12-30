@@ -16,7 +16,7 @@ The engine runs operations without a daemon. Your application supplies the store
    tokio = { version = "1", features = ["full"] }
    ```
 
-3. Copy the example from the [crate documentation](src/lib.rs) into `reader/src/main.rs`. Omit the leading `//!` on each line.
+3. Copy the example from the [crate documentation](https://github.com/potpie-ai/potpie/blob/main/crates/potpie-engine/src/lib.rs) into `reader/src/main.rs`. Omit the leading `//!` on each line.
 4. Run `cargo run --manifest-path reader/Cargo.toml`. Expect `recorded then duplicate`. The assertions check that the retry applies no changes and that a reader limited to source 8 cannot see source 7's claim.
 
 ## Use the engine in a host
@@ -25,7 +25,7 @@ Share one `Engine` per set of stores. If startup requires recovery, use `Engine:
 
 `Engine::pot` assumes the actor can access the whole pot. Use `only` for source restrictions and `admitted_by` to recheck permissions after waiting for locks. A restricted caller cannot export a whole snapshot or apply a restore. Use `Actor::origin` to attribute writes to a source.
 
-Call `search`, `resolve`, or `record` for common operations. For another engine operation, pass its [typed payload](../potpie-core/src/protocol/catalog.rs) to `call`. A successful call can still return a rejected proposal. Check the receipt before reporting success.
+Call `search`, `resolve`, or `record` for common operations. For another engine operation, pass its [typed payload](https://github.com/potpie-ai/potpie/blob/main/crates/potpie-core/src/protocol/catalog.rs) to `call`. A successful call can still return a rejected proposal. Check the receipt before reporting success.
 
 If you cancel a wait, an operation that started can still commit. On a `BoundaryError`, check `retry_posture`. If the outcome is unknown, inspect the original write before submitting another. Keep the same idempotency key and request for a retry.
 

@@ -87,11 +87,11 @@ Python, Rust, JavaScript, TypeScript, Go, Java, C, C++, Ruby, PHP, C#, Elixir, O
 
 ## Build
 
-Source builds require Rust 1.89 or later. The parser pins AnyDoc 0.2.5 and
+Source builds require Rust 1.92 or later. The parser pins AnyDoc 0.2.5 and
 pdf-inspector 1.27.1 under MIT, Calamine 0.39.0 under MIT, and scraper 0.27
 under ISC. Calamine preserves sparse spreadsheet rows without materializing
 the entire cell grid. The PDF build uses text extraction and no rasterizer.
-[Third-party notices](../../potpie/parsing/THIRD_PARTY_NOTICES)
+[Third-party notices](https://github.com/potpie-ai/potpie/blob/main/potpie/parsing/THIRD_PARTY_NOTICES)
 
 ```bash
 cd potpie/parsing
@@ -106,7 +106,7 @@ stays for a managed host, which builds it from this repository. It gets no new r
 The fixture suite covers all 19 document formats, including
 strict and relocated PowerPoint decks, encrypted OpenDocument, sparse XLSX
 rows, and rotated, mixed, and scanned PDFs.
-[Parser fixtures](../../potpie/parsing/tests/test_documents.py)
+[Parser fixtures](https://github.com/potpie-ai/potpie/blob/main/potpie/parsing/tests/test_documents.py)
 
 An Apple Silicon build on CPython 3.13 produced a 9 MiB wheel and a 39 MiB
 installed native package. Synthetic extraction runs used a 500-page digital
@@ -128,7 +128,7 @@ with a sampled daemon peak of 137 MiB RSS. The XLSX workbook imported in
 
 ## Search a workspace
 
-Build one in-memory index and reuse it for path and line searches. Matches use text rather than embeddings. The [crate example](src/lib.rs) searches supplied text without walking a checkout.
+Build one in-memory index and reuse it for path and line searches. Matches use text rather than embeddings. The [crate example](https://github.com/potpie-ai/potpie/blob/main/crates/potpie-parsing/src/lib.rs) searches supplied text without walking a checkout.
 
 ```rust
 use parsing_rs::build_workspace_index;

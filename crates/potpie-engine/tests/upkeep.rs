@@ -3,12 +3,15 @@
 
 use std::sync::Arc;
 
+use potpie_core::ontology::EntityLabel;
 use potpie_core::protocol::{decode_payload, Operation};
 use potpie_core::snapshot::SnapshotV2;
 use potpie_engine::{Engine, ScopedPot, Stores};
 use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
 use potpie_store::HashEmbedder;
-use potpie_store::{GraphSnapshot, PotId, Revision};
+use potpie_store::{EntityKey, GraphEntity, GraphSnapshot, LocalStoreOptions, PotId, Revision};
+use potpie_store_local::adopt::WholePot;
+use potpie_store_local::LmdbStore;
 use serde_json::{json, Value};
 
 fn engine_with(graph: MemoryGraphStore) -> Engine {
@@ -188,4 +191,55 @@ fn a_snapshot_merges_into_a_pot_with_other_records() {
     let import = json!({ "version": 2, "payload": exported["payload"] });
     ask(&theirs, "import_snapshot", import);
     assert_eq!(claims(&theirs), wanted);
+}
+
+/// An upgraded home keeps the record IDs of its entities, which are not the
+/// ones that this release derives from their keys. A later commit names its
+/// claims' ends by the stored IDs, as the graph explorer draws them.
+#[test]
+fn a_commit_names_the_stored_records_of_its_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+    let entity = |key: &str, label: EntityLabel, id: &str| GraphEntity {
+        key: EntityKey(key.to_owned()),
+        record_id: id.to_owned(),
+        labels: vec![label],
+        properties: [("name".to_owned(), json!(key))].into(),
+    };
+    let upgraded = WholePot {
+        revision: Revision(1),
+        entities: vec![
+            entity("service:web", EntityLabel::Service, "old-web"),
+            entity("team:a", EntityLabel::Team, "old-team"),
+        ],
+        ..WholePot::default()
+    };
+    store.adopt(&PotId("pot".into()), &upgraded).unwrap();
+    let pot = Engine::new(Stores {
+        graph: Arc::new(store),
+        plans: Arc::new(MemoryPlanStore::new()),
+        embedder: Some(Arc::new(HashEmbedder::default())),
+        inbox: None,
+        resources: None,
+        profile: "lmdb",
+    })
+    .pot("pot".into(), "test");
+
+    let mutation = json!({ "operations": [owner("a")] });
+    let request = json!({ "mutation": mutation, "approved_by": "me" });
+    let plan = ask(&pot, "propose", request);
+    let commit = ask(&pot, "commit", json!({ "plan_id": plan["plan_id"] }));
+    assert_eq!(commit["ok"], true, "{commit}");
+
+    let head = ask(&pot, "commits", json!({ "limit": 1 }));
+    let commit_id = &head["document"]["headers"][0]["commit_id"];
+    let shown = ask(&pot, "commit_show", json!({ "commit_id": commit_id }));
+    let shown = &shown["document"];
+    let context = shown["display_context"].as_array().unwrap();
+    let claim = context.iter().find(|one| one["kind"] == "claim").unwrap();
+    let ends = json!(["old-web", "old-team"]);
+    assert_eq!(claim["endpoint_record_ids"], ends, "{shown}");
+    let entities = context.iter().filter(|one| one["kind"] == "entity");
+    let entities: Vec<_> = entities.map(|one| one["record_id"].clone()).collect();
+    assert_eq!(json!(entities), ends, "{shown}");
 }

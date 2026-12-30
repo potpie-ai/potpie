@@ -203,6 +203,46 @@ test("snapshots and parent-object field changes supply historical values without
   );
 });
 
+test("created and retired claims draw their edge between the stored ends", () => {
+  const snapshot = {
+    fields: {
+      active: true,
+      predicate: "DEPENDS_ON",
+      subject_key: "service:a",
+      object_key: "service:b",
+      properties: {},
+    },
+  };
+  const created = {
+    ...patch("edge-a"),
+    action: "create",
+    after_record: snapshot,
+  };
+  const retired = {
+    ...patch("edge-b"),
+    action: "retire",
+    before_record: snapshot,
+  };
+  const receipt = { ...detail, changes: [created, retired] };
+  const ends = (graph: ReturnType<typeof diffGraph>) =>
+    graph.edges.map((edge) => [
+      edge.id,
+      edge.source,
+      edge.target,
+      edge.diff_status,
+    ]);
+  assert.deepEqual(ends(diffGraph(receipt)), [
+    ["edge-a", "source", "target", "added"],
+    ["edge-b", "source", "target", "retired"],
+  ]);
+  assert.deepEqual(ends(diffGraph(receipt, "before")), [
+    ["edge-b", "source", "target", "before"],
+  ]);
+  assert.deepEqual(ends(diffGraph(receipt, "after")), [
+    ["edge-a", "source", "target", "added"],
+  ]);
+});
+
 test("invalidated claims remain inspectable while inactive records are omitted", () => {
   const invalidated = {
     ...patch("edge-a"),

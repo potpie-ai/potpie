@@ -2326,7 +2326,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "potpie-cli"
+name = "potpie"
 version = "2.2.0"
 dependencies = [
  "axum",
@@ -2405,7 +2405,7 @@ version = "2.2.0"
 
 [[package]]
 name = "potpie-parsing"
-version = "0.1.1"
+version = "2.2.0"
 dependencies = [
  "anydoc",
  "calamine",
