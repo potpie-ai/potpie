@@ -248,3 +248,67 @@ def test_project_only_preference_uses_valid_code_asset_scope() -> None:
     assert operation.object.type == "CodeAsset"
     assert operation.object.properties["project"] == "checkout-app"
     assert operation.subject.properties["project"] == "checkout-app"
+
+
+_SUMMARY = "Payment retry double-charges when webhook arrives twice"
+
+
+def _record(record_type: str, details: dict):
+    request = RecordRequest(
+        pot_id="pot-1",
+        record_type=record_type,
+        summary=_SUMMARY,
+        details=details,
+        scope={"service": "payments"},
+        source_refs=("incident:42",),
+    )
+    return record_to_semantic_request(
+        request,
+        record_type=record_type,
+        source_id=f"record:{record_type}:payments:incident:42",
+    )
+
+
+@pytest.mark.parametrize(
+    ("record_type", "details"),
+    [
+        pytest.param("bug_pattern", {"kind": "idempotency"}, id="bug_pattern"),
+        pytest.param("fix", {}, id="fix"),
+        pytest.param("decision", {"rationale": "low latency"}, id="decision"),
+    ],
+)
+def test_description_does_not_repeat_the_summary(record_type, details) -> None:
+    request = _record(record_type, details)
+
+    assert [op.description for op in request.operations] == [_SUMMARY] * len(
+        request.operations
+    )
+
+
+@pytest.mark.parametrize(
+    ("record_type", "details", "extra"),
+    [
+        pytest.param(
+            "bug_pattern",
+            {"kind": "idempotency", "symptom_signature": "duplicate charge"},
+            "duplicate charge",
+            id="bug_pattern_symptom",
+        ),
+        pytest.param(
+            "fix",
+            {"symptom_signature": "duplicate charge"},
+            "duplicate charge",
+            id="fix_symptom",
+        ),
+        pytest.param(
+            "decision",
+            {"rationale": "low latency", "title": "Dedupe webhooks"},
+            "Dedupe webhooks",
+            id="decision_title",
+        ),
+    ],
+)
+def test_description_keeps_a_distinct_detail(record_type, details, extra) -> None:
+    request = _record(record_type, details)
+
+    assert all(op.description == f"{_SUMMARY} • {extra}" for op in request.operations)
