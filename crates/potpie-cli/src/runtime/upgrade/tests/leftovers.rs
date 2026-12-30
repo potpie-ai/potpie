@@ -86,7 +86,7 @@ fn a_backup_stays_while_another_graph_has_something() {
         (false, with("graph_journal", journal)),
         (false, "{\"rows\": [".to_owned()),
     ];
-    for other in ["context_graph/ladybug.db"] {
+    for other in ["context_graph/ladybug.db", "graph.json"] {
         for (is_empty, text) in &texts {
             let dir = home("2.1.0");
             let home = dir.path();

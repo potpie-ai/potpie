@@ -681,11 +681,13 @@ impl<'a> Attempt<'a> {
         };
         let graph = Graph::of(source, &recorded)?.moved(home, source);
         let others = other_graphs(source, &graph);
-        if !graph.exists() && graph != Graph::Nothing && !others.is_empty() {
+        let is_missing = !graph.exists() && graph != Graph::Nothing;
+        if is_missing && others.iter().any(|path| can_be_meant(path)) {
             let message = format!(
                 "the settings name a graph that is not there, but {}",
                 others
                     .iter()
+                    .filter(|path| can_be_meant(path))
                     .map(|path| format!("{} belongs to another backend", path.display()))
                     .collect::<Vec<_>>()
                     .join(", and ")
@@ -1617,19 +1619,23 @@ fn hashes(home: &Path, graph: &Graph) -> Result<Hashes, UpgradeError> {
     })
 }
 
+/// Whether the file at `path` can be the graph that a user means. Release 2.0.2
+/// made an empty `graph.json` beside any other backend.
+fn can_be_meant(path: &Path) -> bool {
+    let stored = || read_json::<convert::Document>(path);
+    !path.ends_with("graph.json")
+        || stored().is_ok_and(|stored| stored.is_some_and(|stored| stored.has_records()))
+}
+
 /// Says which other graphs the home has.
 fn other_graphs(home: &Path, graph: &Graph) -> Vec<PathBuf> {
     let folder = home.join("context_graph");
-    let mut places = vec![
+    let places = [
         folder.join("falkordb.db"),
         folder.join("ladybug.db"),
         home.join("ladybug.db"),
+        home.join("graph.json"),
     ];
-    let embedded = home.join("graph.json");
-    let stored = read_json::<convert::Document>(&embedded);
-    if stored.is_ok_and(|stored| stored.is_some_and(|stored| stored.has_records())) {
-        places.push(embedded);
-    }
     let used = graph.files();
     places
         .into_iter()

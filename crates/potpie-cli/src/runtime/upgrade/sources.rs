@@ -104,6 +104,7 @@ impl Graph {
                 name: graph_name(env),
             }),
             "ladybug.db" => Some(Self::Ladybug(file.to_owned())),
+            "graph.json" => Some(Self::Embedded(file.to_owned())),
             _ => None,
         }
     }

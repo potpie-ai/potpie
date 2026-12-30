@@ -1091,6 +1091,19 @@ fn an_upgrade_asks_which_graph_is_meant() {
     let env = |name: &str| (name == "CONTEXT_ENGINE_BACKEND").then(|| "embedded".to_owned());
     let report = upgrade(dir.path(), None, &env).unwrap().unwrap();
     assert_eq!(report.claims, 3);
+
+    // These have no claims to choose, so they are no reason to ask.
+    for text in [r#"{"graph_revisions":{"one":7}}"#, "damaged"] {
+        let dir = home("2.0.0");
+        fs::write(dir.path().join(CONFIG_FILENAME), settings).unwrap();
+        fs::write(dir.path().join("graph.json"), text).unwrap();
+        let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+        let only = &report.only_in_backup;
+        assert!(
+            only.iter().any(|one| one.starts_with("graph.json")),
+            "{only:?}"
+        );
+    }
 }
 
 /// The reader runs in another folder than the command that names it.
