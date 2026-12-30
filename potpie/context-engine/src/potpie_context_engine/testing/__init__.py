@@ -42,12 +42,12 @@ from potpie_context_engine.adapters.outbound.resources import (
 )
 from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
     SourceDocument,
-    _document_fingerprint,
     _with_pending_review,
 )
 from potpie_context_engine.core.ports.resource_store import (
     PreparedResourceImport,
     ResourceStoreError,
+    document_fingerprint,
 )
 from potpie_context_engine.testing.conformance import (
     GraphBackendConformanceMixin,
@@ -228,8 +228,8 @@ class InMemoryResourceStore:
                 and manifest.revision == stored.manifest.revision
                 and (
                     skipped_pages != stored.skipped_pages
-                    or _document_fingerprint(manifest, source.texts)
-                    != _document_fingerprint(stored.manifest, stored.texts)
+                    or document_fingerprint(manifest, source.texts)
+                    != document_fingerprint(stored.manifest, stored.texts)
                 )
             ):
                 manifest = replace(
