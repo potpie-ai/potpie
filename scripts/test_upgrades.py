@@ -167,9 +167,10 @@ class Upgrade:
 
     def run_quietly(self, potpie: Path, step: str, *args: str, stdin: str):
         """Run a step whose failure the caller handles."""
-        failures = list(self.failures)
+        before = len(self.failures)
         done = self.run(potpie, step, *args, stdin=stdin)
-        self.failures = failures
+        # In place, because a caller can hold the list already.
+        del self.failures[before:]
         return done
 
     def check(self, step: str, ok: bool, detail: str = "") -> None:
