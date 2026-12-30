@@ -6,25 +6,35 @@
 /// A moment in the work of an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
+    /// An agent session begins.
     SessionStart,
+    /// An edit is about to start.
     PreEdit,
+    /// A deployment is about to start.
     PreDeploy,
+    /// A test reported a failure.
     TestFailed,
+    /// A test passed after a failure.
     TestPassed,
+    /// The agent is finishing the task.
     Stop,
 }
 
 /// One view that an event reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
+    /// Name of the view to query.
     pub view: &'static str,
     /// Whether the text of the event is a query for this view.
     pub takes_query: bool,
 }
 
+/// Host response to a hook event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    /// Fetch the listed views.
     Read(&'static [Look]),
+    /// Show the supplied instruction to the agent.
     Say(&'static str),
 }
 
@@ -52,6 +62,7 @@ const STOP: &str = "End of the task. Record what will still matter later: new pr
     each description for the question that should find it.";
 
 impl Event {
+    /// Supported hook events.
     pub const ALL: [Self; 6] = [
         Self::SessionStart,
         Self::PreEdit,
@@ -61,6 +72,7 @@ impl Event {
         Self::Stop,
     ];
 
+    /// Returns the hook spelling for this event.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SessionStart => "session_start",
@@ -78,6 +90,7 @@ impl Event {
         Self::ALL.into_iter().find(|event| event.as_str() == name)
     }
 
+    /// Selects the views or instruction for the event.
     pub const fn action(self) -> Action {
         match self {
             Self::SessionStart => Action::Read(&[DECISIONS, RULES]),

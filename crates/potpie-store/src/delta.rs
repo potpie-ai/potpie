@@ -35,8 +35,10 @@ use crate::{
 
 /// The live claims of one pot.
 pub trait ClaimView {
+    /// Backend failure that can also represent a store refusal.
     type Error: From<StoreError>;
 
+    /// Looks up one claim incarnation by its record ID.
     fn claim(&mut self, record_id: &str) -> Result<Option<ClaimRow>, Self::Error>;
     /// Every claim of `subject` with `predicate`, also the ended ones.
     fn claims_from(&mut self, subject: &str, predicate: &str)
@@ -47,13 +49,17 @@ pub trait ClaimView {
 
 /// The live records of one pot, inside the transaction of a write.
 pub trait GraphView: ClaimView {
+    /// Looks up the entity visible in this transaction.
     fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, Self::Error>;
+    /// Allocates an identifier in the given namespace.
     fn new_id(&mut self, prefix: &str) -> Result<String, Self::Error>;
 }
 
 /// The claims of a pot, read outside a write.
 pub struct StoredClaims<'a, G: ?Sized> {
+    /// Backend from which to query claims.
     pub graph: &'a G,
+    /// Pot and source permissions for the lookup.
     pub reader: Reader,
 }
 
@@ -133,7 +139,9 @@ pub fn settle_batch<V: ClaimView>(
 /// One record before and after a write. `None` means that it is not there.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change<T> {
+    /// Row before the write, absent on insertion.
     pub before: Option<T>,
+    /// Row after the write, absent on removal.
     pub after: Option<T>,
 }
 
@@ -153,7 +161,9 @@ impl<T: PartialEq> Change<T> {
 /// The records that a write changes, in the order of their keys.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Delta {
+    /// Before and after images of affected entities.
     pub entities: Vec<Change<GraphEntity>>,
+    /// Changes to individual claim incarnations.
     pub claims: Vec<Change<ClaimRow>>,
 }
 
@@ -308,10 +318,12 @@ impl Delta {
         Ok(write.finish())
     }
 
+    /// Returns whether neither entities nor claims changed.
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty() && self.claims.is_empty()
     }
 
+    /// Counts changed entity and claim records.
     pub fn len(&self) -> usize {
         self.entities.len() + self.claims.len()
     }

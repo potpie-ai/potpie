@@ -9,6 +9,23 @@
 //!
 //! **Must never touch:** files, clocks, the network, an async runtime or
 //! storage.
+//!
+//! # Check the source of a proposed write
+//!
+//! An origin can name both a numeric source and a repository. The caller must
+//! have access to both. Check the stored row with [`visibility::Allowed::shows`]
+//! when reading it because earlier writes can have other sources.
+//!
+//! ```
+//! use potpie_core::visibility::{Allowed, Origin};
+//!
+//! let repos = ["github.com/acme/api".to_string()];
+//! let allowed = Allowed::only(vec![7], &repos)?;
+//! let origin = Origin::new(Some(7), Some(&repos[0]))?;
+//! assert!(allowed.shows_origin(&origin));
+//! assert!(!allowed.shows_origin(&Origin::new(Some(8), Some(&repos[0]))?));
+//! # Ok::<(), potpie_core::visibility::VisibilityError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 

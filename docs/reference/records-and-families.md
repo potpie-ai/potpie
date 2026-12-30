@@ -20,7 +20,7 @@ This page lists the values that `potpie record`, `potpie resolve`, and `potpie s
 | `preference` | `policy_kind` | `coding_preferences` |
 | `policy` | `policy_kind` | `coding_preferences` |
 
-The following free-form types store the summary and the details as a note:
+The following free-form types use the summary as the note text. `--detail` can affect the generated record ID, but the note does not store those fields:
 
 - `diagnostic_signal`
 - `doc_reference`, which is read back through the `docs` family
@@ -80,11 +80,9 @@ Without `--include`, `potpie resolve` infers an intent from the task text and se
 
 ## Search code
 
-`potpie search` and `potpie resolve` also search code when asked. `--code` adds the `code` family and `--no-code` removes it. Without either flag, the `search.code` setting decides: `off` (the default), `on`, or `auto`. `auto` searches code when the query is one identifier or path, such as `retry_budget` or `billing/retry.py`, or when the intent is `feature`, `debugging`, `refactor`, `test`, or `review`. To set it for one pot, run `potpie config set search.code auto --pot <pot>`.
+Run `potpie search "retry_budget" --code` inside a Git checkout registered to the pot. `resolve` accepts the same flag. `--include code` also requests the scan. `--no-code` skips it.
 
-Potpie reads code only from checkouts registered to the pot: a repository source registered by path, or the checkout you run the command in when its `origin` remote is registered. Each result is a path, line range, enclosing definition, and snippet. The `metadata.sources.code` field of every result says whether code was searched and why.
-
-When other families also return results, code takes at most `search.code.max_share` of the result limit: 0.33 for `search`, and `search.code.resolve_max_share` (0.25) for `resolve`. `search.fusion` sets how families merge: `score` (the default) sorts by score, and `weighted_rrf` orders by rank within each family.
+The CLI scans only the current checkout and appends matches to the graph results. It sends no code to the host. For defaults and result limits, see [Code search settings](/products/potpie/reference/configuration/#config-keys).
 
 ## Retrieval modes
 

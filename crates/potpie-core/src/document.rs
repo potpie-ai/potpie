@@ -13,10 +13,15 @@ use thiserror::Error;
 
 use crate::identity::is_valid_slug_body;
 
+/// URI prefix for stored passages.
 pub const RESOURCE_PREFIX: &str = "potpie://res/";
+/// Character limit for one passage.
 pub const MAX_CHUNK_CHARS: usize = 8_000;
+/// Character limit for a section summary.
 pub const MAX_SUMMARY_CHARS: usize = 2_000;
+/// Character limit for a passage label.
 pub const MAX_LABEL_CHARS: usize = 200;
+/// Byte limit for a document import.
 pub const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SNAPSHOT_FILES: usize = 100_000;
 const MAX_PAGE: i64 = 2_000;
@@ -29,13 +34,18 @@ const VERSIONS: &str = ".versions";
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{message}")]
 pub struct DocumentError {
+    /// Stable import or lookup error code.
     pub code: &'static str,
+    /// Explanation for the caller.
     pub message: String,
+    /// Structured context for the error.
     pub detail: Option<Value>,
+    /// Suggested recovery step.
     pub next_action: Option<String>,
 }
 
 impl DocumentError {
+    /// Creates an error without additional context.
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -45,11 +55,13 @@ impl DocumentError {
         }
     }
 
+    /// Attaches structured diagnostic data.
     pub fn detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
         self
     }
 
+    /// Adds a recovery step.
     pub fn next_action(mut self, action: impl Into<String>) -> Self {
         self.next_action = Some(action.into());
         self
@@ -64,6 +76,7 @@ fn bad_snapshot(message: impl Into<String>) -> DocumentError {
     DocumentError::new("validation_error", message)
 }
 
+/// Rejects a slug that cannot name the given resource kind.
 pub fn check_slug(slug: &str, kind: &str) -> Result<(), DocumentError> {
     if is_valid_slug_body(slug) {
         return Ok(());
@@ -76,9 +89,13 @@ pub fn check_slug(slug: &str, kind: &str) -> Result<(), DocumentError> {
 /// The address of one chunk. Without a revision it means the only one there is.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResourceId {
+    /// Document slug.
     pub doc: String,
+    /// Section slug within the document.
     pub section: String,
+    /// Chunk number within the section.
     pub seq: u32,
+    /// Pinned revision, if specified.
     pub revision: Option<u32>,
 }
 
@@ -144,28 +161,41 @@ fn canonical_number(text: &str, width: usize) -> Option<u32> {
     (format!("{number:0width$}") == text).then_some(number)
 }
 
+/// Location of a passage in its source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkRef {
+    /// Sequence number within this section.
     pub seq: u32,
+    /// Source label for display.
     pub label: String,
+    /// Page in the original document, if known.
     #[serde(default)]
     pub page: Option<i64>,
+    /// Position in the source, if known.
     #[serde(default)]
     pub offset: Option<i64>,
 }
 
+/// Manifest entry for a group of related passages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Section {
+    /// Section identifier within the document.
     pub slug: String,
+    /// Heading to display.
     #[serde(default)]
     pub title: String,
+    /// Short description for retrieval.
     #[serde(default)]
     pub summary: String,
+    /// Position in document order.
     pub ordinal: i64,
+    /// Digest for detecting unchanged text.
     #[serde(default)]
     pub content_hash: String,
+    /// Whether a summary still needs to be supplied.
     #[serde(default)]
     pub summary_pending: bool,
+    /// Passages in reading order.
     #[serde(default)]
     pub chunks: Vec<ChunkRef>,
 }
@@ -173,15 +203,23 @@ pub struct Section {
 /// One revision of a document, without its texts. This is also its `meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
+    /// Document identifier.
     pub doc: String,
+    /// Version of this import.
     pub revision: u32,
+    /// Original location or external ID.
     pub source_ref: Option<String>,
+    /// Format of the imported source.
     pub source_kind: Option<String>,
+    /// Sections in document order.
     pub sections: Vec<Section>,
+    /// Source references awaiting review.
     #[serde(default)]
     pub pending_review_refs: Vec<String>,
+    /// Section identifiers awaiting review.
     #[serde(default)]
     pub pending_review_sections: Vec<String>,
+    /// Why the import needs review.
     #[serde(default)]
     pub pending_review_reason: Option<String>,
     /// Pages of the source that nobody could read.
@@ -190,6 +228,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Looks up a section by slug.
     pub fn section(&self, slug: &str) -> Option<&Section> {
         self.sections.iter().find(|section| section.slug == slug)
     }
@@ -201,11 +240,13 @@ impl Manifest {
         self.pending_review_reason = None;
     }
 
+    /// Looks up a passage by section and sequence number.
     pub fn chunk(&self, section: &str, seq: u32) -> Option<&ChunkRef> {
         let mut chunks = self.section(section)?.chunks.iter();
         chunks.find(|chunk| chunk.seq == seq)
     }
 
+    /// Builds a passage URI pinned to this revision.
     pub fn id(&self, section: &Section, chunk: &ChunkRef) -> ResourceId {
         ResourceId {
             doc: self.doc.clone(),
@@ -222,18 +263,26 @@ pub type Texts = BTreeMap<(String, u32), String>;
 /// One revision of a document with its texts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revision {
+    /// Structure and provenance for the stored text.
     pub manifest: Manifest,
+    /// Passage bodies keyed by location.
     pub texts: Texts,
 }
 
 /// A checked import, before it has a revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
+    /// Origin of the parsed input.
     pub source_ref: Option<String>,
+    /// Parser format identifier.
     pub source_kind: Option<String>,
+    /// Parsed section metadata.
     pub sections: Vec<Section>,
+    /// Passage bodies for import.
     pub texts: Texts,
+    /// Pages the parser could not read.
     pub skipped_pages: Vec<i64>,
+    /// Nonfatal parser diagnostics.
     pub warnings: Vec<String>,
 }
 
@@ -482,12 +531,17 @@ fn is_safe_path(name: &str) -> bool {
 /// What an import made of a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Imported {
+    /// Resulting document and its passage text.
     pub revision: Revision,
     /// Whether this is a new revision, and not the stored one again.
     pub is_new: bool,
+    /// Sections introduced by the import.
     pub added: Vec<String>,
+    /// Sections retained across revisions.
     pub kept: Vec<String>,
+    /// Sections absent from the new revision.
     pub removed: Vec<String>,
+    /// Diagnostics to show after import.
     pub warnings: Vec<String>,
 }
 

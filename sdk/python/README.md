@@ -4,28 +4,32 @@ Python client for the [Potpie](https://potpie.ai) context graph. It has no depen
 
 ## Install
 
-1. Install Potpie, and run `potpie setup`. See [Installation](https://docs.potpie.ai/products/potpie/installation/).
-2. Install the client:
+1. For local use, [install Potpie](https://docs.potpie.ai/products/potpie/installation/) and run `potpie setup`. Skip this step for a managed host.
+2. In a Python 3.10 or later environment, install the client from the repository root:
 
    ```bash
-   pip install potpie-sdk
+   python -m pip install ./sdk/python
    ```
 
-The client starts the daemon when it is not running. For that, `potpie` must be on `PATH`.
+`python -m pip install potpie-sdk` is pending publication on PyPI. The client starts the local daemon when needed if `potpie` is on `PATH`. See the [Python SDK reference](https://docs.potpie.ai/products/potpie/reference/python-sdk/) for connection options and examples.
 
 ## Read and write context
 
 ```python
 from potpie_sdk import PotpieClient
 
-client = PotpieClient(pot="shop")
+client = PotpieClient(pot="default")
 
 written = client.record(
     "decision",
     "Retry webhooks three times",
     details={"rationale": "The provider drops one in a hundred"},
 )
-found = client.search("webhook retries", include=["decisions"])
+if not written.ok:
+    raise RuntimeError(written.error.message)
+if not written.value["accepted"]:
+    raise RuntimeError(written.value["detail"])
+found = client.search("webhooks", include=["decisions"])
 
 if found.ok:
     for item in found.value["items"]:

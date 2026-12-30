@@ -18,7 +18,7 @@ pub enum GitbucketCmd {
         /// Sign in again, although a server is connected.
         #[arg(long)]
         force: bool,
-        /// The address of the server, such as https://git.company.com/gitbucket.
+        /// The address of the server, such as <https://git.company.com/gitbucket>.
         #[arg(long)]
         host: Option<String>,
         /// The token, or `-` to read it from stdin. GITBUCKET_TOKEN and
