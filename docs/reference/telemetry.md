@@ -7,7 +7,7 @@ sidebar:
 
 ## What is collected
 
-Telemetry is on by default in the programs from Potpie's releases. A build from source, such as `cargo install`, has nowhere to send telemetry, so it sends nothing unless you set `POTPIE_SENTRY_DSN` or `POTPIE_POSTHOG_API_KEY`. When telemetry is on, the `potpie` and `potpie-daemon` programs send three kinds of data:
+Telemetry is on by default, also in the programs that `cargo install potpie` builds. When telemetry is on, the `potpie` and `potpie-daemon` programs send three kinds of data:
 
 - Crash reports for unexpected errors, sent to Sentry. A crash is a panic in either program, or an internal failure of the daemon. Expected errors, such as a missing pot, bad input, or a failed login, are not reported.
 - Usage metrics, sent through Sentry: how many commands ran, how long they took, and how setup and graph commands ended.

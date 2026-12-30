@@ -347,10 +347,14 @@ pub async fn run_daemon(session: &Session, action: DaemonCmd) -> Result<Value, C
     match action {
         DaemonCmd::Start => to_json(Daemon::connect(home, true).await?.status().await?),
         DaemonCmd::Status => to_json(Daemon::connect(home, false).await?.status().await?),
-        DaemonCmd::Stop => {
-            let daemon = Daemon::connect_to_stop(home).await?;
-            to_json(daemon.shutdown("cli_stop").await?)
-        }
+        DaemonCmd::Stop => match Daemon::connect_to_stop(home).await {
+            Ok(daemon) => to_json(daemon.shutdown("cli_stop").await?),
+            // Stopping a stopped daemon leaves it as it was.
+            Err(error) if error.code == "daemon_not_running" && !is_in_use(home) => {
+                Ok(json!({ "running": false, "detail": "daemon not running" }))
+            }
+            Err(error) => Err(error),
+        },
         DaemonCmd::Restart => {
             match Daemon::connect_to_stop(home).await {
                 Ok(daemon) => {

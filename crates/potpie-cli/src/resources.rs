@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use potpie_core::protocol::Operation;
 
+use crate::answer::Answer;
 use crate::client::ClientError;
 use crate::documents::{self, limit};
 use crate::session::Session;
@@ -107,13 +108,10 @@ pub enum ResourceIndexCmd {
     },
 }
 
-pub async fn run_resource(
-    session: &Session,
-    action: ResourceCmd,
-) -> Result<serde_json::Value, ClientError> {
+pub async fn run_resource(session: &Session, action: ResourceCmd) -> Result<Answer, ClientError> {
     let (operation, payload) = match action {
         ResourceCmd::Discover { root, limit } => {
-            return documents::discover(&root, limit as usize);
+            return documents::discover(&root, limit as usize).map(Answer::from);
         }
         ResourceCmd::Parse {
             source,
@@ -122,7 +120,7 @@ pub async fn run_resource(
         } => {
             let mut report = documents::parse(&source, &out, allow_degraded, true).await?;
             report["output"] = serde_json::json!(out);
-            return Ok(report);
+            return Ok(report.into());
         }
         ResourceCmd::Import {
             source,
@@ -156,7 +154,7 @@ pub async fn run_resource(
             if let Some(report) = report {
                 imported["parsing"] = report;
             }
-            return Ok(imported);
+            return Ok(imported_answer(imported));
         }
         ResourceCmd::Get {
             resource_ids,
@@ -173,6 +171,11 @@ pub async fn run_resource(
                 crate::reading::fit(&mut answer, "chunks");
             }
             answer["count"] = answer["chunks"].as_array().map_or(0, Vec::len).into();
+            let found_none = answer["status"] == "error";
+            let mut answer = Answer::from(answer);
+            if found_none {
+                answer.exit = crate::EXIT_VALIDATION;
+            }
             return Ok(answer);
         }
         ResourceCmd::List {
@@ -200,7 +203,7 @@ pub async fn run_resource(
             answer["chunk_count"] = chunk_count.into();
             answer["returned_section_count"] = shown.into();
             answer["omitted_section_count"] = (all - shown).into();
-            return Ok(answer);
+            return Ok(answer.into());
         }
         ResourceCmd::Rm { doc, confirm } => {
             crate::confirm(
@@ -209,8 +212,38 @@ pub async fn run_resource(
                 "--confirm",
                 "removing a document deletes its text",
             )?;
-            let payload = serde_json::json!({ "doc": doc });
-            return session.call_confirmed(Operation::ResourceRm, payload).await;
+            let payload = serde_json::json!({ "doc": &doc });
+            let removed = session
+                .call_confirmed(Operation::ResourceRm, payload)
+                .await?;
+            let graph = &removed["graph"];
+            let (said, failed) = match (removed["removed"] == true, graph.is_null()) {
+                (true, _) => (
+                    format!("removed document '{doc}' (chunks and section claims)"),
+                    false,
+                ),
+                (false, true) => (format!("no document '{doc}' stored in this pot"), false),
+                // The graph write failed, so the document stays.
+                (false, false) => {
+                    let status = graph["status"].as_str().unwrap_or("unknown");
+                    let detail = graph["detail"].as_str().or(graph["message"].as_str());
+                    let detail = detail.map(|one| format!(": {one}")).unwrap_or_default();
+                    (
+                        format!(
+                            "document '{doc}' was not removed: the graph write failed ({status}){detail}"
+                        ),
+                        true,
+                    )
+                }
+            };
+            let mut answer = Answer {
+                shown: Some(said.into()),
+                ..removed.into()
+            };
+            if failed {
+                answer.exit = crate::EXIT_VALIDATION;
+            }
+            return Ok(answer);
         }
         ResourceCmd::Status => (Operation::ResourceStatus, serde_json::json!({})),
         ResourceCmd::Index { action } => match action {
@@ -233,7 +266,99 @@ pub async fn run_resource(
             }
         },
     };
-    session.call(operation, payload).await
+    session.call(operation, payload).await.map(Answer::from)
+}
+
+/// What a person reads after an import. The whole answer, with the claims that
+/// the import wrote, is what `--json` prints.
+fn imported_answer(json: serde_json::Value) -> Answer {
+    let manifest = &json["manifest"];
+    let names = |field: &str| {
+        let names = manifest[field].as_array().into_iter().flatten();
+        names.filter_map(|one| one.as_str()).collect::<Vec<_>>()
+    };
+    let index = &json["index"];
+    let doc = manifest["doc"].as_str().unwrap_or_default();
+    let revision = &manifest["revision"];
+    let sections = manifest["sections"].as_array().map_or(0, Vec::len);
+    let changed = [
+        ("added", "sections_added"),
+        ("kept", "sections_kept"),
+        ("removed", "sections_removed"),
+    ];
+    let changed = changed.iter().filter_map(|(word, field)| {
+        let count = names(field).len();
+        (count > 0).then(|| format!("{count} {word}"))
+    });
+    let mut lines = vec![
+        format!("imported {doc} revision {revision}"),
+        format!(
+            "  sections: {sections} ({})",
+            changed.collect::<Vec<_>>().join(", ")
+        ),
+        match index["pending_embeddings"].as_i64().unwrap_or(0) {
+            0 => format!("  chunks: {}", index["chunks"]),
+            pending => format!(
+                "  chunks: {} ({pending} embedding(s) pending)",
+                index["chunks"]
+            ),
+        },
+        format!(
+            "  graph: {}",
+            json["graph"]["status"].as_str().unwrap_or("not written")
+        ),
+    ];
+    let sections = manifest["sections"].as_array().into_iter().flatten();
+    let pending = sections.filter(|one| one["summary_pending"] == true);
+    let pending: Vec<_> = pending.filter_map(|one| one["slug"].as_str()).collect();
+    let mut notes = Vec::new();
+    let skipped = json["parsing"]["skipped_pages"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    let skipped: Vec<_> = skipped.map(|page| page.to_string()).collect();
+    if !skipped.is_empty() {
+        notes.push(format!(
+            "! pages left out because they could not be read: {}",
+            skipped.join(", ")
+        ));
+    }
+    if !pending.is_empty() {
+        let pending = pending.join(", ");
+        lines.push(format!("  summary pending: {pending}"));
+        notes.push(format!(
+            "! {} section(s) imported without a summary: {pending}. Summaries improve graph \
+             context retrieval; indexed chunk text is searchable with 'potpie search <phrase> \
+             --include resources'.",
+            pending.split(", ").count()
+        ));
+    }
+    // The import stands, but search reads only the passages with a vector.
+    if let Some(detail) = index["detail"].as_str().filter(|one| !one.is_empty()) {
+        notes.push(format!(
+            "! {detail}; run 'potpie resource index build --wait' to embed the rest"
+        ));
+    }
+    let warnings = manifest["warnings"].as_array().into_iter().flatten();
+    notes.extend(
+        warnings
+            .filter_map(|one| one.as_str())
+            .map(|one| format!("! {one}")),
+    );
+    // Every section cites only its own document, which the check calls weak
+    // evidence. Nobody who imports can do anything about that.
+    let issues = json["graph"]["issues"].as_array().into_iter().flatten();
+    let issues = issues.filter(|one| one["code"] != "weak_evidence");
+    notes.extend(
+        issues
+            .filter_map(|one| one["message"].as_str())
+            .map(|one| format!("! {one}")),
+    );
+    Answer {
+        shown: Some(lines.join("\n").into()),
+        notes,
+        ..json.into()
+    }
 }
 
 /// The files of a chunk directory, by their path in it. They travel with the
@@ -297,4 +422,41 @@ fn read_import_files(root: &Path) -> Result<BTreeMap<String, String>, ClientErro
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_import_summary_keeps_what_went_wrong() {
+        let answer = imported_answer(json!({
+            "manifest": {
+                "doc": "guide", "revision": 2,
+                "sections": [{ "slug": "a", "summary_pending": false }, { "slug": "b" }],
+                "sections_added": ["a", "b"],
+                "warnings": ["section 'b' has no chunks"],
+            },
+            "index": { "chunks": 1, "pending_embeddings": 3, "detail": "embedding stopped: no model" },
+            "graph": { "status": "applied", "issues": [
+                { "code": "weak_evidence", "message": "weak" },
+                { "code": "other", "message": "check this" },
+            ] },
+            "parsing": { "status": "partial", "skipped_pages": [2, 5] },
+        }));
+        let shown = "imported guide revision 2\n  sections: 2 (2 added)\n  \
+                     chunks: 1 (3 embedding(s) pending)\n  graph: applied";
+        assert_eq!(answer.shown, Some(shown.into()));
+        assert_eq!(
+            answer.notes,
+            [
+                "! pages left out because they could not be read: 2, 5",
+                "! embedding stopped: no model; run 'potpie resource index build --wait' to embed the rest",
+                "! section 'b' has no chunks",
+                "! check this",
+            ]
+        );
+        assert_eq!(answer.exit, 0);
+    }
 }

@@ -50,6 +50,9 @@ impl User {
             }
         }
         command
+            // The sinks of an optimized build are Potpie's own.
+            .env("POTPIE_SENTRY_ENABLED", "0")
+            .env("POTPIE_PRODUCT_ANALYTICS_ENABLED", "0")
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("home").join(".config"))
             .envs(self.environment.iter().map(|(name, value)| (name, value)))
@@ -236,6 +239,10 @@ async fn telemetry_reports_as_2_1_0_did_until_the_user_refuses() {
         .push(("POTPIE_POSTHOG_API_KEY", "phc_test".to_owned()));
     user.environment.push(("POTPIE_POSTHOG_HOST", sink));
     user.environment.push(("POTPIE_SENTRY_DSN", dsn));
+    user.environment
+        .push(("POTPIE_SENTRY_ENABLED", "1".to_owned()));
+    user.environment
+        .push(("POTPIE_PRODUCT_ANALYTICS_ENABLED", "1".to_owned()));
     let status = user.ok(&["telemetry", "status"]);
     assert_eq!(status["analytics"], "anonymous");
     user.ok(&["skills", "install", "--agent", "claude"]);

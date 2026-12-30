@@ -1,0 +1,6 @@
+# An optimized build reports to Potpie's Sentry and PostHog by default, so the
+# programs that `cargo test` and `cargo run` start here switch both sinks off.
+# A test that checks telemetry names its own sinks and switches them on.
+[env]
+POTPIE_SENTRY_ENABLED = "0"
+POTPIE_PRODUCT_ANALYTICS_ENABLED = "0"
