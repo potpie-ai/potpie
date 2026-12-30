@@ -43,13 +43,21 @@ pub fn find(
     for folder in ["resources", COUNTERS] {
         for name in sources::names(&home.join(folder))? {
             let name_here = format!("{folder}/{name}");
-            let is_known = [COUNTERS, "resources/.locks"].contains(&&*name_here);
-            let is_pot = !name.starts_with('.') && home.join(&name_here).is_dir();
-            if !is_known && !is_pot && !is_service_file(&name) {
-                found.push(format!("{name_here}, which the upgrade did not read"));
+            let is_known = [COUNTERS, LOCKS].contains(&&*name_here) || !name.starts_with('.');
+            let is_read = is_known && home.join(&name_here).is_dir();
+            if !is_read && !is_service_file(&name) {
+                found.push(not_read(&name_here));
             }
         }
     }
+    let mut among_locks = BTreeSet::new();
+    for name in sources::names(&home.join(LOCKS))? {
+        list(&home.join(LOCKS).join(name), &mut among_locks)?;
+    }
+    found.extend(among_locks.iter().map(|file| {
+        let name = file.strip_prefix(home).unwrap_or(file);
+        not_read(&name.to_string_lossy())
+    }));
     for (id, (_, read)) in old.pots {
         found.extend(documents(home, &old.folders[id], read)?);
     }
@@ -59,6 +67,13 @@ pub fn find(
 
 /// The highest revision that each document ever had, also a deleted one.
 const COUNTERS: &str = "resources/.revision-counters";
+
+/// A lock for each pot and each document.
+const LOCKS: &str = "resources/.locks";
+
+fn not_read(name: &str) -> String {
+    format!("{name}, which the upgrade did not read")
+}
 
 /// Databases of an old release that the conversion does not read.
 const DATABASES: [&str; 2] = ["graph_commits.sqlite", "rollback_previews.sqlite"];
@@ -128,6 +143,17 @@ fn files(home: &Path, graph: &Graph, scratch: &Path) -> Result<Vec<String>, Upgr
     }
     let folder = home.join("context_graph");
     let used = graph.files();
+    // The reader of a database reads its log too. A log alone can hold all that
+    // is left of one.
+    for (log, database) in [
+        ("ladybug.db.wal", "ladybug.db"),
+        ("graph_plans.sqlite-wal", "graph_plans.sqlite"),
+    ] {
+        let is_read = home.join(database).exists() || used.contains(&home.join(log));
+        if !is_read && sources::size(&home.join(log)) > 0 {
+            found.push(not_read(log));
+        }
+    }
     for name in sources::names(&folder)? {
         let file = folder.join(&name);
         // `other_graphs` looks for the first name of each line.
@@ -140,9 +166,7 @@ fn files(home: &Path, graph: &Graph, scratch: &Path) -> Result<Vec<String>, Upgr
             || is_service_file(&name)
             || (!belongs_to.is_empty() && folder.join(belongs_to).exists());
         if !is_known && sources::size(&file) > 0 {
-            found.push(format!(
-                "context_graph/{name}, which the upgrade did not read"
-            ));
+            found.push(not_read(&format!("context_graph/{name}")));
         }
     }
     // The index of the documents is made again. Another file there is not.
@@ -153,7 +177,7 @@ fn files(home: &Path, graph: &Graph, scratch: &Path) -> Result<Vec<String>, Upgr
             || is_service_file(&name)
             || used.contains(&index.join(&name));
         if !is_known {
-            found.push(format!("index/{name}, which the upgrade did not read"));
+            found.push(not_read(&format!("index/{name}")));
         }
     }
     Ok(found)
@@ -237,8 +261,8 @@ fn documents(home: &Path, folder: &str, read: &PotDocuments) -> Result<Vec<Strin
         }
     }
     let names = there.into_iter().map(|file| {
-        let name = file.strip_prefix(home).unwrap_or(&file).display();
-        format!("{name}, which the upgrade did not read")
+        let name = file.strip_prefix(home).unwrap_or(&file);
+        not_read(&name.to_string_lossy())
     });
     Ok(names.collect())
 }

@@ -41,6 +41,10 @@ fn a_backup_goes_when_the_new_stores_have_everything() {
     write(home, "context_graph/falkordb.db.settings");
     write(home, "index/resources.sqlite3");
     write(home, "index/qdrant/meta.json");
+    let locks = format!("resources/.locks/{}", pot_dir_name(POT_3));
+    write(home, &format!("{locks}/pot.lock"));
+    write(home, &format!("{locks}/runbook.lock"));
+    fs::write(home.join("ladybug.db.wal"), b"").unwrap();
     let report = upgrade(home, None, &no_env).unwrap().unwrap();
     assert_eq!((report.claims, report.documents), (9, 1));
     assert_eq!((&report.backup, report.only_in_backup.len()), (&None, 0));
@@ -189,8 +193,22 @@ fn a_backup_stays_while_something_is_only_there() {
     let in_section = format!("{resources}/runbook/scale/.versions/notes.txt");
     // An import leaves folders with such names, and no file.
     let not_left = format!("{resources}/.runbook.trash.txt");
+    let own_locks = format!("resources/.locks/{}", pot_dir_name(POT_3));
+    let among_locks = format!("{own_locks}/notes.txt");
+    let below_locks = format!("{own_locks}/.versions/notes.txt");
     type Change<'a> = &'a dyn Fn(&Path);
-    let cases: [(&str, Change<'_>); 12] = [
+    let cases: [(&str, Change<'_>); 17] = [
+        // A log without its database, which can be all that is left of it.
+        ("ladybug.db.wal", &|home| write(home, "ladybug.db.wal")),
+        ("graph_plans.sqlite-wal", &|home| {
+            let plans = home.join("graph_plans.sqlite");
+            fs::rename(&plans, home.join("graph_plans.sqlite-wal")).unwrap();
+        }),
+        (&among_locks, &|home| write(home, &among_locks)),
+        (&below_locks, &|home| write(home, &below_locks)),
+        ("resources/.locks/notes.txt", &|home| {
+            write(home, "resources/.locks/notes.txt")
+        }),
         ("context_graph/custom.db", &|home| {
             write(home, "context_graph/custom.db")
         }),
