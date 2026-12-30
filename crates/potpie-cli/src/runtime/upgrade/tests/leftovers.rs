@@ -360,6 +360,123 @@ fn a_deletion_that_stopped_goes_on() {
     }
 }
 
+/// The old home has records that the new stores can hold only in part, or that
+/// the conversion had to choose between.
+#[test]
+fn a_backup_stays_while_a_record_is_not_whole_in_the_new_stores() {
+    fn change(home: &Path, name: &str, change: impl FnOnce(&mut Value)) {
+        let path = home.join(name);
+        let mut file: Value = read_json(&path).unwrap().unwrap();
+        change(&mut file);
+        fs::write(&path, file.to_string()).unwrap();
+    }
+    fn json_plan(home: &Path, differs: bool) {
+        let database = rusqlite::Connection::open(home.join("graph_plans.sqlite")).unwrap();
+        let sql = "SELECT record FROM plans ORDER BY plan_id LIMIT 1";
+        let text: String = database.query_row(sql, [], |row| row.get(0)).unwrap();
+        let mut plan: Value = serde_json::from_str(&text).unwrap();
+        if differs {
+            plan["detail"] = "only here".into();
+        }
+        let (pot, id) = (plan["pot_id"].clone(), plan["plan_id"].clone());
+        let (pot, id) = (pot.as_str().unwrap(), id.as_str().unwrap());
+        let plans = serde_json::json!({ "plans": { pot: { id: plan } } });
+        fs::write(home.join("graph_plans.json"), plans.to_string()).unwrap();
+    }
+    fn shared_id(home: &Path, uuids: [&str; 2]) {
+        change(home, "graph.json", |graph| {
+            let entities = graph["entity_properties"].as_array_mut().unwrap();
+            assert_eq!(entities[0][0], entities[1][0]);
+            for (one, uuid) in entities.iter_mut().zip(uuids) {
+                one[2]["record_id"] = "shared".into();
+                one[2]["uuid"] = uuid.into();
+            }
+        });
+    }
+    fn twice(home: &Path, list: &str, differs: bool) {
+        change(home, "graph.json", |graph| {
+            let list = graph[list].as_array_mut().unwrap();
+            let mut one = list[0].clone();
+            match &mut one[2] {
+                Value::Array(labels) if differs => labels.push("Another".into()),
+                Value::Object(own) if differs => drop(own.insert("note".into(), 1.into())),
+                _ => {}
+            }
+            list.push(one);
+        });
+    }
+    fn property(home: &Path, name: &str, text: &str) {
+        let path = home.join("graph.json");
+        change(home, "graph.json", |graph| {
+            graph["rows"][0]["properties"][name] = "HERE".into();
+        });
+        let graph = fs::read_to_string(&path).unwrap();
+        fs::write(&path, graph.replace("\"HERE\"", text)).unwrap();
+    }
+    type Change<'a> = &'a dyn Fn(&Path);
+    let cases: [(Option<&str>, Change<'_>); 15] = [
+        (Some("shared"), &|home| shared_id(home, ["first", "second"])),
+        (None, &|home| shared_id(home, ["same", "same"])),
+        (Some("two versions of the plan"), &|home| {
+            json_plan(home, true)
+        }),
+        (None, &|home| json_plan(home, false)),
+        (Some("two versions of the entity"), &|home| {
+            twice(home, "labels", true)
+        }),
+        (None, &|home| twice(home, "labels", false)),
+        (Some("two versions of the entity"), &|home| {
+            twice(home, "entity_properties", true)
+        }),
+        (None, &|home| twice(home, "entity_properties", false)),
+        // The upgrade takes the name only for a truth that it does not know.
+        (None, &|home| property(home, "legacy_truth", "\"own\"")),
+        (Some("legacy_truth"), &|home| {
+            property(home, "legacy_truth", "\"own\"");
+            change(home, "graph.json", |graph| {
+                graph["rows"][0]["truth"] = "unheard".into();
+            });
+        }),
+        // The first integer that does not fit, on both sides of zero.
+        (Some("graph.json"), &|home| {
+            property(home, "n", "18446744073709551616")
+        }),
+        (Some("graph.json"), &|home| {
+            property(home, "n", "-9223372036854775809")
+        }),
+        (None, &|home| {
+            property(home, "n", "[18446744073709551615, -9223372036854775808]")
+        }),
+        // Text and floats keep all that they say.
+        (None, &|home| {
+            property(
+                home,
+                "n",
+                "[\"18446744073709551616\", 0.12345678901234567, 1e300]",
+            )
+        }),
+        (Some("graph.json, which was not there"), &|home| {
+            fs::remove_file(home.join("graph.json")).unwrap()
+        }),
+    ];
+    for (at, (expected, change)) in cases.into_iter().enumerate() {
+        let dir = home("2.1.0");
+        let home = dir.path();
+        change(home);
+        let report = upgrade(home, None, &no_env).unwrap().unwrap();
+        let only = &report.only_in_backup;
+        assert_eq!(
+            only.len(),
+            usize::from(expected.is_some()),
+            "{at}: {only:?}"
+        );
+        if let Some(expected) = expected {
+            assert!(only[0].contains(expected), "{at}: {only:?}");
+            assert!(kept_backup(home).unwrap().contains(&only[0]), "{at}");
+        }
+    }
+}
+
 /// A record that the conversion cannot read stops it. None is skipped.
 #[test]
 fn a_record_without_its_id_is_not_skipped() {

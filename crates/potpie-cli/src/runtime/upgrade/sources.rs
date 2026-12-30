@@ -131,7 +131,11 @@ impl Graph {
         }
         let (kind, module, mut arguments) = match self {
             Self::Nothing => return Ok(Document::default()),
-            Self::Embedded(file) => return Ok(read_json(file)?.unwrap_or_default()),
+            Self::Embedded(file) => {
+                let mut document: Document = read_json(file)?.unwrap_or_default();
+                note_rounded(file, "graph.json", &mut document.partial)?;
+                return Ok(document);
+            }
             Self::FalkorLite { file, name } => {
                 let copy = self.copy(file, scratch)?;
                 let module = "redislite.falkordb_client";
@@ -180,12 +184,14 @@ impl Graph {
             return Err(UpgradeError::new("old_graph_unreadable", message)
                 .next("name the Python environment of the release that wrote it with --reader"));
         }
-        read_json(&output)?.ok_or_else(|| {
+        let mut document: Document = read_json(&output)?.ok_or_else(|| {
             UpgradeError::new(
                 "old_graph_unreadable",
                 "the reader wrote no document".to_owned(),
             )
-        })
+        })?;
+        note_rounded(&output, "the graph", &mut document.partial)?;
+        Ok(document)
     }
 
     fn copy(&self, file: &Path, scratch: &Path) -> Result<PathBuf, UpgradeError> {
@@ -357,11 +363,26 @@ fn script_python(script: &Path) -> Option<PathBuf> {
 }
 
 /// The plans and the inbox. `scratch` gets a copy of the plan database.
-pub fn records(home: &Path, graph: Document, scratch: &Path) -> Result<Records, UpgradeError> {
+pub fn records(home: &Path, mut graph: Document, scratch: &Path) -> Result<Records, UpgradeError> {
+    let mut partial = std::mem::take(&mut graph.partial);
+    for name in ["graph_plans.json", "graph_inbox.json"] {
+        note_rounded(&home.join(name), name, &mut partial)?;
+    }
     let mut plans = BTreeMap::new();
+    let mut add = |plan: Value, is_rounded: bool| {
+        let id = key(&plan, "plan_id");
+        let name = id.1.clone();
+        let old = plans.insert(id.clone(), plan);
+        if old.is_some_and(|old| plans[&id] != old) {
+            partial.push(format!("two versions of the plan {name}"));
+        }
+        if is_rounded {
+            partial.push(rounded(&format!("the plan {name}")));
+        }
+    };
     let nested: Option<Value> = read_json(&home.join("graph_plans.json"))?;
     collect(nested.as_ref(), "plan_id", &mut |plan| {
-        plans.insert(key(plan, "plan_id"), plan.clone());
+        add(plan.clone(), false)
     });
     let database = home.join("graph_plans.sqlite");
     if database.exists() {
@@ -381,7 +402,7 @@ pub fn records(home: &Path, graph: Document, scratch: &Path) -> Result<Records, 
         for text in read().map_err(|error| unreadable(error.to_string()))? {
             let plan: Value =
                 serde_json::from_str(&text).map_err(|error| unreadable(error.to_string()))?;
-            plans.insert(key(&plan, "plan_id"), plan);
+            add(plan, has_long_integer(text.as_bytes()).unwrap_or(true));
         }
     }
     let mut inbox = Vec::new();
@@ -393,7 +414,56 @@ pub fn records(home: &Path, graph: Document, scratch: &Path) -> Result<Records, 
         graph,
         plans: plans.into_values().collect(),
         inbox,
+        partial,
     })
+}
+
+/// Whether some JSON has an integer of more than 64 bits. Python keeps it, and
+/// `serde_json` reads the nearest float.
+pub fn has_long_integer(mut json: impl Read) -> std::io::Result<bool> {
+    let is_long = |number: &[u8]| {
+        let text = std::str::from_utf8(number).unwrap_or("");
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        !digits.is_empty()
+            && digits.bytes().all(|one| one.is_ascii_digit())
+            && text.parse::<i64>().is_err()
+            && text.parse::<u64>().is_err()
+    };
+    let mut buffer = vec![0; 1 << 16];
+    let mut number = Vec::new();
+    let (mut in_text, mut is_escaped) = (false, false);
+    loop {
+        let read = json.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(is_long(&number));
+        }
+        for byte in &buffer[..read] {
+            match byte {
+                _ if is_escaped => is_escaped = false,
+                b'\\' if in_text => is_escaped = true,
+                b'"' => in_text = !in_text,
+                _ if in_text => {}
+                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E' => number.push(*byte),
+                _ if number.is_empty() => {}
+                _ if is_long(&number) => return Ok(true),
+                _ => number.clear(),
+            }
+        }
+    }
+}
+
+pub fn rounded(place: &str) -> String {
+    format!("the exact value of an integer of more than 64 bits in {place}")
+}
+
+fn note_rounded(file: &Path, place: &str, partial: &mut Vec<String>) -> Result<(), UpgradeError> {
+    if file.exists() {
+        let opened = fs::File::open(file).and_then(has_long_integer);
+        if opened.map_err(|error| io(file, error))? {
+            partial.push(rounded(place));
+        }
+    }
+    Ok(())
 }
 
 /// Copies a SQLite database with the writes that are only in its log.

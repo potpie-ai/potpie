@@ -720,13 +720,31 @@ impl<'a> Attempt<'a> {
         let mut document = graph.read(&scratch, reader)?;
         let strays = std::mem::take(&mut document.strays);
         let names = std::mem::take(&mut document.others);
-        let records = sources::records(source, document, &scratch)?;
+        // A graph on a server stays there, so the backup has nothing more.
+        let on_server = match graph {
+            Graph::FalkorServer { .. } => std::mem::take(&mut document.partial),
+            _ => Vec::new(),
+        };
+        let mut records = sources::records(source, document, &scratch)?;
+        let mut plans = records.plans.iter();
+        if !graph.exists() && plans.any(|plan| plan["status"] == "committed") {
+            // A variable of the old daemon can name the place, and be missing here.
+            let files = graph.files();
+            records.partial.extend(files.first().map(|file| {
+                let file = file.display();
+                format!(
+                    "a way back to the graph {file}, which was not there, but committed plans \
+                     wrote to it"
+                )
+            }));
+        }
         remove(&scratch)?;
         let refuse = |message| UpgradeError::new("old_home_unreadable", message);
         let convert::Converted {
             mut pots,
             to_propose_again,
             shortened,
+            partial,
         } = convert::pots(records).map_err(refuse)?;
         let catalog = LocalPotCatalog::new(home).load()?;
         for id in catalog.pots.keys() {
@@ -791,6 +809,7 @@ impl<'a> Attempt<'a> {
             graph: &graph,
             others: &others,
             names: &names,
+            partial: &partial,
             folders: &folders,
             pots: &made,
         };
@@ -811,6 +830,10 @@ impl<'a> Attempt<'a> {
                 "the graph {name} stays on its FalkorDB server, and nothing reads it any more"
             );
             report.notes.push(note);
+            let only = on_server
+                .iter()
+                .map(|what| format!("only that server has {what}"));
+            report.notes.extend(only);
         }
         Ok(Self {
             home,

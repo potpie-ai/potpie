@@ -14,6 +14,8 @@ pub struct Old<'a> {
     pub others: &'a [PathBuf],
     /// The graphs in the same database that the settings do not name.
     pub names: &'a [String],
+    /// What the conversion did not keep in full.
+    pub partial: &'a [String],
     /// The folder of each pot's documents.
     pub folders: &'a BTreeMap<String, String>,
     pub pots: &'a BTreeMap<String, (WholePot, PotDocuments)>,
@@ -29,7 +31,7 @@ pub fn find(
 ) -> Result<Vec<String>, UpgradeError> {
     let home = old.home;
     fs::create_dir_all(scratch).map_err(|error| io(scratch, error))?;
-    let mut found = Vec::new();
+    let mut found = old.partial.to_vec();
     // A graph on a server stays there.
     if !matches!(old.graph, Graph::FalkorServer { .. }) {
         let names = old.names.iter();
