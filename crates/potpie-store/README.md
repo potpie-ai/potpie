@@ -1,6 +1,6 @@
 # Storage contracts
 
-`potpie_store` defines the interfaces that the engine consumes. For a disk-backed implementation, use [potpie-store-local](../potpie-store-local/README.md).
+`potpie_store` defines the interfaces that the engine consumes. For a disk-backed implementation, use [potpie-store-local](https://github.com/potpie-ai/potpie/blob/main/crates/potpie-store-local/README.md).
 
 | Interface | Responsibility |
 | --- | --- |
@@ -24,4 +24,4 @@ Use `PreparedMutation::from_batch` to bind the batch to its fingerprint. Keep th
 
 ## Test a backend
 
-Enable `test-support` on a development dependency to access `memory` and `conformance`. `MemoryGraphStore`, `MemoryPlanStore`, `MemoryInboxStore`, and `MemoryResourceStore` do not persist across runs. Run the [contract checks](src/conformance.rs) against disposable stores. The checks issue writes and resets.
+Enable `test-support` on a development dependency to access `memory` and `conformance`. `MemoryGraphStore`, `MemoryPlanStore`, `MemoryInboxStore`, and `MemoryResourceStore` do not persist across runs. Run the [contract checks](https://github.com/potpie-ai/potpie/blob/main/crates/potpie-store/src/conformance.rs) against disposable stores. The checks issue writes and resets.

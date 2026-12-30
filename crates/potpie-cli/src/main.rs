@@ -736,8 +736,21 @@ mod tests {
     /// CLI-1: scripts for the Python CLI find every command and flag.
     #[test]
     fn every_command_and_flag_of_the_python_cli_is_here() {
-        let python = include_str!("../../../tests/contracts/cli_surface.json");
-        let python: BTreeMap<String, Surface> = serde_json::from_str(python).unwrap();
+        // The contract is in the repository, outside the published crate, so the
+        // test runs only where this crate sits in a Potpie checkout.
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        let root = here.join("../..");
+        let in_checkout = here.ends_with("crates/potpie-cli")
+            && root.join("crates/potpie-core/Cargo.toml").is_file();
+        if !in_checkout {
+            return;
+        }
+        let contract = root.join("tests/contracts/cli_surface.json");
+        let python = std::fs::read_to_string(&contract)
+            .unwrap_or_else(|error| panic!("{}: {error}", contract.display()));
+        let python: BTreeMap<String, Surface> = serde_json::from_str(&python).unwrap();
         let mut rust = BTreeMap::new();
         let mut cli = Cli::command();
         cli.build();
