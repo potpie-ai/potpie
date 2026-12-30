@@ -26,7 +26,7 @@ potpie --version
 potpie-daemon --version
 ```
 
-Both programs should print the same version. Keep the `ui` folder beside `potpie-daemon`. Add the absolute path of `target/release` to your shell profile to keep using this build in new terminals.
+Both programs should print the same version. Keep the `ui` folder beside `potpie-daemon`. If a daemon from a Cargo installation or another build is already running, run `potpie daemon restart` with this build's `potpie`, so its own daemon serves the graph explorer. Add the absolute path of `target/release` to your shell profile to keep using this build in new terminals.
 
 For a new installation, open your project and [run setup](./quickstart.md). If you have a Python installation, [convert its data first](#move-from-a-python-release).
 
