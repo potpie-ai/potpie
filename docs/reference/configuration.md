@@ -81,7 +81,7 @@ that starts the daemon, then restart the daemon.
 | `LEDGER_POT_ID`, `LEDGER_SOURCE` | Set both with the ledger URL and token to have the daemon follow a feed at startup. |
 | `GITBUCKET_TOKEN`, `POTPIE_GITBUCKET_TOKEN` | GitBucket token for a non-interactive `potpie gitbucket login`. |
 | `POTPIE_HARNESS_HOME` | Directory that replaces your home directory as the root for coding agent skill directories. |
-| `POTPIE_TELEMETRY_DISABLED` | `1` blocks telemetry, whatever `potpie telemetry enable` says. This release sends none. |
+| `POTPIE_TELEMETRY_DISABLED` | `1` blocks telemetry, whatever `potpie telemetry enable` says. For the other telemetry variables, see [Telemetry and privacy](/products/potpie/reference/telemetry/). |
 
 ## Graph backends
 

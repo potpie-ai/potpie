@@ -588,6 +588,30 @@ def test_a_path_search_cut_short_by_the_server_says_so(tmp_path):
             del client.execute_command
 
 
+def test_a_path_longer_than_a_read_returns_is_whole(tmp_path):
+    with embedded_falkordb(tmp_path / "long.db") as database:
+        backend = pots_backend(database, "long")
+        chain = [f"service:{number}" for number in range(4)]
+        links = MutationBatch(
+            entity_upserts=[EntityUpsert(key, ("Entity", "Service")) for key in chain],
+            edge_upserts=[
+                EdgeUpsert("DEPENDS_ON", start, end, {"claim_key": f"{start}-{end}"})
+                for start, end in zip(chain, chain[1:])
+            ],
+        )
+        write(backend, "pot", links, "m1")
+        # Each hop returns one claim, but the path has three, and four entities.
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 2)
+
+        found = backend.inspection.path(
+            pot_id="pot", from_key=chain[0], to_key=chain[-1]
+        )
+        assert [node.key for node in found.nodes] == chain
+        assert [edge.to_key for edge in found.edges] == chain[1:]
+        assert all(edge.properties["claim_key"] for edge in found.edges)
+        assert not found.truncated
+
+
 @pytest.mark.parametrize("limit", [5, None])
 def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(
     database, base, limit
