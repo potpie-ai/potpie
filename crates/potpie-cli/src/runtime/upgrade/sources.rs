@@ -413,7 +413,15 @@ fn key(record: &Value, id: &str) -> (String, String) {
 /// Finds the records in maps of maps.
 fn collect(value: Option<&Value>, id: &str, found: &mut impl FnMut(&Value)) {
     match value {
-        Some(record @ Value::Object(fields)) if fields.contains_key(id) => found(record),
+        // Both kinds of record have a pot and status. Let the converter
+        // check the ID, including an old inbox_id, before descending into
+        // a record's payload and mistaking it for another container.
+        Some(record @ Value::Object(fields))
+            if fields.contains_key(id)
+                || (record["pot_id"].is_string() && fields.contains_key("status")) =>
+        {
+            found(record)
+        }
         Some(Value::Object(fields)) => fields
             .values()
             .for_each(|one| collect(Some(one), id, found)),

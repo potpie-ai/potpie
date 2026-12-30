@@ -359,3 +359,42 @@ fn a_deletion_that_stopped_goes_on() {
         }
     }
 }
+
+/// A record that the conversion cannot read stops it. None is skipped.
+#[test]
+fn a_record_without_its_id_is_not_skipped() {
+    // Old releases read an inbox item by either name of its ID.
+    let dir = home("2.1.0");
+    let path = dir.path().join("graph_inbox.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut inbox: Value = serde_json::from_str(&text).unwrap();
+    let id = "graph-inbox:c3c015b8548a";
+    let item = inbox["items"][POT_3][id].as_object_mut().unwrap();
+    item.remove("item_id");
+    item.insert("inbox_id".into(), id.into());
+    fs::write(&path, inbox.to_string()).unwrap();
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    assert_eq!(report.inbox_items, 1);
+
+    for name in ["graph_inbox.json", "graph_plans.json"] {
+        let dir = home("2.1.0");
+        let (list, id) = match name {
+            "graph_inbox.json" => ("items", "graph-inbox:c3c015b8548a"),
+            _ => ("plans", "one"),
+        };
+        let record = serde_json::json!({ "pot_id": POT_3, "status": "pending", "summary": "x" });
+        let file = serde_json::json!({ list: { POT_3: { id: record } } });
+        fs::write(dir.path().join(name), file.to_string()).unwrap();
+        let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+        assert_eq!(refused.code, "old_home_unreadable", "{name}");
+        assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
+    }
+
+    let dir = home("2.1.0");
+    let path = dir.path().join("graph.json");
+    let mut graph: Value = read_json(&path).unwrap().unwrap();
+    graph["rows"][0]["retired"] = 1.into();
+    fs::write(&path, graph.to_string()).unwrap();
+    let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+    assert!(refused.message.contains("retired is 1"), "{refused}");
+}

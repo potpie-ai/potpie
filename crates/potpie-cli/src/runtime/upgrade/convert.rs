@@ -478,7 +478,12 @@ fn claim(
         None => None,
         Some(value) => Some(value.as_f64().ok_or("confidence is not a number")?),
     };
-    let retired = take("retired").is_some_and(|value| value == true);
+    let retired = match take("retired") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("retired is {value}"))?,
+    };
     let mut list = |name: &str| match take(name) {
         None => Ok(Vec::new()),
         Some(Value::Array(list)) => Ok(list),
