@@ -910,19 +910,23 @@ class FalkorDBInspection:
         keys = [from_key]
         for src, _, tgt, _ in path:
             keys.append(tgt if src == keys[-1] else src)
-        # A hop reads no properties; the few claims of the path get theirs here.
+        # A hop reads no properties; the few claims of the path get theirs here,
+        # at most as many a read as the server returns.
+        ids = [id_ for *_, id_ in path]
+        chunk = server_limit or len(ids)
         props = {
             rec["id"]: _clean_props(rec["props"], claim=True)
+            for start in range(0, len(ids), chunk)
             for rec in self._query(
                 _claims_cypher(self._per_pot),
-                {"gid": pot_id, "keys": keys, "ids": [id_ for *_, id_ in path]},
+                {"gid": pot_id, "keys": keys, "ids": ids[start : start + chunk]},
                 allowed,
                 "r",
                 "a",
                 "b",
             )
         }
-        if any(id_ not in props for *_, id_ in path):
+        if any(id_ not in props for id_ in ids):
             # A write ended a step meanwhile, so this is no longer a path.
             return replace(empty, truncated=True)
         edges = tuple(
@@ -930,7 +934,12 @@ class FalkorDBInspection:
             for src, pred, tgt, id_ in path
         )
         # The graph returns the entities in its own order; a path has one.
-        found = {node.key: node for node in self._hydrate_nodes(pot_id, keys, allowed)}
+        found = {
+            node.key: node
+            for node in self._hydrate_nodes(
+                pot_id, keys, allowed, server_limit=server_limit
+            )
+        }
         nodes = tuple(found[key] for key in keys if key in found)
         # Without the limit a hop the server cut short can hide a shorter path.
         return GraphSlice(

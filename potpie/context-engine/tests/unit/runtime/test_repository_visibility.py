@@ -2142,6 +2142,12 @@ def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
     write(None, name="its new name", summary="its summary")
     public["name"] = "its new name"
     assert shown("alice") == {**public, "tier": "z"}
+    # A summary she gives is hers, even when it is only the name again.
+    write("alice", name="alices", summary="alices", properties={"name=x": "alices own"})
+    given = dict.fromkeys(("name", "summary", "description"), "alices")
+    assert shown("alice") == {**given, "tier": "z"}
+    # A value's name may hold any character and still be its author's alone.
+    assert shown("bob") == {**public, "tier": "y"}
     # Read to feed new work, a note's values stay with the note.
     host.reuse = True
     assert shown("alice") == shown("bob") == public
@@ -2261,6 +2267,11 @@ def test_plans_from_a_run_that_missed_a_source_are_not_reused():
     # The run that made a plan can still ask what became of it.
     status = host.runtime.commit_status(plans[False], pot_id=POT)
     assert status.status == "committed"
+    # Work that writes as no one may use only the complete one again.
+    host.author = None
+    for complete, answer in ((False, "not_found"), (True, "committed")):
+        again = host.runtime.commit(plans[complete], pot_id=POT)
+        assert again.status == answer
 
 
 def test_a_stored_conflict_does_not_tell_what_landed():

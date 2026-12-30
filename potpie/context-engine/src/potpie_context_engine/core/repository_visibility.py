@@ -59,10 +59,10 @@ AUTHORS_PROPERTY = "prov_authors"
 #: the sources it used is incomplete, or unknown.
 PARTIAL_PROPERTY = "prov_partial"
 
-#: Who wrote the values an entity keeps from notes, each ``name=author``. An
-#: entity is shown to everyone who may see any note on it, so a value a note
-#: gave it is judged by its own author. One listed for no one came with it
-#: from a source, or from before notes were recorded.
+#: Who wrote the values an entity keeps from notes, as JSON text: the authors
+#: of each by name. An entity is shown to everyone who may see any note on it,
+#: so a value a note gave it is judged by its own author. One listed for no
+#: one came with it from a source, or from before notes were recorded.
 NOTE_VALUES_PROPERTY = "prov_note_values"
 
 #: What notes wrote about an entity where it already had a value someone else
@@ -229,11 +229,8 @@ def _note_values(properties: Mapping[str, Any] | None) -> dict[str, set[str]] | 
     if NOTE_VALUES_PROPERTY not in (properties or {}):
         noted = authors_of(properties) or NO_REPOSITORY in repositories_of(properties)
         return None if noted else {}
-    out: dict[str, set[str]] = {}
-    for item in _stored_list(properties, NOTE_VALUES_PROPERTY):
-        name, _, author = str(item).partition("=")
-        out.setdefault(name, set()).add(author)
-    return out
+    stored = json.loads((properties or {}).get(NOTE_VALUES_PROPERTY) or "{}")
+    return {name: set(authors) for name, authors in stored.items()}
 
 
 def _note_versions(properties: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -480,7 +477,7 @@ def _written_values(
         written = {key: set(known) for key in stored if _is_authored(key)}
     versions = _note_versions(stored)
     if author is None and not written and not versions:
-        return {NOTE_VALUES_PROPERTY: []} if NOTE_VALUES_PROPERTY in stored else {}
+        return {NOTE_VALUES_PROPERTY: "{}"} if NOTE_VALUES_PROPERTY in stored else {}
     # One the host did not name is no one to show a version to.
     mine = versions.setdefault(author, {}) if author else {}
     seen = _as_author_sees(stored, written, author)
@@ -497,7 +494,7 @@ def _written_values(
             and written.get(key) != {author}
         ):
             refused.add(key)
-            if not _only_named(key, values, seen, item.entity_key):
+            if not _only_named(key, item, seen):
                 mine[key] = value
             continue
         mine.pop(key, None)
@@ -527,8 +524,8 @@ def _written_values(
                 item.properties[key] = value
         item.preserve_labels, item.labels = True, ()
     out: dict[str, Any] = {
-        NOTE_VALUES_PROPERTY: sorted(
-            f"{key}={who}" for key, whose in written.items() for who in whose
+        NOTE_VALUES_PROPERTY: json.dumps(
+            {key: sorted(whose) for key, whose in written.items()}, sort_keys=True
         )
     }
     versions = {who: theirs for who, theirs in versions.items() if theirs}
@@ -537,16 +534,17 @@ def _written_values(
     return out
 
 
-def _only_named(
-    key: str, values: Mapping[str, Any], seen: Mapping[str, Any], entity_key: str
-) -> bool:
+def _only_named(key: str, item: EntityUpsert, seen: Mapping[str, Any]) -> bool:
     """Whether a note's summary or description is only the name it gave, made
-    up for want of a better one, where its author sees a better one."""
+    up for want of one of its own, where its author sees a better one."""
+    given = item.properties
     return (
         key in ("summary", "description")
-        and values[key] == compact_entity_summary(values.get("name"))
+        and not compact_entity_summary(
+            given.get("summary"), given.get("description"), given.get("title")
+        )
         and seen.get(key)
-        not in (None, entity_key, compact_entity_summary(seen.get("name")))
+        not in (None, item.entity_key, compact_entity_summary(seen.get("name")))
     )
 
 

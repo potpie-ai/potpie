@@ -156,7 +156,7 @@ def _hidden_from_writer(
     its caller may read."""
     allowed = self.allowed_sources(record.pot_id) if self.allowed_sources else None
     plan = (record.source_id, record.source_repository, record.note_author)
-    return plan_hidden(allowed, *plan) and (
+    return plan_hidden(allowed, *plan, complete=record.note_complete) and (
         not any(plan) or plan != _writer_of(self, record.pot_id)
     )
 
