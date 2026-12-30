@@ -1,10 +1,8 @@
 //! Whether telemetry may be sent, and where to.
 //!
-//! Each value comes from the environment variable, or else from the value that
-//! the build baked in. Only the release workflow bakes in sinks, so a build
-//! from source, such as `cargo install`, sends nothing unless the environment
-//! names a sink. The names and their meanings are those of the Python release
-//! 2.1.0.
+//! Each value comes from the first of: the environment variable, the value
+//! that the release build baked in, and the default of a release build. The
+//! names and their meanings are those of the Python release 2.1.0.
 
 use std::path::PathBuf;
 
@@ -13,6 +11,13 @@ use serde_json::Value;
 use crate::runtime::config::config_dir;
 
 const DEFAULT_POSTHOG_HOST: &str = "https://us.i.posthog.com";
+
+/// The public values that the Python wheel 2.1.0 shipped. Only a release
+/// build has them, so `cargo run` and the tests never report to them.
+const RELEASE_ENVIRONMENT: &str = "prod_oss";
+const RELEASE_SENTRY_DSN: &str =
+    "https://73cea52487a5c527f4ef7524117789d7@o4511500934184960.ingest.us.sentry.io/4511555709566976";
+const RELEASE_POSTHOG_API_KEY: &str = "phc_wTWQ3KmVTNQcKVVd5Lph2pcLDQ66vs8vXR2jo7SnEhTR";
 
 /// What the user chose, after the environment had its say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +137,9 @@ impl Settings {
 
 /// The value that a build has when the environment has none.
 fn built_in(name: &str) -> Option<&'static str> {
+    // A release build sends where the Python wheel sent, even when nobody
+    // baked the values in, as in `cargo install`.
+    let release = |value| (!cfg!(debug_assertions)).then_some(value);
     let baked = match name {
         "POTPIE_ENVIRONMENT" => option_env!("POTPIE_ENVIRONMENT"),
         "POTPIE_SENTRY_DSN" => option_env!("POTPIE_SENTRY_DSN"),
@@ -140,7 +148,16 @@ fn built_in(name: &str) -> Option<&'static str> {
         "POTPIE_POSTHOG_HOST" => option_env!("POTPIE_POSTHOG_HOST"),
         _ => None,
     };
-    baked.filter(|value| !value.trim().is_empty())
+    let source = match name {
+        "POTPIE_ENVIRONMENT" => release(RELEASE_ENVIRONMENT),
+        "POTPIE_SENTRY_DSN" => release(RELEASE_SENTRY_DSN),
+        "POTPIE_POSTHOG_API_KEY" => release(RELEASE_POSTHOG_API_KEY),
+        _ => None,
+    };
+    [baked, source]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
 }
 
 /// The first value that is not blank, trimmed.

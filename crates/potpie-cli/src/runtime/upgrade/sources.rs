@@ -333,14 +333,22 @@ pub(super) fn find_reader(named: Option<&Path>, module: &str) -> Result<PathBuf,
             Some(named) => format!("{} cannot import {module}", named.display()),
             None => format!("no installed Python release of Potpie has {module}"),
         };
-        let python = match cfg!(windows) {
-            true => r"old\Scripts\python.exe",
-            false => "old/bin/python",
+        // FalkorDBLite 1.0 cannot load the graphs of 2.0.0 and 2.0.1, and Windows
+        // has no FalkorDBLite, so only elsewhere does the install keep it below 1.0.
+        let (install, python) = match cfg!(windows) {
+            true => (
+                "uv venv old && uv pip install --python old potpie==2.1.0",
+                r"old\Scripts\python.exe",
+            ),
+            false => (
+                "uv venv old && echo 'falkordblite<1' > old/constraints.txt && \
+                 uv pip install --python old -c old/constraints.txt potpie==2.1.0",
+                "old/bin/python",
+            ),
         };
         UpgradeError::new("old_release_needed", message).next(format!(
             "install the release that wrote this home in an environment of its own, such as \
-             'uv venv old && uv pip install --python old potpie==2.1.0', and run \
-             'potpie setup --reader {python}'",
+             '{install}', and run 'potpie setup --reader {python}'",
         ))
     })
 }

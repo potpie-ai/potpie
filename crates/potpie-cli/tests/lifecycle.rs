@@ -66,6 +66,16 @@ fn one_stop_ends_what_many_starts_began() {
     std::thread::sleep(Duration::from_millis(1500));
     let (code, status) = run(folder, "home", &["daemon", "status"]);
     assert_eq!((code, &status["code"]), (2, &json!("daemon_not_running")));
+    // Stopping it again changes nothing, and is no failure.
+    let (code, again) = run(folder, "home", &["daemon", "stop"]);
+    assert_eq!((code, &again["running"]), (0, &json!(false)), "{again}");
+    // Its log says when it was ready and when it stopped.
+    let (_, logs) = run(folder, "home", &["daemon", "logs"]);
+    let logs = logs["lines"].to_string();
+    assert!(
+        logs.contains("is ready") && logs.contains("stopped"),
+        "{logs}"
+    );
 }
 
 #[test]

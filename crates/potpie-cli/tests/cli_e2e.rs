@@ -255,6 +255,29 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{shown}");
     assert_eq!(shown["changes"].as_array().unwrap().len(), 1, "{shown}");
     assert_eq!(shown["next_offset"], 1);
+    // The graph explorer draws the call as an edge between its two services.
+    let (code, shown) = run_cli(home, &["graph", "commit-show", &commit_id]);
+    assert_eq!(code, 0, "{shown}");
+    let context = shown["display_context"].as_array().unwrap();
+    let call = context.iter().find(|one| one["kind"] == "claim").unwrap();
+    assert_eq!(call["predicate"], "DEPENDS_ON", "{shown}");
+    let ends = call["endpoint_record_ids"].as_array().unwrap();
+    let keys: Vec<_> = ends
+        .iter()
+        .map(|end| {
+            let named = context.iter().find(|one| one["record_id"] == *end);
+            named.map(|one| one["logical_key"].clone())
+        })
+        .collect();
+    let services = ["service:checkout-web", "service:payments-api"];
+    assert_eq!(keys, services.map(|key| Some(key.into())), "{shown}");
+    // The explorer reads the list on every entry, also on an entity.
+    let mut entries = context.iter().filter(|one| one["kind"] == "entity");
+    assert!(entries.clone().count() >= 2, "{shown}");
+    assert!(
+        entries.all(|one| one["endpoint_record_ids"] == serde_json::json!([])),
+        "{shown}"
+    );
     let (code, unknown) = run_cli(home, &["graph", "commit-show", "nope"]);
     assert_eq!(code, 1, "{unknown}");
     assert_eq!(unknown["reasons"][0]["code"], "invalid_detail");
@@ -370,8 +393,9 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     let (code, reset) = run_cli(home, &["pot", "reset", pot, "--confirm"]);
     assert_eq!(code, 0, "{reset}");
     assert_eq!(reset["resources_purged"], true);
-    let (code, _) = run_cli(home, &["resource", "get", id]);
-    assert_ne!(code, 2);
+    // The reset took the chunk, so the read finds nothing and says so.
+    let (code, gone) = run_cli(home, &["resource", "get", id]);
+    assert_eq!((code, &gone["status"]), (1, &"error".into()), "{gone}");
     let (code, merged) = run_cli(home, &["graph", "import", snapshot, "--yes"]);
     assert_eq!(code, 0, "{merged}");
     assert_eq!(merged["claims"], exported["claims"]);
