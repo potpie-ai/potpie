@@ -66,14 +66,17 @@ The 2.2.0 release requires signed and notarized macOS programs and signed Window
 
 Extract both programs and the `ui` folder into one directory on `PATH`. Run `potpie --version` and `potpie-daemon --version` to check that the versions match.
 
-### Install with Cargo or pip
+### Install with Cargo
 
-These package commands are pending publication:
+Install both programs from crates.io with Cargo. You need Rust 1.92 or newer and a C compiler:
 
-| Package | Planned command | What you get |
-| --- | --- | --- |
-| `potpie` on crates.io | `cargo install potpie --locked` | The Rust CLI and daemon. The planned 2.2.0 crate omits the explorer pages. For `potpie ui`, use the GitHub archive or `make programs`. |
-| `potpie-sdk` on PyPI | `python -m pip install potpie-sdk` | The [Python client](./reference/python-sdk.md) only. It connects to an installed daemon or a managed host. |
+```bash
+cargo install potpie --locked
+```
+
+Keep `--locked`, so Cargo builds the dependency versions this release was tested with. The crate omits the graph explorer's web pages, so `potpie ui` shows a placeholder page. For the explorer, [build from source](#build-from-source).
+
+The [Python client](./reference/python-sdk.md), `potpie-sdk`, is not on PyPI yet.
 
 ## Embedding model
 
@@ -95,7 +98,7 @@ Setup exits with `3` if a required step fails. A repository, agent, ONNX runtime
 
 ## Upgrade
 
-For a source build, update your checkout and rerun `make programs`. For a native release, rerun the installer. Then restart the daemon and refresh the skills of your coding agent:
+For a source build, update your checkout and rerun `make programs`. For a Cargo installation, rerun `cargo install potpie --locked`. For a native release, rerun the installer. Then restart the daemon and refresh the skills of your coding agent:
 
 ```bash
 potpie daemon restart
@@ -122,7 +125,7 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
    On Unix, back up the targets of symbolic links separately. If `resources` is a symbolic link, setup saves the link without copying the data it points to. A restore still needs that data.
 
-3. [Build from source](#build-from-source) or use the installer once published. Keep agents and scripts stopped until you verify the conversion.
+3. [Install with Cargo](#install-with-cargo) or [build from source](#build-from-source). Keep agents and scripts stopped until you verify the conversion.
 
 4. Return to your project. For the default macOS or Linux installer, put its directory first in this shell. The installer leaves the Python command in place:
 
