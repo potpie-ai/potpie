@@ -995,11 +995,11 @@ mod tests {
             fs::write(dir.join("vectors.sq8"), [180, 102, 0, 0, 0, 0, 0, 0]).unwrap();
             let floats = [-0.6_f32, 0.8, 0., 0., 0., 0., 0., 0.];
             let bytes: Vec<_> = floats.into_iter().flat_map(f32::to_le_bytes).collect();
-            fs::write(dir.join("vectors.f32"), &bytes[..8]).unwrap();
+            fs::write(dir.join("vectors.f32"), &bytes).unwrap();
+            fs::write(dir.join("vectors.meta.json"), b"{").unwrap();
             assert!(upgrade_v4(home.path()).is_err());
-            assert_eq!(fs::read(dir.join("vectors.meta.json")).unwrap(), meta);
-            assert_eq!(fs::read(dir.join("vectors.f32")).unwrap(), &bytes[..8]);
-            fs::write(dir.join("vectors.f32"), bytes).unwrap();
+            assert_eq!(fs::read(dir.join("vectors.f32")).unwrap(), bytes);
+            fs::write(dir.join("vectors.meta.json"), meta).unwrap();
             let files = VectorFiles::new(root, LocalStoreOptions::default());
             assert!(files.embedder(&pot).is_err());
         }

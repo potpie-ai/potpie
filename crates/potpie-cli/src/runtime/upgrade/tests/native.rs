@@ -9,6 +9,23 @@ use super::super::native::{convert, upgrade_with};
 use super::*;
 
 const POT: &str = "pot_70fe76da878e";
+/// A pot that nobody wrote to.
+const EMPTY_POT: &str = "pot_31fc68b050e8";
+
+/// A test home, in memory where Linux has room for all of them. An upgrade syncs
+/// each file that it writes, so these tests would mostly wait for the disk, and
+/// none of them can see whether a sync reached it.
+fn home(release: &str) -> TempDir {
+    let memory = Path::new("/dev/shm");
+    let on_disk = super::home(release);
+    if fs4::available_space(memory).is_ok_and(|free| free >= 1 << 30) {
+        if let Ok(dir) = tempfile::tempdir_in(memory) {
+            sources::copy(on_disk.path(), dir.path()).unwrap();
+            return dir;
+        }
+    }
+    on_disk
+}
 
 fn graph(stores: &Path) -> WholePot {
     let graphs = LmdbStore::open(stores.join("graphs"), LocalStoreOptions::default()).unwrap();
@@ -138,6 +155,252 @@ fn an_upgrade_from_format_4_keeps_everything() {
     assert_eq!(status["counts"]["claims"], 4, "{status}");
 }
 
+/// The rollback journal of a new database, as SQLite leaves it when it stops
+/// before the end of the first write (`hot`), or before the start of it.
+fn journal(is_hot: bool) -> Vec<u8> {
+    let mut journal = vec![0; 512];
+    if is_hot {
+        journal[..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    }
+    journal[22] = 2; // 512 bytes in a sector
+    journal[26] = 0x10; // 4096 bytes in a page
+    journal
+}
+
+/// Changes the stores of a home into what a stop left in [`EMPTY_POT`].
+type Make<'a> = Box<dyn Fn(&Path) + Sync + 'a>;
+
+/// UPG-15: release 2.2.0 makes the files of a new pot one by one, and the tables
+/// of its documents too. It goes on with what a stop left when it opens the pot
+/// the next time, and so does the step.
+///
+/// An upgrade mostly waits for the disk, so each state gets a thread.
+fn takes_every_state(states: &[(String, Make<'_>)]) {
+    let old = &stored_in_format_4(&home("2.2.0").path().join(STORES));
+    let refused: Vec<String> = std::thread::scope(|scope| {
+        let mut runs = Vec::new();
+        for (state, make) in states {
+            runs.push(scope.spawn(move || takes(state, make, true, old)));
+            // Nothing in these says whose they are.
+            if state.starts_with("a graph") || state.starts_with("0 tables") {
+                runs.push(scope.spawn(move || takes(state, make, false, old)));
+            }
+        }
+        let done = runs.into_iter().map(|run| run.join().unwrap());
+        done.filter_map(Result::err).collect()
+    });
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+fn takes(
+    state: &str,
+    make: &Make<'_>,
+    is_listed: bool,
+    old: &(WholePot, Documents),
+) -> Result<(), String> {
+    let dir = home("2.2.0");
+    let stores = dir.path().join(STORES);
+    make(&stores);
+    if !is_listed {
+        let path = dir.path().join("pots.json");
+        let mut pots: Value = read_json(&path).unwrap().unwrap();
+        pots["pots"].as_object_mut().unwrap().remove(EMPTY_POT);
+        fs::write(path, pots.to_string()).unwrap();
+    }
+    let before = files(&stores);
+    if let Err(error) = upgrade(dir.path(), None, &no_env) {
+        assert_eq!(files(&stores), before, "{state}");
+        return Err(format!("{state}, listed {is_listed}: {error}"));
+    }
+    assert_only_new_stores(dir.path());
+    assert_eq!(&stored(&stores), old, "{state}");
+    // The pot is empty, and takes a write.
+    let item = serde_json::json!({ "summary": "Something new" });
+    ask(dir.path(), EMPTY_POT, "inbox_add", item);
+    let pot = PotId(EMPTY_POT.to_owned());
+    let texts = documents(&stores).export(&pot).unwrap();
+    assert_eq!(texts, Documents::new(), "{state}");
+    Ok(())
+}
+
+fn keep(folder: &Path, names: &[&str]) {
+    for name in sources::names(folder).unwrap() {
+        if !names.contains(&&*name) {
+            fs::remove_file(folder.join(name)).unwrap();
+        }
+    }
+}
+
+/// The database of the documents of [`EMPTY_POT`].
+fn database(stores: &Path) -> PathBuf {
+    let folder = stores.join("documents").join(pot_dir_name(EMPTY_POT));
+    folder.join("documents.sqlite")
+}
+
+#[test]
+fn the_step_takes_documents_without_all_of_their_tables() {
+    let source = home("2.2.0");
+    // The statements that made the tables, in their order.
+    let made: Vec<String> = {
+        let file = rusqlite::Connection::open(database(&source.path().join(STORES))).unwrap();
+        let sql = "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
+                   AND name NOT LIKE 'words!_%' ESCAPE '!' AND name <> 'sqlite_sequence'
+                   ORDER BY rowid";
+        let mut query = file.prepare(sql).unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    assert_eq!(made.len(), 10);
+
+    let mut states: Vec<(String, Make<'_>)> = Vec::new();
+    for count in 0..=made.len() {
+        for has_row in [false, true] {
+            if has_row != (count > 0) && count != 1 {
+                continue;
+            }
+            let made = &made[..count];
+            let make = move |stores: &Path| {
+                let file = database(stores);
+                fs::remove_file(&file).unwrap();
+                let file = rusqlite::Connection::open(file).unwrap();
+                file.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+                for sql in made {
+                    file.execute_batch(sql).unwrap();
+                }
+                if has_row {
+                    file.execute("INSERT INTO pot VALUES (1, 0)", []).unwrap();
+                }
+            };
+            states.push((format!("{count} tables, row {has_row}"), Box::new(make)));
+        }
+    }
+    for (is_hot, pages) in [(false, 0), (true, 1)] {
+        let make = move |stores: &Path| {
+            let file = database(stores);
+            let first = fs::read(&file).unwrap()[..pages * 4096].to_vec();
+            fs::write(&file, first).unwrap();
+            fs::write(file.with_extension("sqlite-journal"), journal(is_hot)).unwrap();
+        };
+        states.push((format!("journal, hot {is_hot}"), Box::new(make)));
+    }
+    takes_every_state(&states);
+}
+
+#[test]
+fn the_step_takes_some_of_the_vector_files_of_the_claims() {
+    takes_some_vector_files("graphs");
+}
+
+#[test]
+fn the_step_takes_some_of_the_vector_files_of_the_passages() {
+    takes_some_vector_files("documents/_resource_vectors");
+}
+
+fn takes_some_vector_files(root: &str) {
+    let vectors = &Path::new(root).join(pot_dir_name(EMPTY_POT));
+    let files = ["vectors.sq8", "vectors.f32", "vectors.slots"];
+    let mut states: Vec<(String, Make<'_>)> = Vec::new();
+    // A kill leaves the first ones only. The step takes any of them.
+    for subset in 0..1 << files.len() {
+        let there = (0..files.len()).filter(|at| subset & (1 << at) != 0);
+        let there: Vec<_> = there.map(|at| files[at]).collect();
+        let name = format!("only {there:?} in {root}");
+        let make = move |stores: &Path| {
+            let kept = [&["data.mdb"], &there[..]].concat();
+            keep(&stores.join(vectors), &kept);
+        };
+        states.push((name, Box::new(make)));
+    }
+    for stored in ["", r#"{"embedder_id":"hash:v1:384","dims":384}"#] {
+        let make = move |stores: &Path| {
+            let file = stores.join(vectors).join("vectors.meta.json.tmp");
+            fs::write(file, stored).unwrap();
+        };
+        let name = format!("a name of {} bytes in {root}", stored.len());
+        states.push((name, Box::new(make)));
+    }
+    takes_every_state(&states);
+}
+
+#[test]
+fn the_step_takes_a_graph_without_pages() {
+    let make = |stores: &Path| {
+        let folder = pot_dir_name(EMPTY_POT);
+        let graph = stores.join("graphs").join(&folder);
+        keep(&graph, &["data.mdb"]);
+        fs::write(graph.join("data.mdb"), b"").unwrap();
+        for root in ["documents", "documents/_resource_vectors"] {
+            fs::remove_dir_all(stores.join(root).join(&folder)).unwrap();
+        }
+    };
+    takes_every_state(&[("a graph without pages".to_owned(), Box::new(make))]);
+}
+
+/// UPG-15: a power failure can leave vector files that do not fit together. The
+/// release that wrote them opens them, and reads the vectors that are whole.
+#[test]
+fn the_step_takes_vector_files_that_do_not_fit_together() {
+    type Change = fn(&Path);
+    fn cut(file: &Path, by: usize) {
+        let bytes = fs::read(file).unwrap();
+        fs::write(file, &bytes[..bytes.len() - by]).unwrap();
+    }
+    fn add(file: &Path, more: &[u8]) {
+        let bytes = [fs::read(file).unwrap().as_slice(), more].concat();
+        fs::write(file, bytes).unwrap();
+    }
+    let states: [(&str, Change, bool); 4] = [
+        (
+            "part of a slot",
+            |dir| add(&dir.join("vectors.slots"), &[9]),
+            true,
+        ),
+        (
+            "a slot without its numbers",
+            |dir| {
+                add(&dir.join("vectors.slots"), &9_u32.to_le_bytes());
+            },
+            false,
+        ),
+        (
+            "numbers that end",
+            |dir| cut(&dir.join("vectors.f32"), 6),
+            false,
+        ),
+        (
+            "codes that end",
+            |dir| cut(&dir.join("vectors.sq8"), 1),
+            false,
+        ),
+    ];
+    let vectors = Path::new(STORES).join("documents/_resource_vectors");
+    let vectors = vectors.join(pot_dir_name(POT));
+    let source = home("2.2.0");
+    let old = stored_in_format_4(&source.path().join(STORES));
+    let floats = fs::read(source.path().join(&vectors).join("vectors.f32")).unwrap();
+    let floats = floats.as_chunks::<4>().0.iter();
+    let floats: Vec<_> = floats.map(|one| f32::from_le_bytes(*one)).collect();
+    let mut refused = Vec::new();
+    for (state, change, is_whole) in states {
+        let dir = home("2.2.0");
+        change(&dir.path().join(&vectors));
+        if let Err(error) = upgrade(dir.path(), None, &no_env) {
+            refused.push(format!("{state}: {error}"));
+            continue;
+        }
+        let stores = dir.path().join(STORES);
+        assert_eq!(stored(&stores), old, "{state}");
+        if is_whole {
+            let pot = PotId(POT.to_owned());
+            let ready = Ready(floats.clone());
+            let hits = documents(&stores).search_resources(&pot, "absent", None, Some(&ready), 5);
+            let found = hits.unwrap()[0].similarity.unwrap();
+            assert!((found - 1.0).abs() < 1e-3, "{state}: {found}");
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
 /// UPG-15: a file of somebody else is copied by its bytes, wherever it is and
 /// whether its name comes before those of the pots or after them.
 #[test]
@@ -225,6 +488,125 @@ fn new_stores_that_lost_something_do_not_replace_the_old_ones() {
         assert!(upgrade(home, None, &no_env).unwrap().is_some(), "{at}");
         assert_only_new_stores(home);
     }
+}
+
+/// UPG-15: what the step takes for empty has to be empty in the new stores too.
+#[test]
+fn a_pot_that_was_not_made_to_its_end_gets_nothing_that_it_did_not_have() {
+    type Change = fn(&Path);
+    fn sql(folder: &Path, sql: &str) {
+        let file = folder.join("documents.sqlite");
+        let database = rusqlite::Connection::open(file).unwrap();
+        database.execute_batch(sql).unwrap();
+    }
+    fn without_tables(folder: &Path) {
+        sql(
+            folder,
+            "DROP TABLE windows; DROP TABLE words; DROP VIEW shown",
+        );
+        sql(folder, "DROP TABLE chunks; DROP TABLE texts");
+    }
+    fn without_slots(folder: &Path) {
+        fs::remove_file(folder.join("vectors.slots")).unwrap();
+    }
+    fn with_unnamed(folder: &Path) {
+        let name = r#"{"embedder_id":"hash:v1:384","dims":384}"#;
+        fs::write(folder.join("vectors.meta.json.tmp"), name).unwrap();
+    }
+    fn take_slot(folder: &Path) {
+        fs::write(folder.join("vectors.slots"), 9_u32.to_le_bytes()).unwrap();
+    }
+    fn name_other(folder: &Path) {
+        let name = r#"{"r8":{"embedder_id":"other","dims":384}}"#;
+        fs::write(folder.join("vectors.meta.json"), name).unwrap();
+    }
+    let vectors = "documents/_resource_vectors";
+    let states: [(&str, &str, Change, Change); 8] = [
+        (
+            "a record in a graph without pages",
+            "graphs",
+            |folder| fs::write(folder.join("data.mdb"), b"").unwrap(),
+            |folder| {
+                let other = folder.with_file_name(pot_dir_name(POT));
+                fs::copy(other.join("data.mdb"), folder.join("data.mdb")).unwrap();
+            },
+        ),
+        ("a document", "documents", without_tables, |folder| {
+            sql(folder, "INSERT INTO documents VALUES ('a', 1, 1, 1, NULL)");
+        }),
+        ("a text", "documents", without_tables, |folder| {
+            sql(
+                folder,
+                "INSERT INTO texts VALUES (1, 'a', 'b', 0, 1, x'61', 1, 0, NULL)",
+            );
+        }),
+        ("a slot of a claim", "graphs", without_slots, take_slot),
+        ("a slot of a passage", vectors, without_slots, take_slot),
+        ("a name for claims", "graphs", with_unnamed, name_other),
+        ("a name for passages", vectors, with_unnamed, name_other),
+        ("a name without slots", vectors, without_slots, name_other),
+    ];
+    let mut missed = Vec::new();
+    for (state, root, make, damage) in states {
+        let dir = home("2.2.0");
+        let home = &fs::canonicalize(dir.path()).unwrap();
+        let folder = Path::new(root).join(pot_dir_name(EMPTY_POT));
+        make(&home.join(STORES).join(&folder));
+        let before = files(home);
+        let refused = upgrade_with(home, None, &no_env, |home| {
+            let report = convert(home)?;
+            damage(&home.join(PARTIAL).join(&folder));
+            Ok(report)
+        });
+        let Err(refused) = refused else {
+            missed.push(state);
+            continue;
+        };
+        assert_eq!(refused.code, "upgrade_incomplete", "{state}: {refused}");
+        assert!(refused.message.contains(EMPTY_POT), "{state}: {refused}");
+        assert_eq!(files(home), before, "{state}");
+        // Only the damage stopped it.
+        assert!(upgrade(home, None, &no_env).unwrap().is_some(), "{state}");
+    }
+    assert!(missed.is_empty(), "not seen: {}", missed.join(", "));
+}
+
+/// UPG-15: the slots and the name of the embedder are compared whichever of the
+/// vector files the old folder has.
+#[test]
+fn vectors_without_their_codes_are_compared_too() {
+    let vectors = Path::new("documents/_resource_vectors").join(pot_dir_name(POT));
+    let other = r#"{"r8":{"embedder_id":"other","dims":384}}"#;
+    let mut missed = Vec::new();
+    for (name, damaged) in [
+        ("vectors.slots", &9_u32.to_le_bytes()[..]),
+        ("vectors.meta.json", other.as_bytes()),
+    ] {
+        for gone in [&["vectors.sq8"][..], &["vectors.sq8", "vectors.f32"]] {
+            let dir = home("2.2.0");
+            let home = &fs::canonicalize(dir.path()).unwrap();
+            for file in gone {
+                fs::remove_file(home.join(STORES).join(&vectors).join(file)).unwrap();
+            }
+            let before = files(home);
+            let refused = upgrade_with(home, None, &no_env, |home| {
+                let report = convert(home)?;
+                let file = home.join(PARTIAL).join(&vectors).join(name);
+                assert_ne!(fs::read(&file).unwrap(), damaged);
+                fs::write(file, damaged).unwrap();
+                Ok(report)
+            });
+            let Err(refused) = refused else {
+                missed.push(format!("{name} without {gone:?}"));
+                continue;
+            };
+            assert_eq!(refused.code, "upgrade_incomplete", "{refused}");
+            assert!(refused.message.contains(name), "{refused}");
+            assert_eq!(files(home), before);
+            assert!(upgrade(home, None, &no_env).unwrap().is_some());
+        }
+    }
+    assert!(missed.is_empty(), "not seen: {}", missed.join(", "));
 }
 
 fn assert_only_new_stores(home: &Path) {

@@ -32,6 +32,24 @@ pub fn upgrade_v4(stores: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// How many numbers there are up to the last taken slot, of those that both old
+/// files hold. A stop can leave the files without their slots, and a power
+/// failure a slot without its numbers. The release that wrote them opens such
+/// files, so they are not refused.
+fn numbers(slots: &[u8], dims: usize, floats: u64, codes: u64) -> usize {
+    // Files never shrink on a rebind. Ignore stale data after the last occupied
+    // slot, which may have a different dimension.
+    let held = usize::try_from(codes.min(floats / 4)).unwrap_or(usize::MAX);
+    held.min(occupied(slots).saturating_mul(dims))
+}
+
+/// The end of the last taken slot. A part of a slot is none.
+fn occupied(slots: &[u8]) -> usize {
+    let mut ids = slots.as_chunks::<4>().0.iter();
+    let last = ids.rposition(|id| u32::from_le_bytes(*id) != FREE);
+    last.map_or(0, |at| at + 1)
+}
+
 fn convert(dir: &Path) -> Result<(), StoreError> {
     let old = dir.join("vectors.f32");
     let meta = dir.join("vectors.meta.json");
@@ -41,32 +59,26 @@ fn convert(dir: &Path) -> Result<(), StoreError> {
     if !has_old && !meta.try_exists().map_err(&io)? && !slots.try_exists().map_err(&io)? {
         return Ok(());
     }
-    let stored = match fs::read(meta) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => b"null".to_vec(),
-        Err(e) => return Err(io(e)),
+    let read = |file, missing: &[u8]| match fs::read(file) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(missing.to_vec()),
+        Err(e) => Err(io_error("convert")(e)),
     };
+    let stored = read(meta, b"null")?;
     // A retry can find the new metadata alongside the old floats.
     if serde_json::from_slice::<Layout>(&stored).is_ok() {
         File::open(dir.join("vectors.r8")).map_err(&io)?;
     } else {
         let binding: Option<Binding> = serde_json::from_slice(&stored)
             .map_err(|e| StoreError::Internal(format!("invalid format-4 binding: {e}")))?;
-        let ids = fs::read(slots).map_err(&io)?;
-        let (ids, tail) = ids.as_chunks::<4>();
-        let occupied = ids
-            .iter()
-            .rposition(|id| u32::from_le_bytes(*id) != FREE)
-            .map_or(0, |i| i + 1);
+        let slots = read(slots, b"")?;
+        let size = |name| fs::metadata(dir.join(name)).map_or(0, |file| file.len());
         let dims = binding.as_ref().map_or(0, |b| b.dims);
-        if !tail.is_empty() || (occupied > 0 && dims == 0) {
+        // Nobody can say which embedder made these.
+        if occupied(&slots) > 0 && dims == 0 {
             return Err(StoreError::Internal("invalid format-4 vector slots".into()));
         }
-        // Files never shrink on a rebind. Ignore stale data after the last
-        // occupied slot, which may have a different dimension.
-        let mut left = occupied
-            .checked_mul(dims)
-            .ok_or_else(|| StoreError::Internal("vector size overflow".into()))?;
+        let mut left = numbers(&slots, dims, size("vectors.f32"), size("vectors.sq8"));
         let tmp = dir.join("vectors.r8.tmp");
         let mut out = File::create(&tmp).map_err(&io)?;
         if left > 0 {
@@ -134,17 +146,14 @@ pub fn compare_v4(old: &Path, new: &Path) -> Result<Option<Difference>, StoreErr
     let had_floats = old.join("vectors.f32").exists();
     let dims = bound.flatten().map_or(0, |binding| binding.dims);
     let slots = read(new, "vectors.slots")?;
-    let slots = slots
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|id| u32::from_le_bytes(*id));
-    let slots: Vec<u32> = slots.collect();
-    let occupied = slots
-        .iter()
-        .rposition(|id| *id != FREE)
-        .map_or(0, |at| at + 1);
-    if occupied == 0 {
+    let size = |name| fs::metadata(old.join(name)).map_or(0, |file| file.len());
+    let (name, width) = match had_floats {
+        true => ("vectors.f32", 4),
+        false => ("vectors.r8", 1),
+    };
+    let held = size(name) / width * 4;
+    let mut left = numbers(&slots, dims, held, size("vectors.sq8"));
+    if left == 0 {
         return Ok(None);
     }
     let open = |dir: &Path, name: &str| {
@@ -154,20 +163,20 @@ pub fn compare_v4(old: &Path, new: &Path) -> Result<Option<Difference>, StoreErr
     let Ok(mut r8) = open(new, "vectors.r8") else {
         return differs(&"vectors.r8");
     };
-    let size = if had_floats { 4 * dims } else { dims };
-    let name = if had_floats {
-        "vectors.f32"
-    } else {
-        "vectors.r8"
-    };
     let mut before = open(old, name).map_err(&io)?;
-    let (mut codes, mut lows, mut kept) = (vec![0; dims], vec![0; dims], vec![0; size]);
-    for id in &slots[..occupied] {
+    let mut ids = slots.as_chunks::<4>().0.iter();
+    let (mut codes, mut lows) = (vec![0; dims], vec![0; dims]);
+    let mut kept = vec![0; dims * width as usize];
+    while left > 0 {
+        let id = ids.next().map_or(FREE, |id| u32::from_le_bytes(*id));
+        let size = left.min(dims);
+        left -= size;
+        codes.truncate(size);
+        lows.truncate(size);
+        kept.truncate(size * width as usize);
         before.read_exact(&mut kept).map_err(&io)?;
         sq8.read_exact(&mut codes).map_err(&io)?;
-        if r8.read_exact(&mut lows).is_err() {
-            return differs(id);
-        }
+        let is_there = r8.read_exact(&mut lows).is_ok();
         let is_same = if had_floats {
             let floats = kept
                 .as_chunks::<4>()
@@ -180,8 +189,8 @@ pub fn compare_v4(old: &Path, new: &Path) -> Result<Option<Difference>, StoreErr
             kept == lows
         };
         // Nothing reads a free slot.
-        if *id != FREE && !is_same {
-            return differs(id);
+        if !is_there || (id != FREE && !is_same) {
+            return differs(&id);
         }
     }
     Ok(None)

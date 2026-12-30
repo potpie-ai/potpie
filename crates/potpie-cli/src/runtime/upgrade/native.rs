@@ -2,7 +2,7 @@
 //! (`UPG-15` and `UPG-16`). Both keep their data in `stores`.
 
 use potpie_store::ResourceIndex;
-use potpie_store_local::upgrade::{compare_pot, rewrite_pot, Difference};
+use potpie_store_local::upgrade::{compare_pot, is_blank, rewrite_pot, write_blank, Difference};
 use potpie_store_local::{journal, resources, vector};
 
 use super::*;
@@ -93,7 +93,9 @@ pub fn convert(home: &Path) -> Result<Report, UpgradeError> {
                 for pot in sources::names(&from)? {
                     let (from, to) = (from.join(&pot), to.join(&pot));
                     copy_beside(&from, &to)?;
-                    if from.join("data.mdb").exists() {
+                    if is_blank(&from) {
+                        write_blank(&to)?;
+                    } else if from.join("data.mdb").exists() {
                         // The journal tables are packed on the way. Every commit keeps
                         // its header and its changes.
                         let done = rewrite_pot(&from, &to, &journal::upgrade_v4)?;
@@ -135,8 +137,21 @@ pub fn convert(home: &Path) -> Result<Report, UpgradeError> {
     Ok(report)
 }
 
+/// A write of the embedder's name that did not finish. Format 4 never reads it.
+/// It can be old, and beside the name that is in use.
+const UNNAMED: &str = "vectors.meta.json.tmp";
+
+/// What one comparison of the vectors in a folder reads.
+const VECTORS: [&str; 5] = [
+    "vectors.f32",
+    "vectors.meta.json",
+    "vectors.r8",
+    "vectors.slots",
+    "vectors.sq8",
+];
+
 /// Copies what the rewrite of a pot does not make: everything but the files of
-/// LMDB.
+/// LMDB, and [`UNNAMED`].
 fn copy_beside(from: &Path, to: &Path) -> Result<(), UpgradeError> {
     if !from.is_dir() {
         return sources::copy(from, to);
@@ -145,7 +160,7 @@ fn copy_beside(from: &Path, to: &Path) -> Result<(), UpgradeError> {
     for name in sources::names(from)? {
         let (from, to) = (from.join(&name), to.join(&name));
         match &*name {
-            "data.mdb" | "lock.mdb" => {}
+            "data.mdb" | "lock.mdb" | UNNAMED => {}
             // The conversion of the vectors reads the floats and drops their
             // name, so a second name does for a copy.
             "vectors.f32" if fs::hard_link(&from, &to).is_ok() => {}
@@ -164,28 +179,36 @@ pub fn read_back(home: &Path) -> Result<(), UpgradeError> {
 }
 
 fn compare(home: &Path, from: &Path, to: &Path) -> Result<(), UpgradeError> {
+    let mut has_compared_vectors = false;
     for name in sources::names(from)? {
         let (old, new) = (from.join(&name), to.join(&name));
         let found = match &*name {
-            UNUSED | "lock.mdb" | "documents.sqlite-wal" | "documents.sqlite-shm" => None,
-            // The comparison of the slots reads these too.
-            "vectors.f32" | "vectors.r8" | "vectors.sq8" | "vectors.meta.json" => None,
+            UNUSED | UNNAMED | "lock.mdb" => None,
+            // These belong to the database, and SQLite reads them with it.
+            "documents.sqlite-wal" | "documents.sqlite-shm" | "documents.sqlite-journal" => None,
+            // Any of these can be missing, and counts as an empty one then.
+            name if VECTORS.contains(&name) => {
+                if has_compared_vectors {
+                    continue;
+                }
+                has_compared_vectors = true;
+                vector::compare_v4(from, to)?
+            }
             // To open a database that is not there would make an empty one.
             _ if !new.exists() => Some(Difference {
                 table: "files".to_owned(),
                 key: name,
             }),
+            "data.mdb" if is_blank(from) => in_scratch(home, |scratch| {
+                write_blank(scratch)?;
+                Ok(compare_pot(scratch, to)?)
+            })?,
             "data.mdb" => compare_pot(from, to)?,
-            "documents.sqlite" => {
-                // A look at the old one could move its log into it.
-                let scratch = home.join(PARTIAL).join("scratch");
-                fs::create_dir(&scratch).map_err(|error| io(&scratch, error))?;
-                sources::copy_database(from, &name, &scratch)?;
-                let found = resources::compare_v4(&scratch.join(&name), &new)?;
-                remove(&scratch)?;
-                found
-            }
-            "vectors.slots" => vector::compare_v4(from, to)?,
+            // A look at the old one could move its log into it.
+            "documents.sqlite" => in_scratch(home, |scratch| {
+                sources::copy_database(from, &name, scratch)?;
+                Ok(resources::compare_v4(&scratch.join(&name), &new)?)
+            })?,
             _ if old.is_dir() => {
                 compare(home, &old, &new)?;
                 None
@@ -211,6 +234,18 @@ fn compare(home: &Path, from: &Path, to: &Path) -> Result<(), UpgradeError> {
         }
     }
     Ok(())
+}
+
+/// Runs `compare` with a folder for what it has to open to write.
+fn in_scratch(
+    home: &Path,
+    compare: impl FnOnce(&Path) -> Result<Option<Difference>, UpgradeError>,
+) -> Result<Option<Difference>, UpgradeError> {
+    let scratch = home.join(PARTIAL).join("scratch");
+    fs::create_dir(&scratch).map_err(|error| io(&scratch, error))?;
+    let found = compare(&scratch)?;
+    remove(&scratch)?;
+    Ok(found)
 }
 
 /// Gives the new stores their name and deletes the old ones. `format.json` has

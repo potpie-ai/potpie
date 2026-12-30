@@ -80,6 +80,19 @@ pub fn rewrite_pot(from: &Path, to: &Path, convert: Convert<'_>) -> Result<Rewri
     Ok(done)
 }
 
+/// Whether the pot in `dir` has a file of LMDB without a page. A stop leaves it
+/// between the moment when LMDB makes the file and its first write, and the next
+/// opener goes on as with a new pot.
+pub fn is_blank(dir: &Path) -> bool {
+    fs::metadata(dir.join("data.mdb")).is_ok_and(|file| file.len() == 0)
+}
+
+/// Makes the LMDB file of a pot without a table in `dir`, as that opener does.
+pub fn write_blank(dir: &Path) -> Result<(), StoreError> {
+    let env = open(dir, EnvFlags::empty(), None)?;
+    env.force_sync().map_err(map_heed_err)
+}
+
 fn open(
     dir: &Path,
     flags: EnvFlags,

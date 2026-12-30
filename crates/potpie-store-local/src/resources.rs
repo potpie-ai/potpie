@@ -25,7 +25,7 @@ use potpie_store::{
 };
 use roaring::RoaringBitmap;
 use rusqlite::{
-    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
 };
 
 use crate::upgrade::Difference;
@@ -493,10 +493,8 @@ impl PotSqlite {
         };
         conn.execute_batch(&pragmas).map_err(map_sql_err)?;
         // A pot that has its tables opens with reads only, so it does not wait
-        // for a process that writes. This index is the last thing `SCHEMA` makes.
-        let last = "SELECT 1 FROM sqlite_master WHERE name = 'windows_pending'";
-        let made = conn.query_row(last, [], |_| Ok(())).optional();
-        if made.map_err(map_sql_err)?.is_none() {
+        // for a process that writes.
+        if !has_every_table(&conn)? {
             conn.execute_batch(SCHEMA).map_err(map_sql_err)?;
         }
 
@@ -1469,7 +1467,7 @@ fn upgrade_v4_file(db_path: &Path) -> Result<(), StoreError> {
     if !db_path.exists() {
         return Ok(());
     }
-    let old = open_upgrade_source(db_path)?;
+    let old = open_copy(db_path)?;
     if !needs_v4_upgrade(&old)? {
         return Ok(());
     }
@@ -1526,6 +1524,8 @@ fn upgrade_v4_file(db_path: &Path) -> Result<(), StoreError> {
         let _ = fs::remove_file(&wal_path);
     }
     let _ = fs::remove_file(&shm_path);
+    // SQLite deletes only a journal that it used.
+    let _ = fs::remove_file(sidecar_path(db_path, "-journal"));
 
     fs::rename(&tmp_path, db_path).map_err(|e| {
         StoreError::Internal(format!(
@@ -1549,23 +1549,96 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn open_upgrade_source(db_path: &Path) -> Result<Connection, StoreError> {
-    match Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(conn) => {
-            conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
-            Ok(conn)
-        }
-        // A WAL database without an existing `-shm` file cannot be opened strictly read-only.
-        Err(_) => {
-            let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(|e| {
-                    StoreError::Internal(format!("open {} for upgrade: {e}", db_path.display()))
-                })?;
-            conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
-            Ok(conn)
-        }
+/// Opens a copy of an old file as the release that wrote it does. SQLite takes
+/// back a change that did not finish, and the tables that the file does not have
+/// yet are made.
+fn open_copy(db_path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open(db_path)
+        .map_err(|e| StoreError::Internal(format!("open {}: {e}", db_path.display())))?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
+    if !has_every_table(&conn)? {
+        // A stop can leave a file of format 5 without all of its tables too.
+        let is_new = table_has_column(&conn, "revisions", "raw_len")?;
+        let schema = if is_new { SCHEMA } else { SCHEMA_V4 };
+        conn.execute_batch(schema).map_err(map_sql_err)?;
     }
+    Ok(conn)
 }
+
+/// This index is the last thing that `SCHEMA` and `SCHEMA_V4` make.
+fn has_every_table(conn: &Connection) -> Result<bool, StoreError> {
+    let last = "SELECT 1 FROM sqlite_master WHERE name = 'windows_pending'";
+    let made = conn.query_row(last, [], |_| Ok(())).optional();
+    Ok(made.map_err(map_sql_err)?.is_some())
+}
+
+/// The tables that a format-4 release makes, one by one, when it opens a file.
+/// A stop can leave a file with only the first of them.
+const SCHEMA_V4: &str = "
+    CREATE TABLE IF NOT EXISTS pot (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        -- The graph revision of the last reset.
+        purged INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO pot VALUES (1, 0);
+    CREATE TABLE IF NOT EXISTS documents (
+        slug TEXT PRIMARY KEY,
+        -- NULL after the document was deleted.
+        current INTEGER,
+        highest INTEGER NOT NULL,
+        -- The graph revision at which the document last changed.
+        changed INTEGER NOT NULL,
+        source_ref TEXT
+    );
+    CREATE TABLE IF NOT EXISTS revisions (
+        slug TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        manifest TEXT NOT NULL,
+        PRIMARY KEY (slug, revision)
+    );
+    CREATE TABLE IF NOT EXISTS texts (
+        text_id INTEGER PRIMARY KEY,
+        slug TEXT NOT NULL,
+        section TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        -- The first revision with this text. It holds until the next.
+        since INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        UNIQUE (slug, section, seq, since)
+    );
+    -- The chunks of the current revisions.
+    CREATE TABLE IF NOT EXISTS chunks (
+        chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        slug TEXT NOT NULL,
+        section TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        label TEXT NOT NULL,
+        text_id INTEGER NOT NULL,
+        -- The text without its credentials, if it has any.
+        safe TEXT,
+        UNIQUE (slug, section, seq)
+    );
+    CREATE VIEW IF NOT EXISTS shown AS
+        SELECT chunk_id, title, label, COALESCE(safe, body) AS body
+        FROM chunks JOIN texts USING (text_id);
+    CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
+        title,
+        label,
+        body,
+        content = 'shown',
+        content_rowid = 'chunk_id',
+        tokenize = \"unicode61 tokenchars '_'\"
+    );
+    CREATE TABLE IF NOT EXISTS windows (
+        window_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chunk_id INTEGER NOT NULL REFERENCES chunks ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        embedded INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS windows_by_chunk ON windows (chunk_id);
+    CREATE INDEX IF NOT EXISTS windows_pending ON windows (window_id)
+        WHERE embedded = 0;";
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
     let sql = format!("PRAGMA table_info({table})");
@@ -1574,18 +1647,6 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool
 }
 
 fn needs_v4_upgrade(conn: &Connection) -> Result<bool, StoreError> {
-    let has_texts = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'texts'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(map_sql_err)?
-        .is_some();
-    if !has_texts {
-        return Ok(false);
-    }
     let has_codec = table_has_column(conn, "texts", "codec")?;
     let has_raw_len = table_has_column(conn, "revisions", "raw_len")?;
     if has_codec && has_raw_len {
@@ -1849,13 +1910,11 @@ fn convert_v4_to_tmp(old: &Connection, tmp_path: &Path) -> Result<(), StoreError
 
 /// Compares the documents that [`upgrade_v4`] wrote with the old ones, row by
 /// row and as a read gives them (`UPG-15`). `old` can have its last writes in a
-/// WAL, so it has to be a copy that may change.
+/// WAL, or lack tables, so it has to be a copy that may change.
 pub fn compare_v4(old: &Path, new: &Path) -> Result<Option<Difference>, StoreError> {
-    let open = |path: &Path| {
-        Connection::open(path)
-            .map_err(|e| StoreError::Internal(format!("open {}: {e}", path.display())))
-    };
-    let (old, new) = (open(old)?, open(new)?);
+    let old = open_copy(old)?;
+    let new = Connection::open(new)
+        .map_err(|e| StoreError::Internal(format!("open {}: {e}", new.display())))?;
     let plain = [
         ("pot", "SELECT id, purged FROM pot"),
         (
@@ -2318,43 +2377,6 @@ mod tests {
         assert!(snip4.starts_with("word0 "), "got: {snip4}");
         assert!(snip4.ends_with("word23..."), "got: {snip4}");
     }
-
-    const SCHEMA_V4: &str = "
-        CREATE TABLE pot (id INTEGER PRIMARY KEY CHECK (id = 1), purged INTEGER NOT NULL);
-        INSERT INTO pot VALUES (1, 0);
-        CREATE TABLE documents (
-            slug TEXT PRIMARY KEY, current INTEGER, highest INTEGER NOT NULL,
-            changed INTEGER NOT NULL, source_ref TEXT
-        );
-        CREATE TABLE revisions (
-            slug TEXT NOT NULL, revision INTEGER NOT NULL, manifest TEXT NOT NULL,
-            PRIMARY KEY (slug, revision)
-        );
-        CREATE TABLE texts (
-            text_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, section TEXT NOT NULL,
-            seq INTEGER NOT NULL, since INTEGER NOT NULL, body TEXT NOT NULL,
-            UNIQUE (slug, section, seq, since)
-        );
-        CREATE TABLE chunks (
-            chunk_id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL,
-            section TEXT NOT NULL, seq INTEGER NOT NULL, title TEXT NOT NULL,
-            label TEXT NOT NULL, text_id INTEGER NOT NULL, safe TEXT,
-            UNIQUE (slug, section, seq)
-        );
-        CREATE VIEW shown AS
-            SELECT chunk_id, title, label, COALESCE(safe, body) AS body
-            FROM chunks JOIN texts USING (text_id);
-        CREATE VIRTUAL TABLE words USING fts5(
-            title, label, body, content = 'shown', content_rowid = 'chunk_id',
-            tokenize = \"unicode61 tokenchars '_'\"
-        );
-        CREATE TABLE windows (
-            window_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chunk_id INTEGER NOT NULL REFERENCES chunks ON DELETE CASCADE,
-            ordinal INTEGER NOT NULL, embedded INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX windows_by_chunk ON windows (chunk_id);
-        CREATE INDEX windows_pending ON windows (window_id) WHERE embedded = 0;";
 
     /// Damages one thing at a time in a copy of `new`.
     fn finds_every_damage(old: &Path, new: &Path) {
