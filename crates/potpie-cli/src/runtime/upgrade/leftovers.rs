@@ -237,7 +237,11 @@ fn documents(home: &Path, folder: &str, read: &PotDocuments) -> Result<Vec<Strin
         let mut roots = vec![current.clone()];
         let versions = current.join(".versions");
         for older in sources::names(&versions)? {
-            roots.push(versions.join(older));
+            let path = versions.join(older);
+            match path.is_dir() {
+                true => roots.push(path),
+                false => list(&path, &mut there)?,
+            }
         }
         for root in roots {
             let revision = sources::revision(&root)?;

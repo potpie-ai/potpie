@@ -44,6 +44,8 @@ fn a_backup_goes_when_the_new_stores_have_everything() {
     let locks = format!("resources/.locks/{}", pot_dir_name(POT_3));
     write(home, &format!("{locks}/pot.lock"));
     write(home, &format!("{locks}/runbook.lock"));
+    let own = format!("resources/{}", pot_dir_name(POT_3));
+    write(home, &format!("{own}/runbook/.versions/.DS_Store"));
     fs::write(home.join("ladybug.db.wal"), b"").unwrap();
     let report = upgrade(home, None, &no_env).unwrap().unwrap();
     assert_eq!((report.claims, report.documents), (9, 1));
@@ -191,13 +193,15 @@ fn a_backup_stays_while_something_is_only_there() {
     let old_graph = "context_graph/falkordb.db.before";
     // Only the folder of a document has revisions in `.versions`.
     let in_section = format!("{resources}/runbook/scale/.versions/notes.txt");
+    // A revision is a folder there.
+    let no_revision = format!("{resources}/runbook/.versions/notes.txt");
     // An import leaves folders with such names, and no file.
     let not_left = format!("{resources}/.runbook.trash.txt");
     let own_locks = format!("resources/.locks/{}", pot_dir_name(POT_3));
     let among_locks = format!("{own_locks}/notes.txt");
     let below_locks = format!("{own_locks}/.versions/notes.txt");
     type Change<'a> = &'a dyn Fn(&Path);
-    let cases: [(&str, Change<'_>); 18] = [
+    let cases: [(&str, Change<'_>); 19] = [
         // A log without its database, which can be all that is left of it.
         ("ladybug.db.wal", &|home| write(home, "ladybug.db.wal")),
         ("graph_plans.sqlite-wal", &|home| {
@@ -219,6 +223,7 @@ fn a_backup_stays_while_something_is_only_there() {
         ("index/custom.db", &|home| write(home, "index/custom.db")),
         ("0009.txt", &|home| write(home, &stray)),
         (&in_section, &|home| write(home, &in_section)),
+        (&no_revision, &|home| write(home, &no_revision)),
         (&not_left, &|home| write(home, &not_left)),
         (&loose, &|home| write(home, &loose)),
         ("resources/loose.txt", &|home| {

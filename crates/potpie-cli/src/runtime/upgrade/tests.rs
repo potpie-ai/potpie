@@ -712,22 +712,25 @@ fn a_graph_that_nobody_can_read_stops_the_upgrade() {
     assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
 }
 
-/// A document without its manifest stops the upgrade, and is not left out.
+/// A document or an older revision without its manifest stops the upgrade, and
+/// is not left out.
 #[test]
 fn a_damaged_document_stops_the_upgrade() {
-    let dir = home("2.1.0");
-    let runbook = dir
-        .path()
-        .join("resources")
-        .join(pot_dir_name(POT_3))
-        .join("runbook");
-    fs::remove_file(runbook.join("meta.json")).unwrap();
-    let before = files(dir.path());
-    let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
-    assert_eq!(refused.code, "old_document_unreadable");
-    assert!(refused.message.contains("runbook"), "{}", refused.message);
-    assert_eq!(files(dir.path()), before);
-    assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
+    for damaged in ["runbook", "runbook/.versions/1"] {
+        let dir = home("2.1.0");
+        let resources = dir.path().join("resources").join(pot_dir_name(POT_3));
+        let folder = resources.join(damaged);
+        fs::create_dir_all(&folder).unwrap();
+        let _ = fs::remove_file(folder.join("meta.json"));
+        fs::write(folder.join("extra.bin"), b"something").unwrap();
+        let before = files(dir.path());
+        let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+        assert_eq!(refused.code, "old_document_unreadable");
+        let missing = format!("{damaged}/meta.json is missing");
+        assert!(refused.message.ends_with(&missing), "{refused}");
+        assert_eq!(files(dir.path()), before);
+        assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
+    }
 }
 
 /// An import that stopped leaves `.<slug>.staging.<id>` or `.<slug>.trash.<id>`.

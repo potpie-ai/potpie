@@ -548,9 +548,14 @@ pub fn documents(home: &Path, folder: &str) -> Result<PotDocuments, UpgradeError
     let mut documents = Documents::new();
     for (slug, current) in live_documents(&folder)? {
         let mut revisions = BTreeMap::new();
-        for older in names(&current.join(".versions"))? {
-            let one = revision(&current.join(".versions").join(older))?;
-            revisions.insert(one.manifest.revision, one);
+        let versions = current.join(".versions");
+        for older in names(&versions)? {
+            let path = versions.join(older);
+            // A file there is no revision, and no release read one (`UPG-17`).
+            if path.is_dir() {
+                let one = revision(&path)?;
+                revisions.insert(one.manifest.revision, one);
+            }
         }
         let last = revision(&current)?;
         revisions.insert(last.manifest.revision, last);
