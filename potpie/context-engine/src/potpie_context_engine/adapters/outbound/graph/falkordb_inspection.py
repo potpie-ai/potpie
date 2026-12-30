@@ -215,7 +215,7 @@ def _incident_cypher(
 
     A paged read returns each claim's properties a page at a time (``$skip``,
     ``$limit``) in a stable order, with source visibility in its ``WHERE``.
-    Otherwise it returns endpoints, predicate and validity times, up to
+    Otherwise it returns endpoints, predicate, id and validity times, up to
     ``$limit``.
     """
     anchor, other = ("a", "b") if axis == "out" else ("b", "a")
@@ -230,7 +230,8 @@ def _incident_cypher(
     if not paged:
         return (
             match + "\nRETURN a.entity_key AS source, b.entity_key AS target,"
-            " r.name AS predicate, r{.valid_from, .valid_at, .valid_until,"
+            " r.name AS predicate, id(r) AS id,"
+            " r{.valid_from, .valid_at, .valid_until,"
             " .invalid_at} AS props LIMIT $limit"
         )
     return (
@@ -240,6 +241,17 @@ def _incident_cypher(
         " coalesce(r.record_id, r.uuid) SKIP $skip LIMIT $limit"
         "\nRETURN a.entity_key AS source, b.entity_key AS target,"
         f" r.name AS predicate, {_EDGE_PROPS}{_ends_shown(visible)}"
+    )
+
+
+def _claims_cypher(per_pot: bool) -> str:
+    """The claims ``$ids`` among those leaving ``$keys``, with their properties."""
+    scope = "" if per_pot else "a.group_id = $gid AND "
+    return (
+        "MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) "
+        f"WHERE {scope}a.entity_key IN $keys AND id(r) IN $ids AND {_LIVE}"
+        " AND r.invalid_at IS NULL"
+        f"\nRETURN id(r) AS id, {_EDGE_PROPS}"
     )
 
 
@@ -804,7 +816,7 @@ class FalkorDBInspection:
         # Breadth-first from both ends over live, current, visible claims; the
         # smaller frontier grows first. ``parents`` maps each reached entity to
         # the claim that reached it, oriented as stored.
-        parents: dict[str, dict[str, tuple[str, str, str] | None]] = {
+        parents: dict[str, dict[str, tuple[str, str, str, int] | None]] = {
             "from": {from_key: None},
             "to": {to_key: None},
         }
@@ -866,7 +878,7 @@ class FalkorDBInspection:
                     near, far = (src, tgt) if axis == "out" else (tgt, src)
                     if far in parents[side]:
                         continue
-                    parents[side][far] = (src, pred, tgt)
+                    parents[side][far] = (src, pred, tgt, rec["id"])
                     depths[side][far] = depths[side][near] + 1
                     reached.add(far)
             met = reached & parents[other].keys()
@@ -886,8 +898,8 @@ class FalkorDBInspection:
                 truncated=truncated or not limit_known,
             )
 
-        def steps(side: str) -> list[tuple[str, str, str]]:
-            out: list[tuple[str, str, str]] = []
+        def steps(side: str) -> list[tuple[str, str, str, int]]:
+            out: list[tuple[str, str, str, int]] = []
             key = meeting
             while (step := parents[side][key]) is not None:
                 out.append(step)
@@ -896,14 +908,38 @@ class FalkorDBInspection:
 
         path = [*reversed(steps("from")), *steps("to")]
         keys = [from_key]
-        for src, _, tgt in path:
+        for src, _, tgt, _ in path:
             keys.append(tgt if src == keys[-1] else src)
+        # A hop reads no properties; the few claims of the path get theirs here,
+        # at most as many a read as the server returns.
+        ids = [id_ for *_, id_ in path]
+        chunk = server_limit or len(ids)
+        props = {
+            rec["id"]: _clean_props(rec["props"], claim=True)
+            for start in range(0, len(ids), chunk)
+            for rec in self._query(
+                _claims_cypher(self._per_pot),
+                {"gid": pot_id, "keys": keys, "ids": ids[start : start + chunk]},
+                allowed,
+                "r",
+                "a",
+                "b",
+            )
+        }
+        if any(id_ not in props for id_ in ids):
+            # A write ended a step meanwhile, so this is no longer a path.
+            return replace(empty, truncated=True)
         edges = tuple(
-            GraphEdge(predicate=pred, from_key=src, to_key=tgt)
-            for src, pred, tgt in path
+            GraphEdge(predicate=pred, from_key=src, to_key=tgt, properties=props[id_])
+            for src, pred, tgt, id_ in path
         )
         # The graph returns the entities in its own order; a path has one.
-        found = {node.key: node for node in self._hydrate_nodes(pot_id, keys, allowed)}
+        found = {
+            node.key: node
+            for node in self._hydrate_nodes(
+                pot_id, keys, allowed, server_limit=server_limit
+            )
+        }
         nodes = tuple(found[key] for key in keys if key in found)
         # Without the limit a hop the server cut short can hide a shorter path.
         return GraphSlice(

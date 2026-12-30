@@ -522,10 +522,6 @@ class _Inspection:
         # not-yet-valid claims are history or plans. Read in a stable order so
         # a capped walk keeps the same edges every time, as on FalkorDB.
         # A claim touching a retired entity is hidden with it.
-        def retired(key: str) -> bool:
-            props = self.store.entity_property_index.get((pot_id, key), {})
-            return bool(props.get("retired", False))
-
         rows = sorted(
             (
                 row
@@ -535,8 +531,7 @@ class _Inspection:
                 and row.invalid_at is None
                 and claim_is_applicable(row)
                 and (not predicate_set or row.predicate.upper() in predicate_set)
-                and not retired(row.subject_key)
-                and not retired(row.object_key)
+                and not self._touches_retired(row)
             ),
             key=lambda row: (
                 row.subject_key,
@@ -616,6 +611,7 @@ class _Inspection:
                 or row.invalid_at is not None
                 or row.pot_id != pot_id
                 or not claim_is_applicable(row)
+                or self._touches_retired(row)
             ):
                 continue
             adjacency.setdefault(row.subject_key, []).append(row)
@@ -656,6 +652,13 @@ class _Inspection:
             pot_id=pot_id,
             nodes=tuple(self._node(pot_id, k) for k in node_keys),
             edges=tuple(_edge(r) for r in rows),
+        )
+
+    def _touches_retired(self, row: ClaimRow) -> bool:
+        entities = self.store.entity_property_index
+        return any(
+            entities.get((row.pot_id, key), {}).get("retired", False)
+            for key in (row.subject_key, row.object_key)
         )
 
     def _node(self, pot_id: str, key: str) -> GraphNode:
@@ -951,6 +954,7 @@ def _edge(row: ClaimRow) -> GraphEdge:
         "source_refs": list(row.source_refs),
         "valid_at": _dt_iso(row.valid_at),
         "valid_until": _dt_iso(row.valid_until),
+        "invalid_at": _dt_iso(row.invalid_at),
         "observed_at": _dt_iso(row.observed_at),
         "mutation_id": row.mutation_id,
     }

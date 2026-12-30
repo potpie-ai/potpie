@@ -4,13 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The local LMDB and SQLite store of the Potpie context graph"
 
 [dependencies]
 heed = "0.22"
 memmap2 = "0.9"
-potpie-core = { path = "../potpie-core" }
-potpie-store = { path = "../potpie-store" }
+potpie-core.workspace = true
+potpie-store.workspace = true
 roaring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -19,7 +21,7 @@ sha2.workspace = true
 zstd = "0.13"
 
 [dev-dependencies]
-potpie-store = { path = "../potpie-store", features = ["test-support"] }
+potpie-store = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 tempfile = "3"
 
