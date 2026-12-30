@@ -197,7 +197,7 @@ fn a_backup_stays_while_something_is_only_there() {
     let among_locks = format!("{own_locks}/notes.txt");
     let below_locks = format!("{own_locks}/.versions/notes.txt");
     type Change<'a> = &'a dyn Fn(&Path);
-    let cases: [(&str, Change<'_>); 17] = [
+    let cases: [(&str, Change<'_>); 18] = [
         // A log without its database, which can be all that is left of it.
         ("ladybug.db.wal", &|home| write(home, "ladybug.db.wal")),
         ("graph_plans.sqlite-wal", &|home| {
@@ -208,6 +208,10 @@ fn a_backup_stays_while_something_is_only_there() {
         (&below_locks, &|home| write(home, &below_locks)),
         ("resources/.locks/notes.txt", &|home| {
             write(home, "resources/.locks/notes.txt")
+        }),
+        // A folder is no lock, whatever its name is.
+        ("resources/.locks/old.lock/notes.txt", &|home| {
+            write(home, "resources/.locks/old.lock/notes.txt")
         }),
         ("context_graph/custom.db", &|home| {
             write(home, "context_graph/custom.db")
@@ -246,6 +250,11 @@ fn a_backup_stays_while_something_is_only_there() {
         let home = dir.path();
         change(home);
         let before = files(home);
+        // The comparison after the restore has to see it.
+        assert!(
+            before.keys().any(|name| name.contains(expected)),
+            "{expected}"
+        );
         let report = upgrade(home, None, &no_env).unwrap().unwrap();
         let only = &report.only_in_backup;
         assert_eq!(only.len(), 1, "{expected}: {only:?}");
@@ -319,7 +328,7 @@ fn the_new_stores_give_back_what_the_deleted_backup_had() {
 #[test]
 fn a_late_write_that_the_new_stores_cannot_have_keeps_the_backup() {
     type Write<'a> = &'a dyn Fn(&Path);
-    let cases: [(&str, Write<'_>); 2] = [
+    let cases: [(&str, Write<'_>); 3] = [
         ("rollback_previews.sqlite", &|home| {
             let previews = rusqlite::Connection::open(home.join("rollback_previews.sqlite"));
             let add = "INSERT INTO one VALUES (1)";
@@ -327,6 +336,9 @@ fn a_late_write_that_the_new_stores_cannot_have_keeps_the_backup() {
         }),
         ("context_graph/ladybug.db", &|home| {
             write(home, "context_graph/ladybug.db")
+        }),
+        ("resources/.locks/notes.txt", &|home| {
+            write(home, "resources/.locks/notes.txt")
         }),
     ];
     for (name, late) in cases {
@@ -338,6 +350,8 @@ fn a_late_write_that_the_new_stores_cannot_have_keeps_the_backup() {
         attempt.check().unwrap();
         assert_eq!(attempt.switched.only, Some(Vec::new()));
         late(home);
+        // An old daemon makes locks on a read too. They are no late write.
+        write(home, "resources/.locks/another-pot/pot.lock");
         let before = fs::read(home.join(name)).unwrap();
         let report = attempt.switch(None, &no_env).unwrap();
         assert_eq!(report.late_writes, [name]);

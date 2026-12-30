@@ -273,9 +273,11 @@ pub fn hash(
         for one in fs::read_dir(path).map_err(|error| io(path, error))? {
             let one = one.map_err(|error| io(path, error))?;
             let inner = one.file_name().to_string_lossy().into_owned();
+            let path = one.path();
             // Lock files say nothing, and an old release makes them on a read.
-            if inner != ".locks" && !inner.ends_with(".lock") && !inner.ends_with(".sock") {
-                hash(&one.path(), &format!("{name}/{inner}"), hashes)?;
+            let is_lock = inner.ends_with(".lock") || inner.ends_with(".sock");
+            if !is_lock || path.is_dir() {
+                hash(&path, &format!("{name}/{inner}"), hashes)?;
             }
         }
     } else if path.is_file() {
