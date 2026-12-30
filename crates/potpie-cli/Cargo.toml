@@ -1,10 +1,13 @@
 [package]
-name = "potpie-cli"
+# `cargo install potpie` installs both programs.
+name = "potpie"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The Potpie CLI and local daemon for a context graph of your engineering work"
 
 [lib]
 name = "potpie_cli"
@@ -19,7 +22,9 @@ name = "potpie-daemon"
 path = "src/bin/potpie-daemon.rs"
 
 [features]
-default = []
+# The default embedder of `potpie setup` needs it. It loads ONNX Runtime when it
+# runs, so a build needs nothing more.
+default = ["onnx-runtime"]
 onnx-runtime = ["potpie-engine/onnx-runtime"]
 
 [dependencies]
@@ -33,11 +38,11 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 indexmap.workspace = true
-potpie-core = { path = "../potpie-core" }
-potpie-engine = { path = "../potpie-engine" }
-potpie-parsing = { path = "../potpie-parsing" }
-potpie-store = { path = "../potpie-store" }
-potpie-store-local = { path = "../potpie-store-local" }
+potpie-core.workspace = true
+potpie-engine.workspace = true
+potpie-parsing.workspace = true
+potpie-store.workspace = true
+potpie-store-local.workspace = true
 reqwest.workspace = true
 rpassword = "7"
 rusqlite.workspace = true
@@ -64,7 +69,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-potpie-store = { path = "../potpie-store", features = ["test-support"] }
+potpie-store = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

@@ -58,12 +58,12 @@ Build both programs, and run the CLI from the checkout:
 
 ```bash
 uvx pre-commit install
-cargo build -p potpie-cli
+cargo build -p potpie
 target/debug/potpie --help
 ```
 
-The CLI starts the `potpie-daemon` that is in its own folder. `potpie-cli` builds both. To
-work with the graph explorer and the embedding model too, build a release:
+The CLI starts the `potpie-daemon` that is in its own folder. `cargo build -p potpie` builds
+both. To work with the graph explorer and the embedding model too, build a release:
 
 ```bash
 make programs

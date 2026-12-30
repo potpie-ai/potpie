@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The engine that reads and writes the Potpie context graph"
 
 [features]
 default = []
@@ -15,8 +17,8 @@ onnx-runtime = ["dep:ort", "dep:tokenizers"]
 [dependencies]
 indexmap.workspace = true
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"], optional = true }
-potpie-core = { path = "../potpie-core" }
-potpie-store = { path = "../potpie-store" }
+potpie-core.workspace = true
+potpie-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
@@ -27,8 +29,8 @@ tokenizers = { version = "1.0.0", default-features = false, features = ["wordpie
 uuid.workspace = true
 
 [dev-dependencies]
-potpie-store-local = { path = "../potpie-store-local" }
-potpie-store = { path = "../potpie-store", features = ["test-support"] }
+potpie-store-local.workspace = true
+potpie-store = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

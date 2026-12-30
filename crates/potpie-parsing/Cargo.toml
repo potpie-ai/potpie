@@ -1,10 +1,12 @@
 [package]
 name = "potpie-parsing"
-version = "0.1.1"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Parses code and documents for the Potpie context graph"
 
 # The Python package in `potpie/parsing` builds this crate too, so the library
 # has the name of the module.

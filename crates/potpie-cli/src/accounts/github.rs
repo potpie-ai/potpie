@@ -77,10 +77,11 @@ pub async fn verify(context: &Context) -> Result<String, ClientError> {
 
 async fn login(context: &Context) -> Result<Value, ClientError> {
     let failed = |reason: String| denied("github_login_failed", reason);
-    let client = setting(
-        "POTPIE_GITHUB_CLIENT_ID",
-        option_env!("POTPIE_GITHUB_CLIENT_ID"),
-    );
+    // The public ID of Potpie's OAuth app, also for builds outside the release.
+    let built_in = option_env!("POTPIE_GITHUB_CLIENT_ID")
+        .filter(|id| !id.is_empty())
+        .unwrap_or("Ov23liXci90M8lnH3FMg");
+    let client = setting("POTPIE_GITHUB_CLIENT_ID", Some(built_in));
     let client = client.ok_or_else(|| {
         failed("this build has no GitHub client ID".to_owned())
             .next("set POTPIE_GITHUB_CLIENT_ID to the ID of a GitHub OAuth app")
