@@ -83,3 +83,55 @@ def test_the_index_reports_its_embedders_calibration(
 
 def test_a_lexical_index_is_never_calibrated(tmp_path) -> None:
     assert SqliteFtsResourceIndex(home=tmp_path).similarity_calibrated() is False
+
+
+def test_hashing_embedder_embeds_non_latin_text() -> None:
+    from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
+        HashingEmbedder,
+    )
+
+    embedder = HashingEmbedder()
+    for text in ("データベース接続のタイムアウト", "Тайм-аут подключения к базе"):
+        assert any(embedder.embed(text))
+    assert embedder.embed("snake_case Value") == embedder.embed("snake case value")
+    # Devanagari vowel signs are combining marks; dropping them made हि and हा
+    # the same word.
+    assert embedder.embed("हि") != embedder.embed("हा")
+
+
+def test_word_overlap_score_ignores_punctuation() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        embedding_score,
+    )
+
+    assert embedding_score("login", "login,") == embedding_score("login", "login")
+    # C++ and C# are names of their own, not the word "c".
+    assert embedding_score("use C for drivers", "C++") == 0.0
+    assert embedding_score("use C# for tools", "c#") > 0.0
+    assert embedding_score("Привет, C++ мир", "c++") > 0.0
+
+
+def test_a_symbol_only_query_matches_facts_that_contain_the_symbol() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        embedding_score,
+    )
+
+    assert embedding_score("dereference with -> here", "->") > 0.0
+    assert embedding_score("no arrows here", "->") == 0.0
+
+
+def test_nan_vector_distance_is_not_a_perfect_match() -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_reader import (
+        _distance_to_similarity,
+    )
+
+    assert _distance_to_similarity(float("nan")) == 0.0
+    assert _distance_to_similarity(0.25) == 0.75
+
+
+def test_a_lone_variation_selector_is_not_a_word() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        embedding_score,
+    )
+
+    assert embedding_score("\u26a0\ufe0f", "\u2764\ufe0f") == 0.0

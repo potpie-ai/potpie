@@ -26,6 +26,7 @@ from potpie_context_engine.core.repository_identity import (
 from potpie_context_engine.application.readers._common import (
     claim_ended_at,
     EXCLUDE_KNOWLEDGE_SUBGRAPH,
+    ScopeValue,
     ReadRequest,
     ReadResponse,
     claim_corroboration,
@@ -39,6 +40,7 @@ from potpie_context_engine.application.readers._common import (
     row_in_anchor_set,
     row_matches_query,
     scope_ref_matches,
+    scope_values,
 )
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
@@ -137,7 +139,7 @@ class TimelineReader:
         self,
         *,
         req: ReadRequest,
-        scope_filters: Mapping[str, str],
+        scope_filters: Mapping[str, ScopeValue],
         window_after: datetime | None,
         window_before: datetime | None,
     ) -> list[ClaimRow]:
@@ -271,7 +273,7 @@ def _resolve_window(req: ReadRequest) -> tuple[datetime | None, datetime | None]
     return None, None
 
 
-def _timeline_scope_filters(scope: Mapping[str, Any]) -> dict[str, str]:
+def _timeline_scope_filters(scope: Mapping[str, Any]) -> dict[str, ScopeValue]:
     normalized = graph_read_scope(scope)
     return {
         key: value
@@ -357,21 +359,19 @@ def _expand_activity_group_edges(
     return dedupe_claim_rows((*as_subject, *as_object))
 
 
-def _timeline_anchor_keys(scope: Mapping[str, str]) -> list[str]:
+def _timeline_anchor_keys(scope: Mapping[str, ScopeValue]) -> list[str]:
     keys: list[str] = []
-    repo = scope.get("repo")
-    if repo:
+    for repo in scope_values(scope.get("repo")):
         keys.append(repo if repo.startswith("repo:") else f"repo:{repo}")
         if full_name := github_scope_name(repo):
             keys.append(github_repository_entity(full_name))
-    service = scope.get("service")
-    if service:
+    for service in scope_values(scope.get("service")):
         keys.append(service if service.startswith("service:") else f"service:{service}")
     return keys
 
 
 def _filter_activity_groups(
-    rows: Iterable[ClaimRow], *, scope_filters: Mapping[str, str]
+    rows: Iterable[ClaimRow], *, scope_filters: Mapping[str, ScopeValue]
 ) -> list[ClaimRow]:
     grouped: dict[str, list[ClaimRow]] = {}
     order: list[str] = []
@@ -415,7 +415,7 @@ def _group_activity_rows(
 
 
 def _activity_group_matches_scope(
-    rows: Iterable[ClaimRow], *, scope_filters: Mapping[str, str]
+    rows: Iterable[ClaimRow], *, scope_filters: Mapping[str, ScopeValue]
 ) -> bool:
     scoped_edges = [
         row for row in rows if row.predicate.upper() in _TIMELINE_PREDICATES
@@ -426,7 +426,7 @@ def _activity_group_matches_scope(
     return True
 
 
-def _scope_filter_keys(scope_filters: Mapping[str, str]) -> tuple[str, ...]:
+def _scope_filter_keys(scope_filters: Mapping[str, ScopeValue]) -> tuple[str, ...]:
     keys: list[str] = []
     for key in ("repo", "service"):
         if key in scope_filters:
