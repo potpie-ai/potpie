@@ -71,6 +71,10 @@ NOTE_VALUES_PROPERTY = "prov_note_values"
 #: of the entity's.
 NOTE_VERSIONS_PROPERTY = "prov_note_versions"
 
+#: The authors of an entity's notes any of whose runs missed a source: a read
+#: that feeds new work leaves out what their notes wrote, and no one else's.
+NOTE_PARTIAL_PROPERTY = "prov_note_partial"
+
 #: Recorded for a write tied to no source whose author the host does not
 #: name. It hides nothing: what records only it is shown.
 #: Upper case, so no normalized repository can equal it.
@@ -84,10 +88,13 @@ RECORDED_PROPERTIES = (
     PARTIAL_PROPERTY,
     NOTE_VALUES_PROPERTY,
     NOTE_VERSIONS_PROPERTY,
+    NOTE_PARTIAL_PROPERTY,
 )
 
 #: What an element records about its notes that no filtered read shows.
-_UNSHOWN = frozenset({NOTE_VALUES_PROPERTY, NOTE_VERSIONS_PROPERTY})
+_UNSHOWN = frozenset(
+    {NOTE_VALUES_PROPERTY, NOTE_VERSIONS_PROPERTY, NOTE_PARTIAL_PROPERTY}
+)
 
 #: What an entity keeps that nobody wrote about it.
 _ENTITY_IDENTITY = frozenset(
@@ -268,10 +275,13 @@ def own_values(
     """
     if allowed is None or allowed.viewer is None or not properties:
         return properties
-    reads_notes = not (
-        allowed.complete_notes_only and properties.get(PARTIAL_PROPERTY) is True
-    )
     written = _note_values(properties)
+    partial = (
+        properties.get(PARTIAL_PROPERTY) is True
+        if written is None
+        else allowed.viewer in _stored_list(properties, NOTE_PARTIAL_PROPERTY)
+    )
+    reads_notes = not (allowed.complete_notes_only and partial)
     if written is None:
         theirs = NO_REPOSITORY not in repositories_of(properties) and set(
             authors_of(properties)
@@ -424,6 +434,7 @@ def record_sources(
             item,
             stored,
             author=(note.actor if note else "") if from_note else None,
+            complete=note is None or note.complete,
             own_notes=own_notes,
         )
         item.properties.update(_extended(stored, name, ident, note))
@@ -461,6 +472,7 @@ def _written_values(
     stored: Mapping[str, Any] | None,
     *,
     author: str | None,
+    complete: bool,
     own_notes: bool,
 ) -> dict[str, Any]:
     """What to record of who wrote each value an entity keeps from notes once
@@ -469,12 +481,15 @@ def _written_values(
     note may not replace, and records it as the author's version."""
     stored = stored or {}
     written = _note_values(stored)
+    partial = set(_stored_list(stored, NOTE_PARTIAL_PROPERTY))
     if written is None:
         # Not recorded then: every value may be from any of its notes.
         known = authors_of(stored)
         if NO_REPOSITORY in repositories_of(stored) or len(known) != 1:
             known = ("",)
         written = {key: set(known) for key in stored if _is_authored(key)}
+        if stored.get(PARTIAL_PROPERTY) is True:
+            partial.update(known)
     versions = _note_versions(stored)
     if author is None and not written and not versions:
         return {NOTE_VALUES_PROPERTY: "{}"} if NOTE_VALUES_PROPERTY in stored else {}
@@ -485,7 +500,7 @@ def _written_values(
     refused = set()
     for key, value in values.items():
         had = stored.get(key)
-        if key in _DISPLAY and had == item.entity_key:
+        if key in _DISPLAY and had == item.entity_key and key not in written:
             had = None  # What a store fills in when nobody wrote one.
         if (
             own_notes
@@ -528,6 +543,10 @@ def _written_values(
             {key: sorted(whose) for key, whose in written.items()}, sort_keys=True
         )
     }
+    if author and not complete:
+        partial.add(author)
+    if partial:
+        out[NOTE_PARTIAL_PROPERTY] = sorted(partial)
     versions = {who: theirs for who, theirs in versions.items() if theirs}
     if versions or NOTE_VERSIONS_PROPERTY in stored:
         out[NOTE_VERSIONS_PROPERTY] = json.dumps(versions, default=str, sort_keys=True)

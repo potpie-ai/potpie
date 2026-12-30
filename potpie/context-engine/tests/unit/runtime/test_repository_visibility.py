@@ -2089,7 +2089,7 @@ def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
         )
         around = backend.inspection.neighborhood(pot_id=POT, entity_key="service:b")
         (node,) = [node for node in around.nodes if node.key == "service:b"]
-        fields = ("name", "summary", "description", "tier")
+        fields = ("name", "summary", "description", "tier", "name=x")
         out = {field: props[field] for field in fields if field in props}
         assert out == {f: node.properties[f] for f in fields if f in node.properties}
         told = repr((props, node.properties))
@@ -2145,12 +2145,36 @@ def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
     # A summary she gives is hers, even when it is only the name again.
     write("alice", name="alices", summary="alices", properties={"name=x": "alices own"})
     given = dict.fromkeys(("name", "summary", "description"), "alices")
-    assert shown("alice") == {**given, "tier": "z"}
     # A value's name may hold any character and still be its author's alone.
+    assert shown("alice") == {**given, "tier": "z", "name=x": "alices own"}
     assert shown("bob") == {**public, "tier": "y"}
     # Read to feed new work, a note's values stay with the note.
     host.reuse = True
     assert shown("alice") == shown("bob") == public
+
+
+# Her words may equal the key, which a store also fills in by itself.
+@pytest.mark.parametrize("words", ["alices words", "service:b"])
+def test_an_authors_own_words_outlast_what_others_note(words):
+    host = _Host()
+    host.author, host.viewer = NoteAuthor("alice", complete=True), "alice"
+    host.write(None, "service:b", name=words)
+    # Bob's run missed a source; hers did not.
+    host.author, host.viewer = NoteAuthor("bob"), "bob"
+    host.write(None, "service:b", subject="service:c", name="bobs words")
+    host.write(REPO_A, "service:b", subject="service:d", source_id=1)
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+
+    def name(who: str, reuse: bool) -> str | None:
+        host.viewer, host.reuse = who, reuse
+        return host.runtime.backend.claim_query.entity_properties(
+            pot_id=POT, entity_key="service:b"
+        ).get("name")
+
+    assert name("alice", False) == name("alice", True) == words
+    assert name("bob", False) == "bobs words"
+    # A read that feeds new work leaves out only what his run wrote.
+    assert name("bob", True) is None
 
 
 def test_a_correction_keeps_no_evidence_of_another_authors():
@@ -2302,3 +2326,4 @@ def test_a_stored_conflict_does_not_tell_what_landed():
         told = json.dumps(later.to_dict(), default=str)
         assert mine.plan_id in told and "conflict" in told
         assert bobs.plan_id not in told and "now at" not in told
+        assert '"_global"' not in told

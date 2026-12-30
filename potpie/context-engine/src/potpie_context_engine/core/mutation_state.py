@@ -166,9 +166,9 @@ def plan_as_shown(
 ) -> GraphMutationPlanRecord:
     """A stored plan as a read that filters may see it.
 
-    A conflict's detail names the pot's revision and the plans that moved it,
-    as the writer could see them when it was found. What they may see since
-    can have changed, so a later read tells only that there was one.
+    A conflict names the pot's revisions and the plans that moved it, as the
+    writer could see them when it was found. What they may see since can have
+    changed, so a later read tells only that there was one.
     """
     if allowed is None or record.status != GraphMutationPlanStatus.conflict.value:
         return record
@@ -176,6 +176,7 @@ def plan_as_shown(
         record,
         detail="the graph changed after this plan was proposed; "
         "nothing from this plan was applied.",
+        expected_subgraph_versions={},
         current_subgraph_versions={},
     )
 
