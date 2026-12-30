@@ -346,6 +346,14 @@ def upgrade_copy(new: Path, case: Upgrade, setup: list[str]) -> list[str]:
             case.check("new: the graph server still runs", _alive(server))
             _end_process(server)
             _copy_home(case.home, copy)
+        graph = copy / "context_graph" / "falkordb.db"
+        if case.backend in (None, "falkordb") and graph.exists():
+            reader = setup[setup.index("--reader") + 1]
+            subprocess.run([reader, "-I", "-c", _ADD_NODE, graph], check=True)
+            done = case.run(new, "new: setup of a graph with a node of its own", *setup)
+            case.check("new: setup names that node", "(OwnNote)" in done.stdout)
+            case.check("new: its backup stays", (copy / "backups").exists())
+            _copy_home(case.home, copy)
         if case.run(new, "new: setup of a copy", *setup).returncode:
             return case.failures
         case.check("new: the copy has no backup", not (copy / "backups").exists())
@@ -408,6 +416,18 @@ def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
 
 
 _OWN_NOTES = "own-notes.txt"
+# A node of a kind that no release writes.
+_ADD_NODE = """
+import os, sys
+from redislite.falkordb_client import FalkorDB
+path = sys.argv[1]
+log = os.path.isdir(os.path.join(os.path.dirname(path), "appendonlydir"))
+database = FalkorDB(path, serverconfig={"appendonly": "yes"} if log else {})
+name = database.client.execute_command("GRAPH.LIST")[0]
+name = name.decode() if isinstance(name, bytes) else name
+database.select_graph(name).query("CREATE (:OwnNote {text: 'by hand'})")
+database.client.shutdown(save=True)
+"""
 _RESTORE = ("--json", "setup", "--restore-backup")
 _SEARCH = ("--json", "search", "Upgrade marker")
 

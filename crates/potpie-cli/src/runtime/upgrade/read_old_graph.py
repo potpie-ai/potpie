@@ -21,6 +21,17 @@ from datetime import datetime
 from urllib.parse import unquote
 
 PAGE = 1000
+KNOWN_LABELS = {"Entity", "PotpieRevision", "PotpieMutationReceipt"}
+LADYBUG_TABLES = {
+    "GraphMetadata",
+    "Entity",
+    "Claim",
+    "CLAIM_SUBJECT",
+    "CLAIM_OBJECT",
+    "GraphRevision",
+    "ExecutionReceipt",
+    "JournalEntry",
+}
 
 
 def plain(value):
@@ -101,7 +112,11 @@ def read_falkordb_graph(graph, graph_name, wanted, out):
         if not wanted(pot):
             stray("revision", props)
             continue
-        out["graph_revisions"][pot] = props.get("version")
+        if pot in out["graph_revisions"]:
+            out["partial"].append(f"a second revision node of the pot {pot}")
+        out["graph_revisions"][pot] = max(
+            props.get("version"), out["graph_revisions"].get(pot, 0)
+        )
         if props.get("journal"):
             out["journals"].append(pot)
     for (props,) in pages(graph, "(x:PotpieMutationReceipt)", "properties(x)"):
@@ -127,6 +142,17 @@ def read_falkordb_graph(graph, graph_name, wanted, out):
                 },
             }
         )
+    # No release makes others, but somebody else can have.
+    for query, known in (
+        ("MATCH (x) RETURN labels(x), count(x)", KNOWN_LABELS),
+        ("MATCH ()-[x]->() RETURN [type(x)], count(x)", {"RELATES_TO"}),
+    ):
+        for kinds, count in graph.ro_query(query).result_set:
+            if not known & set(kinds):
+                what = ":".join(kinds) or "no label"
+                out["partial"].append(
+                    f"{count} records of an unknown kind ({what}) in the graph {graph_name}"
+                )
 
 
 def read_falkordb(database, client, base):
@@ -140,6 +166,7 @@ def read_falkordb(database, client, base):
         "journals": [],
         "strays": [],
         "others": [],
+        "partial": [],
     }
     names = {
         one.decode() if isinstance(one, bytes) else one
@@ -210,6 +237,7 @@ def read_ladybug(path):
     version = rows("MATCH (m:GraphMetadata) RETURN m.key AS key, m.version AS version")
     if version != [{"key": "schema", "version": 1}]:
         raise ValueError(f"unknown Ladybug schema: {version}")
+    tables = {one["name"] for one in rows("CALL show_tables() RETURN name")}
     entities = [one["e"] for one in rows("MATCH (e:Entity) RETURN e")]
     claims = [one["c"] for one in rows("MATCH (c:Claim) RETURN c ORDER BY c.row_order")]
     out_rows = []
@@ -236,6 +264,10 @@ def read_ladybug(path):
         "graph_revisions": {one["pot"]: one["at"] for one in revisions},
         "mutation_receipts": [json.loads(one["payload"]) for one in receipts],
         "journals": [one["pot"] for one in journal],
+        "partial": [
+            f"the table {name} of the Ladybug graph, which no release makes"
+            for name in sorted(tables - LADYBUG_TABLES)
+        ],
     }
 
 
