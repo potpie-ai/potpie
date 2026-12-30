@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Parses code and documents for the Potpie context graph"
+# The fixtures come from the MIT-licensed AnyDoc corpus, whose notice is in
+# potpie/parsing/THIRD_PARTY_NOTICES, so they and their test stay in the repository.
+exclude = ["tests/fixtures/", "tests/mutations.rs"]
 
 # The Python package in `potpie/parsing` builds this crate too, so the library
 # has the name of the module.

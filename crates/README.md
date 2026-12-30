@@ -4,7 +4,7 @@ To run Potpie, follow the [installation guide](../docs/installation.md). To call
 
 | Task | Package | Rust import |
 | --- | --- | --- |
-| Start a daemon or read a local home | [potpie-cli](potpie-cli/README.md) | `potpie_cli` |
+| Start a daemon or read a local home | [potpie](potpie-cli/README.md) | `potpie_cli` |
 | Run graph operations inside your process | [potpie-engine](potpie-engine/README.md) | `potpie_engine` |
 | Validate claims, check visibility, or encode protocol messages | [potpie-core](potpie-core/README.md) | `potpie_core` |
 | Extract symbols, search files, or parse documents | [potpie-parsing](potpie-parsing/README.md) | `parsing_rs` |

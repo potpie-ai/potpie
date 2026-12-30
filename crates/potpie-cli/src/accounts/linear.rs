@@ -160,7 +160,7 @@ fn logout(context: &Context) -> Result<Value, ClientError> {
 fn client_id() -> Result<String, ClientError> {
     // The public ID of Potpie's OAuth app, also for builds outside the release.
     let built_in = option_env!("LINEAR_CLIENT_ID")
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.trim().is_empty())
         .unwrap_or("de23ba9b818dc7a352a837c734aca1d2");
     let id = setting("LINEAR_CLIENT_ID", Some(built_in));
     id.ok_or_else(|| {

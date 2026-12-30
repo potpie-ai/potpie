@@ -738,19 +738,18 @@ mod tests {
     fn every_command_and_flag_of_the_python_cli_is_here() {
         // The contract is in the repository, outside the published crate, so the
         // test runs only where this crate sits in a Potpie checkout.
-        let contract = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/contracts/cli_surface.json"
-        );
         let here = Path::new(env!("CARGO_MANIFEST_DIR"))
             .canonicalize()
             .unwrap();
+        let root = here.join("../..");
         let in_checkout = here.ends_with("crates/potpie-cli")
-            && here.join("../../crates/potpie-core/Cargo.toml").is_file();
+            && root.join("crates/potpie-core/Cargo.toml").is_file();
         if !in_checkout {
             return;
         }
-        let python = std::fs::read_to_string(contract).expect(contract);
+        let contract = root.join("tests/contracts/cli_surface.json");
+        let python = std::fs::read_to_string(&contract)
+            .unwrap_or_else(|error| panic!("{}: {error}", contract.display()));
         let python: BTreeMap<String, Surface> = serde_json::from_str(&python).unwrap();
         let mut rust = BTreeMap::new();
         let mut cli = Cli::command();

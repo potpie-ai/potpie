@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+default-run = "potpie"
 description = "The Potpie CLI and local daemon for a context graph of your engineering work"
 
 [lib]

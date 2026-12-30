@@ -16,7 +16,7 @@ onnx-runtime = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
 indexmap.workspace = true
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"], optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"], optional = true }
 potpie-core.workspace = true
 potpie-store.workspace = true
 serde.workspace = true
