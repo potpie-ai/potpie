@@ -104,6 +104,51 @@ fn search_files_deduplicates_normalized_paths() {
 }
 
 #[test]
+fn search_files_accepts_backslashes_in_paths_and_prefixes() {
+    let index = build_file_index(vec![
+        "src/auth/helper.rs".to_string(),
+        r"src\auth\service.rs".to_string(),
+        "src/authorization.rs".to_string(),
+        "vendor/src/auth/fallback.rs".to_string(),
+    ]);
+
+    let exact = vec![FileSearchResult {
+        path: "src/auth/service.rs".to_string(),
+        score: 1000,
+    }];
+    for query in [
+        "src/auth/service.rs",
+        r"src\auth\service.rs",
+        r" SRC/Auth\Service.rs ",
+    ] {
+        assert_eq!(search_files(&index, query, 10), exact, "query: {query:?}");
+    }
+
+    let prefix = vec![
+        FileSearchResult {
+            path: "src/auth/helper.rs".to_string(),
+            score: 850,
+        },
+        FileSearchResult {
+            path: "src/auth/service.rs".to_string(),
+            score: 850,
+        },
+        FileSearchResult {
+            path: "vendor/src/auth/fallback.rs".to_string(),
+            score: 500,
+        },
+    ];
+    for query in ["src/auth/", "src\\auth\\", "src/auth\\"] {
+        assert_eq!(search_files(&index, query, 10), prefix, "query: {query:?}");
+        assert_eq!(
+            search_files(&index, query, 1),
+            prefix[..1],
+            "query: {query:?}"
+        );
+    }
+}
+
+#[test]
 fn search_files_returns_empty_when_query_or_limit_is_empty() {
     let index = build_file_index(vec!["src/main.rs".to_string(), "src/lib.rs".to_string()]);
 
