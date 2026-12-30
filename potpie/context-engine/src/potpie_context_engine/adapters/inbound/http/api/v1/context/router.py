@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Optional
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -38,6 +39,7 @@ from potpie_context_engine.application.use_cases.submit_raw_episode import (
 )
 from potpie_context_engine.bootstrap.ingestion_server import IngestionServerContainer
 from potpie_context_engine.core.actor import Actor, ActorSurface, normalize_surface
+from potpie_context_engine.core.runtime import bridged_to_running_loop
 from potpie_context_engine.domain.ingestion_event_models import (
     EventListFilters,
     IngestionEventStatus,
@@ -56,7 +58,7 @@ from potpie_context_engine.domain.ports.policy import (
     REASON_UNKNOWN_POT,
     PolicyDecision,
 )
-from potpie_context_engine.core.ports.agent_context import ResolveRequest
+from potpie_context_engine.core.ports.graph_service import TimelineResolveRequest
 
 # Surfaces a client may self-declare via the untrusted ``X-Potpie-Client``
 # header. ``system``/``webhook`` are deliberately excluded — those are
@@ -357,6 +359,9 @@ def create_context_router(
     resolution; pot-scoped access checks are inside the policy adapter.
     """
     router = APIRouter()
+    # Timeline reads may hydrate a large graph. Limit concurrent scans here so
+    # they leave the event loop and other routes' worker capacity available.
+    timeline_read_limiter = CapacityLimiter(2)
 
     def _resolve_actor(auth_user: Any, request: Request) -> Actor:
         """Derive Actor from the authenticated principal only.
@@ -962,7 +967,10 @@ def create_context_router(
         ),
         window: str | None = Query(
             "14d",
-            description="Relative lookback: e.g. '24h', '7d', '14d', '90d'. Ignored when 'since' is set.",
+            description=(
+                "Relative lookback (e.g. '24h' or '14d') ending at 'until' or now. "
+                "Ignored when 'since' is set."
+            ),
         ),
         since: datetime | None = Query(
             None,
@@ -993,45 +1001,55 @@ def create_context_router(
                 status_code=503,
                 detail="Canonical graph service is not configured.",
             )
-        # An explicit `since` wins; otherwise derive it from the relative
-        # `window`. valid_at is compared as a UTC ISO string downstream, so
-        # anchor the derived bound to UTC.
+        if since is not None and since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        if until is not None and until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+
         resolved_since = since
         if resolved_since is None:
-            delta = _parse_window(window)
-            if delta is not None:
-                resolved_since = datetime.now(timezone.utc) - delta
-
-        envelope = container.graph.resolve(
-            ResolveRequest(
-                pot_id=pot_id,
-                include=("timeline",),
-                scope={
-                    "services": [s.strip() for s in (service or []) if s and s.strip()]
-                },
-                since=resolved_since,
-                until=until,
-                include_invalidated=include_invalidated,
-                max_items=limit,
-                metadata={"http_timeline": True},
-            )
+            try:
+                delta = _parse_window(window)
+                if delta is not None:
+                    resolved_since = (until or datetime.now(timezone.utc)) - delta
+            except (OverflowError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422, detail="window is out of range"
+                ) from exc
+        request = TimelineResolveRequest(
+            pot_id=pot_id,
+            include=("timeline",),
+            scope={"services": [s.strip() for s in (service or []) if s and s.strip()]},
+            since=resolved_since,
+            until=until,
+            include_invalidated=include_invalidated,
+            max_items=limit,
+            metadata={"http_timeline": True},
+            verb_classes=frozenset(
+                value.strip().lower() for value in (verb_class or []) if value.strip()
+            ),
         )
+        with bridged_to_running_loop():
+            envelope = await to_thread.run_sync(
+                container.graph.resolve, request, limiter=timeline_read_limiter
+            )
         envelope_payload = envelope.to_dict()
 
-        wanted = {v.strip().lower() for v in (verb_class or []) if v and v.strip()}
         items: list[dict[str, Any]] = []
-        for entry in envelope_payload.get("items", []):
+        # The shared evidence envelope puts the strongest evidence first.
+        for entry in sorted(
+            envelope_payload.get("items", []),
+            key=lambda entry: (entry.get("payload") or {}).get("occurred_at") or "",
+            reverse=True,
+        ):
             payload = entry.get("payload") or {}
-            kind = payload.get("verb_class")
-            if wanted and (kind or "").lower() not in wanted:
-                continue
             items.append(
                 {
                     "id": entry.get("candidate_key"),
                     "activity_key": payload.get("activity_key")
                     or payload.get("subject_key"),
                     "timestamp": payload.get("valid_at"),
-                    "verb_class": kind,
+                    "verb_class": payload.get("verb_class"),
                     "title": payload.get("fact"),
                     "predicate": payload.get("predicate"),
                     "subject_key": payload.get("subject_key"),

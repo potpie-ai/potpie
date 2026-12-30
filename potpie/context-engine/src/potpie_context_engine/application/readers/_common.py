@@ -55,6 +55,8 @@ class ReadRequest:
     direction: str | None = None  # "out" | "in" | "both"
     # Local checkouts the ``code`` family may read, chosen by the host.
     code_roots: tuple[str, ...] = ()
+    # None is a general read. The timeline endpoint supplies a set, possibly empty.
+    timeline_verb_classes: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -46,7 +46,7 @@ from potpie_context_engine.core.ports.claim_query import (
     ClaimRow,
     entity_properties_many,
 )
-from potpie_context_engine.domain.ranking import Candidate, RankingService
+from potpie_context_engine.domain.ranking import Candidate, RankingService, truncate
 from potpie_context_engine.application.search_identity import (
     canonical_identity_conflicts,
     exact_identity,
@@ -89,6 +89,13 @@ class TimelineReader:
 
         candidates: list[Candidate] = []
         for row, corroboration in grouped_rows:
+            if req.timeline_verb_classes:
+                kind = row.properties.get("verb_class")
+                if (
+                    not isinstance(kind, str)
+                    or kind.lower() not in req.timeline_verb_classes
+                ):
+                    continue
             event_time = _event_datetime(row)
             overlap = (
                 1.0
@@ -112,9 +119,19 @@ class TimelineReader:
         # Time-skewed: timeline reads prefer 'fresh' by default if no
         # override is set, so the ranker's recency factor dominates.
         if req.freshness_preference == "balanced" and not req.query:
-            req = _with_freshness(req, "fresh")
+            req = dataclasses.replace(req, freshness_preference="fresh")
 
-        ranked = rank_candidates(service=self.ranker, candidates=candidates, req=req)
+        newest_first = req.timeline_verb_classes is not None and not req.query
+        ranking_request = dataclasses.replace(req, max_items=0) if newest_first else req
+        ranked = rank_candidates(
+            service=self.ranker, candidates=candidates, req=ranking_request
+        )
+        if newest_first:
+            undated = datetime.min.replace(tzinfo=timezone.utc)
+            ranked.sort(
+                key=lambda item: item.candidate.valid_at or undated, reverse=True
+            )
+            ranked = truncate(ranked, max_items=req.max_items)
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
@@ -141,11 +158,23 @@ class TimelineReader:
         window_after: datetime | None,
         window_before: datetime | None,
     ) -> list[ClaimRow]:
-        query_limit = max(req.max_items * 20, 200)
+        if (
+            req.timeline_verb_classes is not None
+            and window_after is not None
+            and window_before is not None
+            and window_after > window_before
+        ):
+            return []
         anchor_keys = tuple(_timeline_anchor_keys(scope_filters))
         identity = exact_identity(req.query)
-        # An identifier is a lookup key, not prose for the ANN.  Fetch the
-        # bounded scoped timeline first, then compare the hydrated activity.
+        # HTTP timelines apply the limit after hydrating and filtering events.
+        # Claim order and claim timestamps can differ from source event order.
+        query_limit = (
+            None
+            if identity or req.timeline_verb_classes is not None
+            else max(req.max_items * 20, 200)
+        )
+        # An identifier is a lookup key, not prose for the ANN.
         fetch_req = dataclasses.replace(req, query=None) if identity else req
 
         if anchor_keys:
@@ -155,7 +184,7 @@ class TimelineReader:
                 self.claim_query,
                 req=fetch_req,
                 anchor_keys=anchor_keys,
-                limit=None if identity else query_limit,
+                limit=query_limit,
                 exact_text_in=exact_text_needles(identity) if identity else (),
             )
         elif scope_filters:
@@ -170,7 +199,7 @@ class TimelineReader:
                         as_of=fetch_req.as_of,
                         source_ref_in=fetch_req.source_refs,
                         subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
-                        limit=None if identity else query_limit,
+                        limit=query_limit,
                         fact_query=fetch_req.query,
                         exact_text_in=exact_text_needles(identity) if identity else (),
                     )
@@ -190,7 +219,7 @@ class TimelineReader:
                         # have occurred_at only in properties with valid_at set to
                         # ingestion time, so filter after hydration with
                         # _event_datetime().
-                        limit=None if identity else query_limit,
+                        limit=query_limit,
                         fact_query=fetch_req.query,
                         exact_text_in=exact_text_needles(identity) if identity else (),
                     )
@@ -450,23 +479,6 @@ def _payload_from_row(row: ClaimRow) -> dict[str, Any]:
             "properties": extras,
             "verb_class": extras.get("verb_class"),
         },
-    )
-
-
-def _with_freshness(req: ReadRequest, preference: str) -> ReadRequest:
-    return ReadRequest(
-        pot_id=req.pot_id,
-        scope=req.scope,
-        query=req.query,
-        intent=req.intent,
-        as_of=req.as_of,
-        since=req.since,
-        until=req.until,
-        max_items=req.max_items,
-        freshness_preference=preference,
-        include_invalidated=req.include_invalidated,
-        source_refs=req.source_refs,
-        query_threshold=req.query_threshold,
     )
 
 

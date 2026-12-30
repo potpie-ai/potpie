@@ -9,9 +9,12 @@ activity shape the UI consumes.
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -68,8 +71,11 @@ class _FakeContainer:
         return _AllowPolicy()
 
 
-def _client() -> TestClient:
-    store = InMemoryClaimQueryStore()
+def _client(
+    *extra_rows: ClaimRow, store: InMemoryClaimQueryStore | None = None
+) -> TestClient:
+    if store is None:
+        store = InMemoryClaimQueryStore()
     store.add_many(
         [
             _touched(
@@ -93,6 +99,7 @@ def _client() -> TestClient:
                 fact="ancient PR",
                 age_days=120,
             ),
+            *extra_rows,
         ]
     )
     graph = DefaultGraphService(backend=InMemoryGraphBackend(store=store))
@@ -135,6 +142,19 @@ def test_timeline_window_and_scope() -> None:
     assert body["window"]["since"] is not None
 
 
+def test_timeline_resolves_graph_off_the_event_loop(monkeypatch) -> None:
+    resolve = DefaultGraphService.resolve
+
+    def resolve_in_worker(self, request):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return resolve(self, request)
+
+    monkeypatch.setattr(DefaultGraphService, "resolve", resolve_in_worker)
+    response = _client().get(f"{API}/pots/pot-1/timeline")
+    assert response.status_code == 200, response.text
+
+
 def test_timeline_verb_class_filter() -> None:
     client = _client()
     resp = client.get(
@@ -145,3 +165,135 @@ def test_timeline_verb_class_filter() -> None:
     items = resp.json()["items"]
     assert len(items) == 1
     assert items[0]["verb_class"] == "deployment"
+
+
+def _busy_timeline_client() -> TestClient:
+    return _client(
+        *(
+            _touched(
+                f"activity:deploy:recent-{i}",
+                "service:web",
+                verb_class="deployment",
+                fact=f"Deploy {i}",
+                age_days=0.5,
+            )
+            for i in range(200)
+        )
+    )
+
+
+@pytest.mark.parametrize("service", ["web", None])
+def test_timeline_verb_class_filter_applies_before_limit(service: str | None) -> None:
+    params = [("verb_class", " CODE_CHANGE "), ("verb_class", "alert"), ("limit", "1")]
+    if service:
+        params.append(("service", service))
+    resp = _busy_timeline_client().get(
+        f"{API}/pots/pot-1/timeline",
+        params=params,
+    )
+    assert resp.status_code == 200, resp.text
+    assert [item["title"] for item in resp.json()["items"]] == [
+        "PR #1 idempotency merged"
+    ]
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_timeline_limits_and_returns_events_newest_first(limit: int) -> None:
+    client = _client(
+        replace(
+            _touched(
+                "activity:older",
+                "service:web",
+                verb_class="code_change",
+                fact="Older high-strength event",
+                age_days=1.5,
+            ),
+            evidence_strength="deterministic",
+        ),
+        _touched(
+            "activity:newest",
+            "service:web",
+            verb_class="code_change",
+            fact="Newest event",
+            age_days=1,
+        ),
+    )
+    resp = client.get(
+        f"{API}/pots/pot-1/timeline",
+        params={"verb_class": "code_change", "limit": limit},
+    )
+    assert resp.status_code == 200, resp.text
+    expected = ["Newest event", "Older high-strength event", "PR #1 idempotency merged"]
+    assert [item["title"] for item in resp.json()["items"]] == expected[:limit]
+
+
+@pytest.mark.parametrize("service", ["web", None])
+def test_default_timeline_finds_recent_events_past_old_history(
+    service: str | None,
+) -> None:
+    history = [
+        _touched(
+            f"activity:old-{index}",
+            "service:web",
+            verb_class="code_change",
+            fact=f"Old event {index}",
+            age_days=90,
+        )
+        for index in range(600)
+    ]
+    latest = _touched(
+        "activity:latest",
+        "service:web",
+        verb_class="deployment",
+        fact="Latest deployment",
+        age_days=100,
+    )
+    recent_event = datetime.now(timezone.utc) - timedelta(hours=12)
+    store = InMemoryClaimQueryStore()
+    store.set_entity_properties(
+        pot_id=latest.pot_id,
+        entity_key=latest.subject_key,
+        properties={"occurred_at": recent_event.isoformat()},
+    )
+    response = _client(*history, latest, store=store).get(
+        f"{API}/pots/pot-1/timeline", params={"service": service} if service else {}
+    )
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert [item["title"] for item in items] == [
+        "Latest deployment",
+        "Deploy rev-1 to prod",
+        "PR #1 idempotency merged",
+    ]
+    assert items[0]["timestamp"] == recent_event.isoformat()
+
+
+@pytest.mark.parametrize("naive", [False, True])
+def test_timeline_until_anchors_default_lookback(naive: bool) -> None:
+    until = datetime.now(timezone.utc) - timedelta(days=110)
+    resp = _busy_timeline_client().get(
+        f"{API}/pots/pot-1/timeline",
+        params={
+            "service": "web",
+            "limit": 1,
+            "until": until.replace(tzinfo=None).isoformat()
+            if naive
+            else until.isoformat(),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["window"] == {
+        "since": (until - timedelta(days=14)).isoformat(),
+        "until": until.isoformat(),
+    }
+    assert [item["title"] for item in body["items"]] == ["ancient PR"]
+
+
+def test_timeline_reversed_explicit_bounds_return_empty_items() -> None:
+    resp = _client().get(
+        f"{API}/pots/pot-1/timeline",
+        params={"since": "2026-10-02T00:00:00", "until": "2026-10-01T00:00:00Z"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["items"] == []
