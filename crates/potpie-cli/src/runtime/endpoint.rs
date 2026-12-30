@@ -29,7 +29,9 @@ use potpie_core::protocol::{
 use crate::runtime::config::LocalPotCatalog;
 use crate::runtime::selection::{catalog_unavailable, require_registered, select};
 
+/// Handshake marker for hosts without per-boot state.
 pub const STATELESS_TICKET: &str = "stateless";
+/// Error code for a forbidden daemon control request.
 pub const HOST_CONTROL_REFUSED: &str = "host_control_refused";
 
 /// Constant-time byte slice equality (no early exit on content mismatch).
@@ -79,24 +81,36 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     hex
 }
 
+/// Server metadata reported during handshake and status.
 #[derive(Debug, Clone)]
 pub struct HostIdentity {
+    /// Identity of the serving host.
     pub host_id: String,
+    /// Operating system process ID.
     pub pid: u32,
+    /// Program version, if supplied.
     pub version: Option<String>,
+    /// Build provenance, if available.
     pub build: Option<DaemonBuild>,
+    /// Storage profile reported to clients.
     pub backend_profile: String,
+    /// Browser entry point of the local explorer.
     pub ui_url: String,
 }
 
+/// Transport response ready for the HTTP adapter.
 #[derive(Debug, Clone)]
 pub struct EndpointResponse {
+    /// HTTP status code.
     pub status: u16,
+    /// Encoded response bytes.
     pub body: Vec<u8>,
+    /// Headers to copy to the HTTP response.
     pub headers: BTreeMap<String, String>,
 }
 
 impl EndpointResponse {
+    /// Decodes the body for a caller that expects JSON.
     pub fn json_value(&self) -> Result<serde_json::Value, serde_json::Error> {
         serde_json::from_slice(&self.body)
     }
@@ -107,7 +121,9 @@ impl EndpointResponse {
 pub enum CompatibilityPolicy {
     /// A local daemon signs each ticket with a key that only this boot has.
     PerBoot {
+        /// Boot that issued the ticket.
         instance_id: String,
+        /// Private key material unique to this boot.
         secret: [u8; 32],
     },
     /// Any replica of a managed host answers any request, so it needs no
@@ -116,6 +132,7 @@ pub enum CompatibilityPolicy {
 }
 
 impl CompatibilityPolicy {
+    /// Creates a fresh ticket authority for one daemon boot.
     pub fn per_boot(instance_id: impl Into<String>) -> Self {
         let mut secret = [0u8; 32];
         secret[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -126,6 +143,7 @@ impl CompatibilityPolicy {
         }
     }
 
+    /// Whether this endpoint accepts a shutdown control request.
     pub fn serves_shutdown(&self) -> bool {
         matches!(self, Self::PerBoot { .. })
     }
@@ -206,19 +224,23 @@ pub struct ShutdownSignal {
 }
 
 impl ShutdownSignal {
+    /// Creates a signal that has not fired.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Requests shutdown and wakes waiting tasks.
     pub fn trigger(&self) {
         self.requested.store(true, Ordering::Release);
         self.notify.notify_waiters();
     }
 
+    /// Returns whether shutdown was requested.
     pub fn is_triggered(&self) -> bool {
         self.requested.load(Ordering::Acquire)
     }
 
+    /// Suspends until shutdown is requested.
     pub async fn wait(&self) {
         loop {
             let notified = self.notify.notified();
@@ -244,6 +266,7 @@ pub struct OperationEndpoint {
 }
 
 impl OperationEndpoint {
+    /// Assembles the handler without binding a socket.
     pub fn new(
         engine: Engine,
         pots: LocalPotCatalog,
@@ -265,19 +288,23 @@ impl OperationEndpoint {
         }
     }
 
+    /// Overrides the maximum encoded request size in bytes.
     pub fn with_max_request_bytes(mut self, limit: usize) -> Self {
         self.max_request_bytes = limit;
         self
     }
 
+    /// Returns the metadata used for control responses.
     pub fn identity(&self) -> &HostIdentity {
         &self.identity
     }
 
+    /// Returns the catalog used to select local pots.
     pub fn pots(&self) -> &LocalPotCatalog {
         &self.pots
     }
 
+    /// Borrows the shared engine that executes authorized calls.
     pub fn engine(&self) -> &Engine {
         &self.engine
     }

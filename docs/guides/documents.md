@@ -48,7 +48,7 @@ To update the document, import the new version with the same `--doc` slug. To re
 
 ## Build the search index
 
-The import command returns before the embeddings exist. The daemon creates them in the background.
+The daemon tries to embed the chunks during import. Check the document store with `potpie resource status` and the search index separately:
 
 - To see the state of the index, run `potpie resource index status`.
 - To embed all pending chunks before the next command, such as in CI, run `potpie resource index build --wait`. In CI, run `potpie --json resource index build --wait`, and fail or retry the step when `remaining` is not zero.

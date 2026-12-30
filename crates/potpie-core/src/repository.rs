@@ -23,6 +23,7 @@ impl RepositoryIdentity {
         Some(Self { key, older_key })
     }
 
+    /// Borrows the normalized repository key.
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -164,6 +165,7 @@ fn url_key(url: &str, keep_default_port: bool) -> Option<String> {
 /// Where a repository's requests go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepositoryRoute<T> {
+    /// Route the request to this pot.
     Pot(T),
     /// Several pots have the repository, and none of them is the active one.
     Ambiguous,

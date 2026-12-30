@@ -9,6 +9,7 @@ use std::path::Path;
 
 const MAX_CONTENT_BYTES: usize = 1_048_576;
 
+/// Path and content search for one checkout.
 #[derive(Debug, Clone)]
 pub struct WorkspaceIndex {
     file_index: FileIndex,
@@ -16,10 +17,12 @@ pub struct WorkspaceIndex {
 }
 
 impl WorkspaceIndex {
+    /// Number of paths available for file search.
     pub fn file_count(&self) -> usize {
         self.file_index.entries().len()
     }
 
+    /// Number of files with searchable text.
     pub fn content_file_count(&self) -> usize {
         self.content_index.files().len()
     }
@@ -32,15 +35,18 @@ impl WorkspaceIndex {
         &self.content_index
     }
 
+    /// Finds up to `limit` matching paths.
     pub fn search_files(&self, query: &str, limit: usize) -> Vec<super::FileSearchResult> {
         super::search_files(self.file_index(), query, limit)
     }
 
+    /// Finds up to `limit` matching lines.
     pub fn search_content(&self, query: &str, limit: usize) -> Vec<super::ContentSearchResult> {
         super::search_content(self.content_index(), query, limit)
     }
 }
 
+/// Scans a workspace and builds both indexes for repeated searches.
 pub fn build_workspace_index(root: &Path) -> Result<WorkspaceIndex, FffSearchError> {
     if !root.exists() {
         return Err(FffSearchError::WorkspaceNotFound {

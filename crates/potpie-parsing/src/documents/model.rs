@@ -15,7 +15,9 @@ use super::{
 
 /// A parsed document and its complete v1 import payload.
 pub struct ParsedDocument {
+    /// Format identifier for the parsed source.
     pub source_kind: String,
+    /// Page numbers omitted by partial extraction.
     pub skipped_pages: Vec<u32>,
     files: BTreeMap<String, String>,
     #[cfg(feature = "documents")]
@@ -23,10 +25,12 @@ pub struct ParsedDocument {
 }
 
 impl ParsedDocument {
+    /// Borrows the file names and contents for a resource import.
     pub fn import_files(&self) -> &BTreeMap<String, String> {
         &self.files
     }
 
+    /// Serializes the parsed document to JSON.
     pub fn to_json(&self) -> Result<String, ParseError> {
         let mut document: Value =
             serde_json::from_str(&self.files["meta.json"]).map_err(ParseError::Manifest)?;
@@ -51,6 +55,7 @@ impl ParsedDocument {
         serde_json::to_string(&document).map_err(ParseError::Manifest)
     }
 
+    /// Materializes the import files in a new directory.
     pub fn write_directory(&self, output: &Path) -> Result<(), ParseError> {
         super::staging::write_file_map(output, &self.files)
     }
@@ -110,6 +115,7 @@ impl ParsedDocument {
     }
 }
 
+/// Parses a local source into an in-memory document.
 pub fn parse_path(source: &Path, options: ParseOptions) -> Result<ParsedDocument, ParseError> {
     parse_bytes(source, &read_local_file(source)?, options)
 }
@@ -134,6 +140,7 @@ pub fn parse_path_with_spans(
     Ok(parsed)
 }
 
+/// Parses supplied bytes using the name as a format hint.
 pub fn parse_bytes(
     filename: &Path,
     bytes: &[u8],
@@ -164,6 +171,7 @@ pub fn parse_payload(
     load_generated(&output, receipt)
 }
 
+/// Converts a plugin's JSON output into an in-memory document.
 pub fn parse_plugin_document(
     source_kind: &str,
     data: &[u8],
@@ -218,6 +226,7 @@ struct PluginSection {
     text: String,
 }
 
+/// Validates and writes plugin output to an import directory.
 pub fn stage_plugin_document(
     kind: &str,
     json: &[u8],

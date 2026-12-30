@@ -20,7 +20,7 @@ pub enum GitlabCmd {
         /// Sign in again, although the instance is connected.
         #[arg(long)]
         force: bool,
-        /// The address of the instance, such as https://gitlab.corp.com.
+        /// The address of the instance, such as <https://gitlab.corp.com>.
         #[arg(long, short)]
         instance: Option<String>,
         /// The token, or `-` to read it from stdin.

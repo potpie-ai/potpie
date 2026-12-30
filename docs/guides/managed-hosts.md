@@ -61,7 +61,7 @@ These examples target a host for one command:
 ```bash
 potpie pot list --managed
 potpie --host local status
-potpie ui --pot managed:api
+potpie search "webhooks" --pot managed:api
 ```
 
 `potpie pot use` is the exception: `potpie pot use managed:api` switches the active host to `managed` and makes `managed:api` the active pot. Add `--also-default-for-current-repo` to also set it as the default for the current repository; that flag requires a repository with an `origin` remote and fails before changing the pot or host if none is set.

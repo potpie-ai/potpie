@@ -6,40 +6,61 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Version accepted on semantic mutation requests.
 pub const GRAPH_CONTRACT_VERSION: &str = "v1.5";
+/// Version of the entity and relationship definitions.
 pub const ONTOLOGY_VERSION: &str = "2026-06-graph";
 
+/// Rule for deriving an entity key from its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityClass {
+    /// Use an ID assigned by another system.
     ExternalId,
+    /// Normalize a name to a slug.
     SlugAlias,
+    /// Use a digest of the content.
     ContentHash,
 }
 
+/// Provenance category that determines evidence requirements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TruthClass {
+    /// Fact established by an authoritative source.
     AuthoritativeFact,
+    /// Observation from a named source.
     SourceObservation,
+    /// Assertion made by an agent.
     AgentClaim,
+    /// Choice recorded on behalf of a user.
     UserDecision,
+    /// Rule or convention to follow.
     Preference,
+    /// Occurrence at a point in time.
     TimelineEvent,
+    /// Issue reported by a quality check.
     QualityFinding,
 }
 
+/// How directly the available material supports a claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceStrength {
+    /// Possible explanation without direct support.
     Speculative,
+    /// Conclusion drawn from other observations.
     Inferred,
+    /// Explicit assertion.
     Stated,
+    /// Assertion backed by an attestation.
     Attested,
+    /// Result reproducible from the source.
     Deterministic,
 }
 
 impl EvidenceStrength {
+    /// Evidence tiers supported by the ontology.
     pub const ALL: [EvidenceStrength; 5] = [
         EvidenceStrength::Speculative,
         EvidenceStrength::Inferred,
@@ -48,6 +69,7 @@ impl EvidenceStrength {
         EvidenceStrength::Deterministic,
     ];
 
+    /// Returns the wire name of the tier.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Deterministic => "deterministic",
@@ -58,6 +80,7 @@ impl EvidenceStrength {
         }
     }
 
+    /// Returns the numeric strength used in ranking.
     pub const fn score(self) -> f64 {
         match self {
             Self::Deterministic => 1.00,
@@ -68,6 +91,7 @@ impl EvidenceStrength {
         }
     }
 
+    /// Parses a known evidence tier.
     pub fn from_str_opt(value: &str) -> Option<Self> {
         match value {
             "deterministic" => Some(Self::Deterministic),
@@ -81,6 +105,7 @@ impl EvidenceStrength {
 }
 
 impl TruthClass {
+    /// Truth categories supported by this contract.
     pub const ALL: [TruthClass; 7] = [
         Self::AuthoritativeFact,
         Self::SourceObservation,
@@ -91,6 +116,7 @@ impl TruthClass {
         Self::QualityFinding,
     ];
 
+    /// Returns the wire name of the category.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AuthoritativeFact => "authoritative_fact",
@@ -120,6 +146,7 @@ impl TruthClass {
         matches!(self, Self::AuthoritativeFact | Self::SourceObservation)
     }
 
+    /// Parses a known truth category.
     pub fn from_str_opt(value: &str) -> Option<Self> {
         match value {
             "authoritative_fact" => Some(Self::AuthoritativeFact),
@@ -134,18 +161,26 @@ impl TruthClass {
     }
 }
 
+/// Origin used to decide if evidence meets a claim's requirements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceAuthority {
+    /// Repository metadata such as a commit.
     RepositoryMetadata,
+    /// Source code that defines the behavior.
     AuthoritativeCode,
+    /// Records maintained by another system.
     ExternalSystem,
+    /// Output of an automated build or test.
     CiRun,
+    /// Statement supplied by a user.
     UserStatement,
+    /// Observation reported by an agent.
     AgentObservation,
 }
 
 impl SourceAuthority {
+    /// Checks whether this source qualifies as strong evidence.
     pub const fn is_strong(self) -> bool {
         matches!(
             self,
@@ -158,62 +193,108 @@ impl SourceAuthority {
     }
 }
 
+/// Change a caller can request through the semantic API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticMutationOp {
+    /// Create an entity or update its attributes.
     UpsertEntity,
+    /// Assert a relation between two entities.
     LinkEntities,
+    /// Record a fact with provenance.
     AssertClaim,
+    /// Add an occurrence to the timeline.
     AppendEvent,
+    /// Close a relationship at an effective time.
     EndRelationValidity,
+    /// Withdraw a previous assertion.
     RetractClaim,
+    /// Replace an assertion with another.
     SupersedeClaim,
+    /// Consolidate two identities for the same entity.
     MergeDuplicateEntities,
+    /// Change selected attributes of an entity.
     PatchEntity,
+    /// Move an entity between named states.
     TransitionState,
 }
 
+/// Kind of graph entity and its key rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EntityLabel {
+    /// Source repository.
     Repository,
+    /// Running application or service.
     Service,
+    /// Deployment environment.
     Environment,
+    /// Persistent storage system.
     DataStore,
+    /// Group of machines or workloads.
     Cluster,
+    /// Component another component needs.
     Dependency,
+    /// Interface offered to consumers.
     APIContract,
+    /// Component that connects two interfaces.
     Adapter,
+    /// Named configuration setting.
     ConfigVariable,
+    /// Destination for a deployment.
     DeploymentTarget,
+    /// File or symbol in a codebase.
     CodeAsset,
+    /// Product capability.
     Feature,
+    /// Group responsible for work.
     Team,
+    /// Individual contributor.
     Person,
+    /// Event or unit of work.
     Activity,
+    /// Time range for grouping events.
     Period,
+    /// Convention to follow within a scope.
     Preference,
+    /// Rule that applies within a scope.
     Policy,
+    /// Recognizable set of failure symptoms.
     BugPattern,
+    /// Remedy for a failure.
     Fix,
+    /// Recorded choice and rationale.
     Decision,
+    /// Imported document as a whole.
     Document,
+    /// Addressable part of a document.
     DocumentSection,
+    /// Statement about a subject.
     Observation,
+    /// Problem found during a quality check.
     QualityIssue,
 }
 
+/// Identity and classification rules for one label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntityTypeSpec {
+    /// Label described by these rules.
     pub label: EntityLabel,
+    /// Canonical ontology name.
     pub name: &'static str,
+    /// Prefix for keys of this label.
     pub key_prefix: &'static str,
+    /// Input needed to mint a key.
     pub identity_class: IdentityClass,
+    /// Whether this label can delimit a scope.
     pub is_scope: bool,
+    /// Whether this label can fill an activity endpoint.
     pub is_activity: bool,
+    /// Group used in the ontology catalog.
     pub category: &'static str,
 }
 
 impl EntityLabel {
+    /// All supported labels.
     pub const ALL: [EntityLabel; 25] = [
         Self::Repository,
         Self::Service,
@@ -242,6 +323,7 @@ impl EntityLabel {
         Self::QualityIssue,
     ];
 
+    /// Returns the rules for this label.
     pub const fn spec(self) -> EntityTypeSpec {
         match self {
             Self::Repository => EntityTypeSpec {
@@ -472,6 +554,7 @@ impl EntityLabel {
         }
     }
 
+    /// Looks up the label for a key prefix.
     pub fn from_prefix(prefix: &str) -> Option<Self> {
         let mut i = 0;
         while i < Self::ALL.len() {
@@ -484,6 +567,7 @@ impl EntityLabel {
         None
     }
 
+    /// Looks up a canonical label name.
     pub fn from_name(name: &str) -> Option<Self> {
         let mut i = 0;
         while i < Self::ALL.len() {
@@ -497,11 +581,16 @@ impl EntityLabel {
     }
 }
 
+/// Constraint on one end of a relationship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointPattern {
+    /// Require the given label.
     Exact(EntityLabel),
+    /// Accept labels marked as scopes.
     Scope,
+    /// Accept labels marked as activities.
     Activity,
+    /// Accept any label.
     Wildcard,
 }
 
@@ -516,6 +605,7 @@ impl EndpointPattern {
         }
     }
 
+    /// Tests a label against this endpoint constraint.
     pub const fn matches(self, label: EntityLabel) -> bool {
         match self {
             Self::Exact(expected) => expected as u8 == label as u8,
@@ -526,50 +616,87 @@ impl EndpointPattern {
     }
 }
 
+/// Directed relation from a subject to an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EdgeType {
+    /// Locates the subject's definition.
     DefinedIn,
+    /// Names a deployment destination.
     DeployedTo,
+    /// Identifies a prerequisite.
     DependsOn,
+    /// Identifies a component in use.
     Uses,
+    /// Names an adapter used by the subject.
     UsesAdapter,
+    /// Links a service or adapter to its configuration variable.
     Configures,
+    /// Associates components deployed together.
     DeployedWith,
+    /// Names a published interface.
     Exposes,
+    /// Identifies a hosting environment.
     HostedOn,
+    /// Names a capability supplied by the subject.
     Provides,
+    /// Locates the implementation.
     ImplementedIn,
+    /// Identifies the responsible party.
     OwnedBy,
+    /// Associates a member with a group.
     MemberOf,
+    /// Identifies something changed by an activity.
     Touched,
+    /// Connects an actor to work performed.
     Performed,
+    /// Connects an author to their work.
     Authored,
+    /// Places an activity in a time range.
     InPeriod,
+    /// References another entity.
     Mentions,
+    /// Restricts a policy to a scope.
     PolicyAppliesTo,
+    /// Links a bug pattern to the scope or code asset where it reproduces.
     Reproduces,
+    /// Connects a remedy to the problem it resolved.
     Resolved,
+    /// Records an unsuccessful remedy.
     AttemptedFixFailed,
+    /// Links an activity, person, or team to the fix they verified.
     Verified,
+    /// Links a decision to the scope where it applies.
     Decided,
+    /// Identifies a subject affected by a change.
     Affects,
+    /// Connects a section to its parent document.
     SectionOf,
+    /// Names the subject of documentation.
     Documents,
+    /// Connects entities without a more specific predicate.
     RelatedTo,
 }
 
+/// Validation rules for one directed relationship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeTypeSpec {
+    /// Predicate described by these rules.
     pub edge_type: EdgeType,
+    /// Canonical predicate spelling.
     pub name: &'static str,
+    /// Permitted subject and object combinations.
     pub allowed_pairs: &'static [(EndpointPattern, EndpointPattern)],
+    /// Whether callers can use this predicate directly.
     pub public: bool,
+    /// Whether only one value can hold in a source scope at a time.
     pub singleton: bool,
+    /// Group used in the relationship catalog.
     pub category: &'static str,
 }
 
 impl EdgeType {
+    /// All supported predicates.
     pub const ALL: [EdgeType; 28] = [
         Self::DefinedIn,
         Self::DeployedTo,
@@ -601,6 +728,7 @@ impl EdgeType {
         Self::RelatedTo,
     ];
 
+    /// Returns the rules for this predicate.
     pub const fn spec(self) -> EdgeTypeSpec {
         use EndpointPattern as P;
         use EntityLabel as E;
@@ -881,6 +1009,7 @@ impl EdgeType {
         }
     }
 
+    /// Checks both labels in subject to object order.
     pub const fn allows_endpoints(self, subject: EntityLabel, object: EntityLabel) -> bool {
         let pairs = self.spec().allowed_pairs;
         let mut i = 0;
@@ -894,6 +1023,7 @@ impl EdgeType {
         false
     }
 
+    /// Looks up a canonical predicate name.
     pub fn from_name(name: &str) -> Option<Self> {
         let mut i = 0;
         while i < Self::ALL.len() {
@@ -907,36 +1037,59 @@ impl EdgeType {
     }
 }
 
+/// Kind of note that expands into graph operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordType {
+    /// A convention for future work.
     Preference,
+    /// A rule for a scope.
     Policy,
+    /// Symptoms to recognize in future failures.
     BugPattern,
+    /// A remedy for a known problem.
     Fix,
+    /// Evidence that a remedy worked.
     Verification,
+    /// A choice and the reasons for it.
     Decision,
+    /// Findings from examining a problem.
     Investigation,
+    /// A clue that distinguishes a failure.
     DiagnosticSignal,
+    /// Steps for completing a task.
     Workflow,
+    /// Context about a product capability.
     FeatureNote,
+    /// Context about a running service.
     ServiceNote,
+    /// Operational instructions.
     RunbookNote,
+    /// Context about a connection between systems.
     IntegrationNote,
+    /// What happened during an incident.
     IncidentSummary,
+    /// Pointer to supporting documentation.
     DocReference,
 }
 
+/// Mapping between a note and its graph representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordTypeSpec {
+    /// Note described by this mapping.
     pub record_type: RecordType,
+    /// Name accepted by the record interface.
     pub name: &'static str,
+    /// Entity label that anchors the note.
     pub anchor_label: EntityLabel,
+    /// Relationship emitted by the record operation.
     pub emits_predicate: Option<EdgeType>,
+    /// Context family that retrieves the note.
     pub reader_include: Option<&'static str>,
 }
 
 impl RecordType {
+    /// All supported note kinds.
     pub const ALL: [RecordType; 15] = [
         Self::Preference,
         Self::Policy,
@@ -955,6 +1108,7 @@ impl RecordType {
         Self::DocReference,
     ];
 
+    /// Returns the mapping for this note kind.
     pub const fn spec(self) -> RecordTypeSpec {
         match self {
             Self::Preference => RecordTypeSpec {

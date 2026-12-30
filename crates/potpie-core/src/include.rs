@@ -9,16 +9,27 @@ use crate::ranking::CoverageStatus;
 /// One family of context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Include {
+    /// Source code in a checkout.
     Code,
+    /// Rules and preferences for edits.
     CodingPreferences,
+    /// Decisions that apply to the task.
     Decisions,
+    /// Documentation context.
     Docs,
+    /// Feature context.
     Features,
+    /// Services and their deployment relationships.
     InfraTopology,
+    /// Ownership information.
     Owners,
+    /// Similar failures and fixes.
     PriorBugs,
+    /// Graph facts without a predicate filter.
     RawGraph,
+    /// Passages from imported documents.
     Resources,
+    /// Recent events and changes.
     Timeline,
 }
 
@@ -27,6 +38,7 @@ pub enum Include {
 pub enum Reads {
     /// The claims with one of these predicates.
     Claims(&'static [&'static str]),
+    /// Read claims regardless of predicate.
     AllClaims,
     /// The passages of stored documents.
     Documents,
@@ -136,14 +148,17 @@ impl Include {
         }
     }
 
+    /// Returns the request spelling of this family.
     pub const fn as_str(self) -> &'static str {
         self.spec().name
     }
 
+    /// Looks up a named context family.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|one| one.as_str() == name)
     }
 
+    /// Identifies the records needed to populate this family.
     pub const fn reads(self) -> Reads {
         self.spec().reads
     }
@@ -224,21 +239,34 @@ fn names(raw: &[String]) -> Vec<String> {
 /// What the caller is about to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
+    /// Diagnose a failure.
     Debugging,
+    /// Look up a definition.
     Definition,
+    /// Find documentation.
     Docs,
+    /// Work on a feature.
     Feature,
+    /// Learn an unfamiliar codebase.
     Onboarding,
+    /// Operate a deployed system.
     Operations,
+    /// Plan a change.
     Planning,
+    /// Restructure existing code.
     Refactor,
+    /// Evaluate a proposed change.
     Review,
+    /// Assess security concerns.
     Security,
+    /// Write or run tests.
     Test,
+    /// Use the fallback when the intent is absent or unknown.
     Unknown,
 }
 
 impl Intent {
+    /// Task intents including the fallback.
     pub const ALL: [Self; 12] = [
         Self::Debugging,
         Self::Definition,
@@ -254,6 +282,7 @@ impl Intent {
         Self::Unknown,
     ];
 
+    /// Returns the request spelling of this intent.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Debugging => "debugging",
@@ -279,6 +308,7 @@ impl Intent {
             .unwrap_or(Self::Unknown)
     }
 
+    /// Chooses context families when the request omits an explicit list.
     pub const fn default_includes(self) -> &'static [Include] {
         use Include::*;
         match self {

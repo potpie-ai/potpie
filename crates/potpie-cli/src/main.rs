@@ -54,10 +54,15 @@ use crate::setup::SetupArgs;
 use crate::skills::SkillsCmd;
 use crate::telemetry::TelemetryCmd;
 
+/// The command completed successfully.
 pub const EXIT_OK: i32 = 0;
+/// Invalid input, cancellation, or a failed post-commit check.
 pub const EXIT_VALIDATION: i32 = 1;
+/// A required service or capability was unavailable.
 pub const EXIT_UNAVAILABLE: i32 = 2;
+/// The command returned a partial result.
 pub const EXIT_DEGRADED: i32 = 3;
+/// The caller lacks valid credentials or permission.
 pub const EXIT_AUTH: i32 = 4;
 
 #[derive(Debug, Parser)]
