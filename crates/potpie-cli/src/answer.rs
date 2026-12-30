@@ -47,7 +47,8 @@ impl From<Value> for Answer {
 }
 
 /// The answer of `search` or `resolve`. A person reads one line for each item,
-/// because the whole answer also says how each family was read.
+/// because the whole answer also says how each family was read. Its score tells
+/// a close match from the nearest of nothing.
 pub fn found(json: Value) -> Answer {
     let items = json["items"].as_array().map(Vec::as_slice);
     let line = |item: &Value| {
@@ -56,6 +57,19 @@ pub fn found(json: Value) -> Answer {
         let names = ["fact", "description", "text", "snippet", "summary", "title"];
         let said = names.iter().find_map(|name| text(name));
         let said = said.or(item["candidate_key"].as_str()).unwrap_or_default();
+        // A record whose summary is its description says it twice.
+        let said = match said.split_once(" • ") {
+            Some((first, second)) if first == second => first,
+            _ => said,
+        };
+        // One record can make several claims with the same words, such as the
+        // bug and the fix of a `fix`, so a claim also names its two ends.
+        let said = match (text("subject_key"), text("predicate"), text("object_key")) {
+            (Some(subject), Some(predicate), Some(object)) => {
+                format!("{subject} {predicate} {object} · {said}")
+            }
+            _ => said.to_owned(),
+        };
         let place = match (text("path"), &payload["line"]) {
             (Some(path), Value::Number(line)) => Some(format!("{path}:{line}")),
             (path, _) => path
@@ -64,7 +78,12 @@ pub fn found(json: Value) -> Answer {
                 .map(str::to_owned),
         };
         let family = item["include"].as_str().unwrap_or_default();
-        let place = place.map(|place| format!(" ({place})")).unwrap_or_default();
+        let score = item["score"].as_f64().map(|score| format!("{score:.2}"));
+        let place: Vec<_> = place.into_iter().chain(score).collect();
+        let place = match place.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", place.join(", ")),
+        };
         let said: Vec<_> = said.split_whitespace().collect();
         format!("[{family}] {}{place}", said.join(" "))
     };
@@ -463,15 +482,27 @@ mod tests {
 
     #[test]
     fn a_person_reads_one_line_for_each_item() {
+        let fix = |predicate: &str, subject: &str, object: &str| {
+            let fact = "Fixed the loop • Fixed the loop";
+            let claim = json!({ "subject_key": subject, "predicate": predicate, "object_key": object, "fact": fact });
+            json!({ "include": "prior_bugs", "score": 0.712, "payload": claim })
+        };
         let answer = found(json!({
             "items": [
-                { "include": "decisions", "payload": { "fact": "a", "source_refs": ["pr:1"] } },
+                { "include": "decisions", "score": 0.3, "payload": { "fact": "a • b", "source_refs": ["pr:1"] } },
                 { "include": "code", "payload": { "path": "b.py", "line": 3, "snippet": "x\n y" } },
+                fix("REPRODUCES", "bug_pattern:loop", "service:auth"),
+                fix("RESOLVED", "fix:loop", "bug_pattern:loop"),
             ],
             "unsupported_includes": [{ "name": "wish", "reason": "unknown_include" }],
         }));
-        let shown = "[decisions] a (pr:1)\n[code] x y (b.py:3)";
-        assert_eq!(answer.shown, Some(shown.into()));
+        let shown = [
+            "[decisions] a • b (pr:1, 0.30)",
+            "[code] x y (b.py:3)",
+            "[prior_bugs] bug_pattern:loop REPRODUCES service:auth · Fixed the loop (0.71)",
+            "[prior_bugs] fix:loop RESOLVED bug_pattern:loop · Fixed the loop (0.71)",
+        ];
+        assert_eq!(answer.shown, Some(shown.join("\n").into()));
         assert_eq!(answer.notes, ["not read: wish"]);
         assert_eq!(found(json!({})).shown, Some("nothing found".into()));
     }
