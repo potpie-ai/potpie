@@ -1488,7 +1488,10 @@ fn upgrade_v4_file(db_path: &Path) -> Result<(), StoreError> {
     }
 
     // Fsync the completed temp DB before touching the old file.
-    fs::File::open(&tmp_path)
+    fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&tmp_path)
         .and_then(|f| f.sync_all())
         .map_err(|e| StoreError::Internal(format!("sync {}: {e}", tmp_path.display())))?;
 
@@ -1527,6 +1530,7 @@ fn upgrade_v4_file(db_path: &Path) -> Result<(), StoreError> {
             db_path.display()
         ))
     })?;
+    #[cfg(unix)]
     if let Some(parent) = db_path.parent() {
         fs::File::open(parent)
             .and_then(|d| d.sync_all())
