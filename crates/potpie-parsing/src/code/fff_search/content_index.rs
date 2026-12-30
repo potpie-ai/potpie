@@ -1,9 +1,11 @@
 use super::{ContentIndex, ContentSearchResult, IndexedFileContent};
 
+/// Collects supplied documents into an in-memory line index.
 pub fn build_content_index(files: Vec<IndexedFileContent>) -> ContentIndex {
     ContentIndex { files }
 }
 
+/// Ranks case-insensitive phrase matches before lines containing all terms and returns at most `limit` hits.
 pub fn search_content(index: &ContentIndex, query: &str, limit: usize) -> Vec<ContentSearchResult> {
     let query = query.trim().to_lowercase();
     if query.is_empty() || limit == 0 {

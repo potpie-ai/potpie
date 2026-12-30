@@ -26,25 +26,36 @@ use crate::ontology::{
 /// The longest summary an entity keeps, before the ellipsis.
 const MAX_SUMMARY_CHARS: usize = 320;
 
+/// Why a semantic request cannot be planned.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MutationValidationError {
+    /// The caller targets a different graph contract.
     #[error("unsupported graph_contract_version: {0:?} (supported: {GRAPH_CONTRACT_VERSION})")]
     UnsupportedContractVersion(String),
+    /// One operation violates a validation rule.
     #[error("op[{index}]: {code}: {message}")]
     OperationInvalid {
+        /// Position within the operation list.
         index: usize,
+        /// Stable validation rule identifier.
         code: &'static str,
+        /// Explanation of the invalid input.
         message: String,
     },
+    /// A request needs at least one operation.
     #[error("mutation request has no operations")]
     EmptyOperations,
 }
 
+/// Review risk assigned to a proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MutationRisk {
+    /// Routine change.
     Low,
+    /// Change with intermediate risk.
     Medium,
+    /// Change with elevated risk.
     High,
 }
 
@@ -100,13 +111,17 @@ fn named<'de, D: Deserializer<'de>>(
     })
 }
 
+/// Origin and authority of a supporting observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct EvidenceRef {
+    /// Location of the supporting material.
     #[serde(alias = "ref", deserialize_with = "trimmed")]
     pub source_ref: String,
+    /// How much authority the source carries.
     #[serde(default)]
     pub authority: Option<SourceAuthority>,
+    /// Additional source attributes.
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
@@ -128,19 +143,26 @@ impl Serialize for EvidenceRef {
     }
 }
 
+/// An existing or proposed entity in an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct GraphEntityRef {
+    /// Canonical entity identity.
     #[serde(deserialize_with = "trimmed")]
     pub key: String,
+    /// Ontology label for the entity.
     #[serde(rename = "type", default)]
     pub entity_type: Option<EntityLabel>,
+    /// Display name.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub name: Option<String>,
+    /// Short description for lists.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub summary: Option<String>,
+    /// Full description for readers.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub description: Option<String>,
+    /// Additional entity attributes.
     #[serde(default)]
     pub properties: BTreeMap<String, serde_json::Value>,
 }
@@ -171,87 +193,116 @@ impl GraphEntityRef {
     }
 }
 
+/// One requested graph change before planning.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticMutation {
+    /// Change to perform.
     pub op: SemanticMutationOp,
+    /// Entity the operation acts on.
     #[serde(default)]
     pub subject: Option<GraphEntityRef>,
+    /// Target of the relationship.
     #[serde(default)]
     pub object: Option<GraphEntityRef>,
+    /// Relation between the endpoints.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub predicate: Option<String>,
+    /// Content to assert.
     #[serde(default)]
     pub value: Option<serde_json::Value>,
+    /// How the information became known.
     #[serde(default)]
     pub truth: Option<TruthClass>,
+    /// Estimated certainty of the assertion.
     #[serde(default)]
     pub confidence: Option<f64>,
+    /// Explanation for readers.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub description: Option<String>,
+    /// Deployment context.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub environment: Option<String>,
+    /// Graph partition for the operation.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub subgraph: Option<String>,
+    /// Sources supporting this change.
     #[serde(default)]
     pub evidence: Vec<EvidenceRef>,
+    /// Start of the proposed validity period.
     #[serde(default, deserialize_with = "moment", serialize_with = "as_moment")]
     pub valid_from: Option<UtcMicros>,
+    /// Scheduled end of validity.
     #[serde(default, deserialize_with = "moment", serialize_with = "as_moment")]
     pub valid_until: Option<UtcMicros>,
+    /// When the source observed the fact.
     #[serde(default, deserialize_with = "moment", serialize_with = "as_moment")]
     pub observed_at: Option<UtcMicros>,
+    /// When the event took place.
     #[serde(default, deserialize_with = "moment", serialize_with = "as_moment")]
     pub occurred_at: Option<UtcMicros>,
+    /// Action recorded for an event.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub verb: Option<String>,
+    /// Why the operation is necessary.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub reason: Option<String>,
+    /// Replacement for the superseded value.
     #[serde(default)]
     pub superseded_by: Option<GraphEntityRef>,
+    /// Fields to change on the entity.
     #[serde(default)]
     pub patch: BTreeMap<String, serde_json::Value>,
     /// Which claims a correction means, if its ends do not say it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_claim_keys: Vec<String>,
+    /// Exact claim incarnations to modify.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_claim_record_ids: Vec<String>,
+    /// Restrict the target to this source system.
     #[serde(
         default,
         deserialize_with = "trimmed_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub target_source_system: Option<String>,
+    /// Restrict the target to this source reference.
     #[serde(
         default,
         deserialize_with = "trimmed_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub target_source_ref: Option<String>,
+    /// Reject a stale entity edit against another version.
     #[serde(
         default,
         deserialize_with = "trimmed_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub expected_entity_version: Option<String>,
+    /// State expected before the transition.
     #[serde(
         default,
         deserialize_with = "trimmed_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub from_state: Option<String>,
+    /// State after the transition.
     #[serde(
         default,
         deserialize_with = "trimmed_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub to_state: Option<String>,
+    /// Identifiers assigned by external systems.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub external_ids: BTreeMap<String, serde_json::Value>,
     /// Who did what an event reports, to what, and what it mentions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<GraphEntityRef>,
+    /// Entities affected by the operation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<GraphEntityRef>,
+    /// Entities referenced in the event.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<GraphEntityRef>,
     /// Facts about the claim itself, such as its code scope.
@@ -275,29 +326,40 @@ impl SemanticMutation {
     }
 }
 
+/// Attribution for a submitted proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MutationActor {
+    /// Interface that submitted the operation.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub surface: Option<String>,
+    /// Agent environment that submitted it.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub harness: Option<String>,
+    /// User responsible for the request.
     #[serde(default, deserialize_with = "trimmed_or_none")]
     pub user: Option<String>,
 }
 
+/// Ordered changes for one pot and their preconditions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticMutationRequest {
+    /// Destination pot.
     pub pot_id: String,
+    /// Version of the rules the caller expects.
     #[serde(default)]
     pub graph_contract_version: Option<String>,
+    /// Changes to validate together.
     pub operations: Vec<SemanticMutation>,
+    /// Caller token for retries of the same request.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Identity of the submitting actor.
     #[serde(default)]
     pub created_by: MutationActor,
     /// Who approved the write in advance. Only the host sets it.
     #[serde(skip_deserializing)]
     pub approved_by: Option<String>,
+    /// Graph partition versions assumed by the caller.
     #[serde(default)]
     pub expected_subgraph_versions: BTreeMap<String, u64>,
 }
@@ -305,40 +367,59 @@ pub struct SemanticMutationRequest {
 /// Structural entity write in a lowered `MutationBatch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityUpsert {
+    /// Canonical key to create or update.
     pub entity_key: String,
+    /// Ontology labels for the resulting entity.
     pub labels: Vec<EntityLabel>,
+    /// Values to persist on the entity.
     pub properties: BTreeMap<String, serde_json::Value>,
 }
 
 /// Structural claim / edge write in a lowered `MutationBatch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EdgeUpsert {
+    /// Relationship to create or update.
     pub edge_type: String,
+    /// Subject of the relationship.
     pub from_entity_key: String,
+    /// Object of the relationship.
     pub to_entity_key: String,
+    /// Attributes of the relationship.
     pub properties: BTreeMap<String, serde_json::Value>,
 }
 
 /// A claim that a correction ends, before and after it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosedClaim {
+    /// Incarnation affected by this change.
     pub record_id: String,
+    /// Logical claim identity.
     pub claim_key: String,
+    /// State expected before applying the change.
     pub before: ClaimInterval,
+    /// State to persist.
     pub after: ClaimInterval,
 }
 
 /// Structural invalidation targeting an edge or entity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidationOp {
+    /// Entity to invalidate.
     pub target_entity_key: Option<String>,
+    /// Relationship to invalidate.
     pub target_edge: Option<(String, String, String)>,
+    /// Why the existing value no longer holds.
     pub reason: String,
+    /// Key of the replacement entity.
     pub superseded_by_key: Option<String>,
+    /// End of the old validity interval.
     pub valid_to: UtcMicros,
+    /// Logical claim that replaces the old one.
     pub replacement_claim_key: Option<String>,
+    /// Logical claims affected by the invalidation.
     #[serde(default)]
     pub target_claim_keys: Vec<String>,
+    /// Exact incarnations selected at planning time.
     #[serde(default)]
     pub target_claim_record_ids: Vec<String>,
     /// What the write does to these claims.
@@ -347,10 +428,13 @@ pub struct InvalidationOp {
     /// Narrows the target to the claims of one environment and source.
     #[serde(default)]
     pub environment: Option<String>,
+    /// Partition affected by the invalidation.
     #[serde(default)]
     pub subgraph: Option<String>,
+    /// Originating system used to narrow the selection.
     #[serde(default)]
     pub source_system: Option<String>,
+    /// Source identity used to narrow the selection.
     #[serde(default)]
     pub source_ref: Option<String>,
 }
@@ -392,8 +476,11 @@ impl InvalidationOp {
 /// Marks an open claim whose evidence changed (`DOC-5`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewMark {
+    /// Incarnation requiring review.
     pub record_id: String,
+    /// Logical claim requiring review.
     pub claim_key: String,
+    /// Why automatic resolution was insufficient.
     pub reason: String,
     /// The chunks that changed.
     pub refs: Vec<String>,
@@ -402,19 +489,25 @@ pub struct ReviewMark {
 /// Backend-bound canonical mutation batch produced by lowering semantic mutations.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MutationBatch {
+    /// Entities to insert or update.
     #[serde(default)]
     pub entity_upserts: Vec<EntityUpsert>,
+    /// Relationships to insert or update.
     #[serde(default)]
     pub edge_upserts: Vec<EdgeUpsert>,
+    /// Values to retire or close.
     #[serde(default)]
     pub invalidations: Vec<InvalidationOp>,
+    /// Incarnation choices fixed by planning.
     #[serde(default)]
     pub claim_resolutions: Vec<ClaimWriteResolution>,
+    /// Issues requiring human review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<ReviewMark>,
 }
 
 impl MutationBatch {
+    /// Returns whether the batch contains work to apply.
     pub fn has_work(&self) -> bool {
         !self.entity_upserts.is_empty()
             || !self.edge_upserts.is_empty()

@@ -12,11 +12,27 @@
 //!
 //! **Known gap:** `bare_clone` still clones repositories for the Python module.
 //! The plan moves cloning to the host.
+//!
+//! # Search supplied text without walking a checkout
+//!
+//! ```
+//! use parsing_rs::{build_content_index, search_content, IndexedFileContent};
+//!
+//! let index = build_content_index(vec![IndexedFileContent {
+//!     path: "config.toml".into(),
+//!     content: "[client]\nretry_limit = 3".into(),
+//! }]);
+//! let hits = search_content(&index, "RETRY_LIMIT", 1);
+//! assert_eq!(hits[0].line, 2);
+//! assert_eq!(hits[0].path, "config.toml");
+//! ```
 
+/// Optional Python extension built with the `python` feature.
 #[cfg(feature = "python")]
 pub mod bindings;
 mod code;
 pub mod documents;
+/// Workspace file discovery and traversal errors.
 pub mod workspace;
 
 #[cfg(feature = "python")]

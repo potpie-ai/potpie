@@ -42,12 +42,14 @@ struct Pot {
     embedder: Option<(String, usize)>,
 }
 
+/// In-process document store and search index with no disk persistence.
 #[derive(Debug, Default)]
 pub struct MemoryResourceStore {
     pots: Mutex<BTreeMap<String, Pot>>,
 }
 
 impl MemoryResourceStore {
+    /// Creates an empty document store.
     pub fn new() -> Self {
         Self::default()
     }

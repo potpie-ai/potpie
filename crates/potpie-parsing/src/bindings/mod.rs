@@ -5,10 +5,26 @@ mod workspace_search;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 
-create_exception!(parsing_rs, GitRepositoryNotFoundError, PyException);
-create_exception!(parsing_rs, GitRefNotFoundError, PyException);
-create_exception!(parsing_rs, GitParseError, PyException);
+create_exception!(
+    parsing_rs,
+    GitRepositoryNotFoundError,
+    PyException,
+    "Git could not open or clone the repository."
+);
+create_exception!(
+    parsing_rs,
+    GitRefNotFoundError,
+    PyException,
+    "The requested Git ref is invalid or unavailable."
+);
+create_exception!(
+    parsing_rs,
+    GitParseError,
+    PyException,
+    "Git returned a tree entry the parser could not decode."
+);
 
+/// Python entry points and return types for the native parser.
 #[pyo3::prelude::pymodule]
 pub mod parsing_rs {
     use pyo3::prelude::*;
@@ -40,68 +56,95 @@ pub mod parsing_rs {
     #[pymodule_export]
     use git::FileEntry;
 
+    /// One definition or reference found in source text.
     #[pyo3::pyclass]
     #[derive(Clone, Debug, PartialEq)]
     pub struct TagPayload {
+        /// `def` for a definition or `ref` for a reference.
         #[pyo3(get, set)]
         pub kind: String,
+        /// Syntax category of the symbol, such as `method`.
         #[pyo3(get, set)]
         pub tag_type: String,
+        /// Identifier as written.
         #[pyo3(get, set)]
         pub name: String,
+        /// Zero-based starting row.
         #[pyo3(get, set)]
         pub line: u32,
+        /// Zero-based final row.
         #[pyo3(get, set)]
         pub end_line: u32,
+        /// Start offset in bytes.
         #[pyo3(get, set)]
         pub byte_start: usize,
+        /// Exclusive end offset in bytes.
         #[pyo3(get, set)]
         pub byte_end: usize,
     }
 
+    /// Source graph node exposed to Python.
     #[pyo3::pyclass]
     #[derive(Clone, Debug, PartialEq)]
     pub struct NodePayload {
+        /// Identity used by relationship endpoints.
         #[pyo3(get, set)]
         pub id: String,
+        /// Classification of this node.
         #[pyo3(get, set)]
         pub node_type: String,
+        /// File that contains the node.
         #[pyo3(get, set)]
         pub file: String,
+        /// First source row.
         #[pyo3(get, set)]
         pub line: u32,
+        /// Final source row.
         #[pyo3(get, set)]
         pub end_line: u32,
+        /// Name used in the graph.
         #[pyo3(get, set)]
         pub name: String,
+        /// Enclosing class, if known.
         #[pyo3(get, set)]
         pub class_name: Option<String>,
+        /// Source excerpt, if retained.
         #[pyo3(get, set)]
         pub text: Option<String>,
     }
 
+    /// Directed link in an extracted source graph.
     #[pyo3::pyclass]
     #[derive(Clone, Debug, PartialEq)]
     pub struct RelationshipPayload {
+        /// ID of the originating node.
         #[pyo3(get, set)]
         pub source_id: String,
+        /// ID of the destination node.
         #[pyo3(get, set)]
         pub target_id: String,
+        /// Kind of connection between the nodes.
         #[pyo3(get, set)]
         pub relationship_type: String,
+        /// Identifier responsible for the link, if known.
         #[pyo3(get, set)]
         pub ident: Option<String>,
+        /// First row of the reference.
         #[pyo3(get, set)]
         pub ref_line: Option<u32>,
+        /// Last row of the reference.
         #[pyo3(get, set)]
         pub end_ref_line: Option<u32>,
     }
 
+    /// Extracted repository graph returned to Python.
     #[pyo3::pyclass]
     #[derive(Clone, Debug, PartialEq)]
     pub struct GraphPayload {
+        /// Files and symbols discovered in the checkout.
         #[pyo3(get)]
         pub nodes: Vec<NodePayload>,
+        /// Links between node IDs.
         #[pyo3(get)]
         pub relationships: Vec<RelationshipPayload>,
     }

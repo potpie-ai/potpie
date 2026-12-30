@@ -6,11 +6,16 @@ use std::path::{Path, PathBuf};
 
 const BINARY_SAMPLE_SIZE: usize = 8192;
 
+/// Text file accepted by the workspace scan.
 #[derive(Debug, Clone)]
 pub struct CodeFile {
+    /// Filesystem path used to read the file.
     pub path: PathBuf,
+    /// Path relative to the scan root.
     pub relative_path: String,
+    /// Suffix without the dot, or an empty string.
     pub extension: String,
+    /// Contents decoded with replacement for invalid UTF-8.
     pub text: String,
 }
 
@@ -45,6 +50,7 @@ fn read_code_file(path: PathBuf, repo_path: &Path) -> Option<CodeFile> {
     })
 }
 
+/// Reads workspace text files in parallel and skips binary or unreadable files.
 pub fn create_code_indexes(repo_dir: &str) -> Result<Vec<CodeFile>, WorkspaceWalkError> {
     let repo_path = Path::new(repo_dir);
     let paths = workspace_files(repo_path)?;
@@ -58,6 +64,7 @@ pub fn create_code_indexes(repo_dir: &str) -> Result<Vec<CodeFile>, WorkspaceWal
     Ok(files)
 }
 
+/// Lists the paths that pass the text file scan.
 pub fn get_text_files(repo_dir: &str) -> Result<Vec<PathBuf>, WorkspaceWalkError> {
     Ok(create_code_indexes(repo_dir)?
         .into_iter()
@@ -65,6 +72,7 @@ pub fn get_text_files(repo_dir: &str) -> Result<Vec<PathBuf>, WorkspaceWalkError
         .collect())
 }
 
+/// Runs the callback in parallel on each accepted text file.
 pub fn process_files_parallel<F, R>(
     repo_dir: &str,
     processor: F,

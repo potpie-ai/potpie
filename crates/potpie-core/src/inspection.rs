@@ -10,7 +10,9 @@ use std::collections::{BTreeSet, HashSet};
 use crate::claims::{ClaimRow, UtcMicros};
 use crate::identity::short_entity_key;
 
+/// Upper bound on entities in one graph drawing.
 pub const MAX_NODES: usize = 2000;
+/// Upper bound on relationships in one graph drawing.
 pub const MAX_EDGES: usize = 4000;
 const MAX_DEPTH: i64 = 4;
 
@@ -54,6 +56,7 @@ const fn bounded_edges(requested: i64) -> usize {
 /// The claims that a drawing keeps.
 #[derive(Debug, Default)]
 pub struct Drawn {
+    /// Relationships retained after applying the bounds.
     pub claims: Vec<ClaimRow>,
     /// Whether a bound left something out (INS-4).
     pub truncated: bool,
@@ -62,6 +65,7 @@ pub struct Drawn {
 /// A walk out from one entity.
 #[derive(Debug, Clone)]
 pub struct Walk {
+    /// Entity key where traversal starts.
     pub root: String,
     /// Whether it follows claims from their subject to their object.
     pub outward: bool,
