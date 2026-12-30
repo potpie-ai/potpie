@@ -674,16 +674,15 @@ mod tests {
     /// CLI-1: scripts for the Python CLI find every command and flag.
     #[test]
     fn every_command_and_flag_of_the_python_cli_is_here() {
-        // The contract is in the repository, outside the published crate.
+        // The contract is in the repository, outside the published crate. The test
+        // skips only where the repository's contracts are absent.
         let contract = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/contracts/cli_surface.json"
         );
         let Ok(python) = std::fs::read_to_string(contract) else {
-            assert!(
-                !Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.git")).exists(),
-                "{contract} is missing"
-            );
+            let contracts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts");
+            assert!(!Path::new(contracts).is_dir(), "{contract} is missing");
             return;
         };
         let python: BTreeMap<String, Surface> = serde_json::from_str(&python).unwrap();
