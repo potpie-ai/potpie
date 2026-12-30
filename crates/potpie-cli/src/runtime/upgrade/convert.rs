@@ -59,6 +59,7 @@ impl Document {
             && self.mutation_receipts.is_empty()
             && self.strays.is_empty()
             && self.others.is_empty()
+            && self.partial.is_empty()
             && !self.has_journal()
     }
 

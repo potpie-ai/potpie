@@ -7,7 +7,7 @@ use super::*;
 /// Takes the place of the Python that reads a graph. The old graph files of
 /// these tests are JSON documents. One that stands beside the main file, as the
 /// log of Ladybug and of FalkorDB does, comes first.
-fn reader(folder: &Path) -> PathBuf {
+pub(super) fn reader(folder: &Path) -> PathBuf {
     let path = folder.join("reader");
     let script = "#!/bin/sh\nfor output; do :; done\n[ \"$2\" = -c ] && exit 0\ncat > /dev/null\n\
                   for one in \"$4.wal\" \"${4%/*}/appendonlydir/log\" \"$4\"; do\n\

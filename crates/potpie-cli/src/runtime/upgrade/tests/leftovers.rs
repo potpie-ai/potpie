@@ -52,6 +52,73 @@ fn a_backup_goes_when_the_new_stores_have_everything() {
     assert!(home.join("graph.json").is_dir());
 }
 
+/// The graph of a backend that the settings do not name. Release 2.0.2 made an
+/// empty one beside any other backend, and only that one can go.
+#[cfg(unix)]
+#[test]
+fn a_backup_stays_while_another_graph_has_something() {
+    let outside = tempfile::tempdir().unwrap();
+    let reader = paths::reader(outside.path());
+    let empty = serde_json::json!({
+        "schema_version": 1, "rows": [], "labels": [], "entity_properties": [],
+        "graph_revisions": {}, "mutation_receipts": [],
+        "graph_journal": { "type": "map", "value": {} },
+    });
+    let with = |name: &str, value: Value| {
+        let mut graph = empty.clone();
+        graph[name] = value;
+        graph.to_string()
+    };
+    let pots = serde_json::json!({ "type": "map", "value": { POT_3: {} } });
+    let journal = serde_json::json!({ "type": "map", "value": { "entries": pots } });
+    let texts = [
+        (true, empty.to_string()),
+        (true, "{}".to_owned()),
+        (
+            false,
+            with("partial", serde_json::json!(["2 nodes OwnNote"])),
+        ),
+        (
+            false,
+            with("graph_revisions", serde_json::json!({ POT_3: 7 })),
+        ),
+        (false, with("mutation_receipts", serde_json::json!([{}]))),
+        (false, with("graph_journal", journal)),
+        (false, "{\"rows\": [".to_owned()),
+    ];
+    for other in ["context_graph/ladybug.db"] {
+        for (is_empty, text) in &texts {
+            let dir = home("2.1.0");
+            let home = dir.path();
+            let settings = |backend: &str| {
+                let settings = serde_json::json!({ "backend": backend }).to_string();
+                fs::write(home.join(CONFIG_FILENAME), settings).unwrap();
+            };
+            fs::create_dir_all(home.join("context_graph")).unwrap();
+            if other == "graph.json" {
+                let used = home.join("context_graph/ladybug.db");
+                fs::rename(home.join("graph.json"), used).unwrap();
+                settings("ladybug");
+            } else {
+                settings("embedded");
+            }
+            fs::write(home.join(other), text).unwrap();
+            let report = upgrade(home, Some(&reader), &no_env).unwrap().unwrap();
+            assert_eq!(report.claims, 9, "{other}: {text}");
+            let only = &report.only_in_backup;
+            if *is_empty {
+                assert_eq!(*only, Vec::<String>::new(), "{other}: {text}");
+                assert_no_backup(home);
+                continue;
+            }
+            let expected = format!("{other}, the graph of another backend");
+            assert_eq!(*only, [expected], "{other}: {text}");
+            let kept = fs::read_to_string(report.backup.as_ref().unwrap().join(other));
+            assert_eq!(kept.unwrap(), *text);
+        }
+    }
+}
+
 #[test]
 fn a_backup_stays_while_something_is_only_there() {
     let resources = format!("resources/{}", pot_dir_name(POT_3));
