@@ -28,8 +28,10 @@ from potpie_context_engine.application.readers._common import (
     claim_corroboration,
     claim_payload,
     claim_semantic_similarity,
-    coverage_status_from_count,
+    best_similarity,
+    coverage_status_for,
     dedupe_claim_rows,
+    keep_relevant_rows,
     rank_candidates,
     row_in_anchor_set,
     service_anchor_keys,
@@ -92,6 +94,33 @@ class PriorBugsReader:
             )
             rows = dedupe_claim_rows([*rows, *scoped_rows])
         rows = self._expand_bug_neighborhood(req, rows=rows, anchor_keys=anchor_keys)
+        # Scope links come from every fetched row: a fix stays in scope through
+        # its symptom even when the symptom itself is cut as irrelevant.
+        bug_scope = _bug_scope_overlaps(rows, anchor_keys=anchor_keys)
+        fix_bug = _fix_bug_index(rows)
+        in_scope = [
+            row
+            for row in rows
+            if row.predicate != "VERIFIED"
+            and not (
+                anchor_keys
+                and _scope_overlap(
+                    row, anchor_keys=anchor_keys, bug_scope=bug_scope, fix_bug=fix_bug
+                )
+                == 0.0
+            )
+        ]
+        best = best_similarity(in_scope)
+        # Off-scope rows must not set the relevance floor. Verifications are
+        # evidence about a fix, not answers of their own: they stay with any
+        # fix that stays, whatever their own similarity.
+        kept = keep_relevant_rows(in_scope, req, group=_bug_key_for_row)
+        kept_fixes = {key for row in kept if (key := _fix_key_for_row(row))}
+        rows = kept + [
+            row
+            for row in rows
+            if row.predicate == "VERIFIED" and _fix_key_for_row(row) in kept_fixes
+        ]
 
         # Verification-count lookup: a Fix with two VERIFIED claims
         # (different sources) beats a Fix with none. Rather than re-
@@ -137,8 +166,6 @@ class PriorBugsReader:
         )
 
         candidates: list[Candidate] = []
-        bug_scope = _bug_scope_overlaps(rows, anchor_keys=anchor_keys)
-        fix_bug = _fix_bug_index(rows)
         for row in rows:
             if row.predicate == "VERIFIED":
                 # Verifications fold into their target Fix's score; not
@@ -179,10 +206,14 @@ class PriorBugsReader:
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
-            coverage_status=coverage_status_from_count(
-                found=len(ranked), requested=req.max_items
+            coverage_status=coverage_status_for(
+                items=ranked,
+                req=req,
+                match_mode=getattr(self.claim_query, "match_mode", None),
+                calibrated=getattr(self.claim_query, "scores_calibrated", False),
             ),
             meta={
+                "best_similarity": best,
                 "ranking_omitted": max(0, len(candidates) - len(ranked)),
                 "candidate_pool_unit": "claims",
                 "anchor_keys": list(anchor_keys),
@@ -446,6 +477,15 @@ def _fix_keys(rows: Iterable[ClaimRow]) -> list[str]:
         if fix_key:
             keys.add(fix_key)
     return sorted(keys)
+
+
+def _bug_key_for_row(row: ClaimRow) -> str | None:
+    """The bug a symptom or fix row is about, so a fix stays with its bug."""
+    if row.predicate == "REPRODUCES":
+        return row.subject_key
+    if row.predicate in {"RESOLVED", "ATTEMPTED_FIX_FAILED"}:
+        return row.object_key
+    return None
 
 
 def _fix_key_for_row(row: ClaimRow) -> str | None:

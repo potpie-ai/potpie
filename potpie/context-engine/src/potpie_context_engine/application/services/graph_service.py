@@ -1346,7 +1346,7 @@ def _coverage_dict(
         "view": view_name,
         "status": report.status,
         "completeness": metadata.get("completeness", "unknown"),
-        "page_status": report.status,
+        "page_status": report.page_status or report.status,
         "candidate_pool": report.candidate_pool,
         "candidate_pool_unit": metadata.get("candidate_pool_unit", "reader_candidates"),
         "best_relevance": report.best_relevance,

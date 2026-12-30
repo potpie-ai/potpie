@@ -18,8 +18,10 @@ from potpie_context_engine.application.readers._common import (
     claim_corroboration,
     claim_payload,
     claim_semantic_similarity,
-    coverage_status_from_count,
+    best_similarity,
+    coverage_status_for,
     dedupe_claim_rows,
+    keep_relevant_rows,
     rank_candidates,
     row_in_anchor_set,
     scoped_entity_keys,
@@ -48,6 +50,8 @@ class OwnersReader:
             include_anchor_entity_key=True,
         )
         rows = self._rows(req, anchor_keys=anchor_keys)
+        best = best_similarity(rows)
+        rows = _keep_relevant_owners(rows, req)
 
         candidates: list[Candidate] = []
         for row in rows:
@@ -72,10 +76,14 @@ class OwnersReader:
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
-            coverage_status=coverage_status_from_count(
-                found=len(ranked), requested=req.max_items
+            coverage_status=coverage_status_for(
+                items=ranked,
+                req=req,
+                match_mode=getattr(self.claim_query, "match_mode", None),
+                calibrated=getattr(self.claim_query, "scores_calibrated", False),
             ),
             meta={
+                "best_similarity": best,
                 "ranking_omitted": max(0, len(candidates) - len(ranked)),
                 "candidate_pool_unit": "claims",
                 "anchor_keys": list(anchor_keys),
@@ -124,6 +132,31 @@ class OwnersReader:
                 )
             )
         return dedupe_claim_rows(rows)
+
+
+def _keep_relevant_owners(rows: list[ClaimRow], req: ReadRequest) -> list[ClaimRow]:
+    """Rows relevant to the query, plus the memberships of owners that stayed.
+
+    An ownership row and the membership explaining it have different
+    subjects (the service, then the person), so they share no group. Each
+    row is judged on its own first; then a membership whose person or team
+    owns something that stayed comes back with it.
+    """
+    kept = {id(row) for row in keep_relevant_rows(rows, req, group=lambda _: None)}
+    owners = {
+        row.object_key
+        for row in rows
+        if id(row) in kept and row.predicate == "OWNED_BY"
+    }
+    return [
+        row
+        for row in rows
+        if id(row) in kept
+        or (
+            row.predicate == "MEMBER_OF"
+            and (row.subject_key in owners or row.object_key in owners)
+        )
+    ]
 
 
 def _scope_overlap(row: ClaimRow, *, anchor_keys: Iterable[str]) -> float:

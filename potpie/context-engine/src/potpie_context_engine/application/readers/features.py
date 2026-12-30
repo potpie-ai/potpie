@@ -19,8 +19,10 @@ from potpie_context_engine.application.readers._common import (
     claim_corroboration,
     claim_payload,
     claim_semantic_similarity,
-    coverage_status_from_count,
+    best_similarity,
+    coverage_status_for,
     dedupe_claim_rows,
+    keep_relevant_rows,
     rank_candidates,
     row_in_anchor_set,
     scoped_entity_keys,
@@ -49,6 +51,8 @@ class FeaturesReader:
             include_anchor_entity_key=True,
         )
         rows, budget_reached = self._rows(req, anchor_keys=anchor_keys)
+        best = best_similarity(rows)
+        rows = keep_relevant_rows(rows, req, group=_feature_key)
 
         candidates: list[Candidate] = []
         for row in rows:
@@ -73,10 +77,14 @@ class FeaturesReader:
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
-            coverage_status=coverage_status_from_count(
-                found=len(ranked), requested=req.max_items
+            coverage_status=coverage_status_for(
+                items=ranked,
+                req=req,
+                match_mode=getattr(self.claim_query, "match_mode", None),
+                calibrated=getattr(self.claim_query, "scores_calibrated", False),
             ),
             meta={
+                "best_similarity": best,
                 "anchor_keys": list(anchor_keys),
                 "scope": "anchors" if anchor_keys else "selected_pot",
                 "bounded_overview": True,
@@ -173,14 +181,17 @@ class FeaturesReader:
         return dedupe_claim_rows(rows), budget_reached
 
 
+def _feature_key(row: ClaimRow) -> str | None:
+    """The feature a row is about, so a matching feature keeps its location."""
+    if row.predicate == "PROVIDES":
+        return row.object_key
+    if row.predicate == "IMPLEMENTED_IN":
+        return row.subject_key
+    return None
+
+
 def _feature_keys(rows: Iterable[ClaimRow]) -> list[str]:
-    keys: set[str] = set()
-    for row in rows:
-        if row.predicate == "PROVIDES":
-            keys.add(row.object_key)
-        elif row.predicate == "IMPLEMENTED_IN":
-            keys.add(row.subject_key)
-    return sorted(keys)
+    return sorted({key for row in rows if (key := _feature_key(row))})
 
 
 def _scope_overlap(row: ClaimRow, *, anchor_keys: Iterable[str]) -> float:

@@ -143,6 +143,32 @@ def test_unsupported_threshold_has_one_separate_bounded_fallback(
     assert not result.effective_request["executed"]
 
 
+def test_decision_read_reports_threshold_unsupported_and_still_drops_far_rows():
+    service = service_with(
+        row("DECIDED", "decision:retry", "service:api", fact="retry on timeout"),
+        row("DECIDED", "decision:ui", "service:api", fact="frontend colours"),
+    )
+    result = service.read(
+        GraphReadRequest(
+            pot_id="p",
+            subgraph="decisions",
+            view="active_decisions",
+            query="timeout",
+            query_threshold=0.5,
+        )
+    )
+    # Graph reads apply a threshold only where the view contract says so.
+    assert result.unsupported[0]["name"] == "query_threshold"
+    assert result.fallback_context["effective_request"]["query_threshold"] is None
+    # The unfiltered fallback still drops rows that only came back as nearest.
+    assert {item["entity_key"] for item in result.fallback_context["items"]} >= {
+        "decision:retry"
+    }
+    assert "decision:ui" not in {
+        item["entity_key"] for item in result.fallback_context["items"]
+    }
+
+
 def test_debug_time_window_never_claims_old_context_meets_future_bounds():
     service = service_with(
         row("REPRODUCES", "bug_pattern:timeout", "service:api"),

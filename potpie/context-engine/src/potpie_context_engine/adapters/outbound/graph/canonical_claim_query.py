@@ -128,12 +128,16 @@ def claim_matches_post_filter(
     return True
 
 
+_WORD = re.compile(r"\w+")
+
+
 def embedding_score(fact: str | None, query: str) -> float:
     """Token-overlap stand-in for native vector similarity."""
     if not fact:
         return 0.0
-    a = set(query.lower().split())
-    b = set(fact.lower().split())
+    # Words, not whitespace runs, so "Postgres." still matches "postgres".
+    a = set(_WORD.findall(query.casefold()))
+    b = set(_WORD.findall(fact.casefold()))
     if not a or not b:
         return 0.0
     base = len(a & b) / len(a | b)
@@ -149,15 +153,25 @@ def stamp_similarity(rows: Iterable[ClaimRow], query: str) -> list[ClaimRow]:
         ((embedding_score(row.fact, query), row) for row in rows),
         key=lambda pair: (-pair[0], claim_tie_key(pair[1])),
     )
-    return stamp_scored_rows(scored)
+    return stamp_scored_rows(scored, lexical=True)
 
 
-def stamp_scored_rows(scored: Iterable[tuple[float, ClaimRow]]) -> list[ClaimRow]:
-    """Stamp precomputed scores onto rows, preserving score order."""
+def stamp_scored_rows(
+    scored: Iterable[tuple[float, ClaimRow]], *, lexical: bool = False
+) -> list[ClaimRow]:
+    """Stamp precomputed scores onto rows, preserving score order.
+
+    ``lexical`` marks scores that came from word overlap rather than vectors,
+    so a reader can tell a shared filler word from a match in meaning.
+    """
     out: list[ClaimRow] = []
     for score, row in scored:
         props = dict(row.properties)
         props["semantic_similarity"] = float(score)
+        if lexical:
+            props["similarity_mode"] = "lexical"
+        else:
+            props.pop("similarity_mode", None)
         out.append(dataclasses.replace(row, properties=props))
     return out
 

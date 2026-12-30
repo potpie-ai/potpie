@@ -454,20 +454,7 @@ def _payload_from_row(row: ClaimRow) -> dict[str, Any]:
 
 
 def _with_freshness(req: ReadRequest, preference: str) -> ReadRequest:
-    return ReadRequest(
-        pot_id=req.pot_id,
-        scope=req.scope,
-        query=req.query,
-        intent=req.intent,
-        as_of=req.as_of,
-        since=req.since,
-        until=req.until,
-        max_items=req.max_items,
-        freshness_preference=preference,
-        include_invalidated=req.include_invalidated,
-        source_refs=req.source_refs,
-        query_threshold=req.query_threshold,
-    )
+    return dataclasses.replace(req, freshness_preference=preference)
 
 
 def _filter_window(
@@ -476,19 +463,38 @@ def _filter_window(
     window_after: datetime | None,
     window_before: datetime | None,
 ) -> list[ClaimRow]:
+    def in_window(event_time: datetime) -> bool:
+        return not (
+            (window_after is not None and event_time < window_after)
+            or (window_before is not None and event_time > window_before)
+        )
+
+    windowed = window_after is not None or window_before is not None
+    rows = list(rows)
+    # An undated edge cannot be placed in a window on its own. When another
+    # edge of the same activity is dated inside the window, it takes that
+    # time: dropping it could drop the only edge that matches the scope. An
+    # activity with no dated edge stays out of every windowed read.
+    sibling_time: dict[str, datetime] = {}
+    if windowed:
+        for row in rows:
+            event_time = _event_datetime(row)
+            if event_time is not None and in_window(event_time):
+                key = _activity_key(row)
+                known = sibling_time.get(key)
+                sibling_time[key] = (
+                    event_time if known is None else min(known, event_time)
+                )
     out: list[ClaimRow] = []
     for row in rows:
         event_time = _event_datetime(row)
-        if window_after is not None and (
-            event_time is None or event_time < window_after
-        ):
-            continue
-        if (
-            window_before is not None
-            and event_time is not None
-            and event_time > window_before
-        ):
-            continue
+        if windowed:
+            if event_time is None:
+                event_time = sibling_time.get(_activity_key(row))
+                if event_time is None:
+                    continue
+            elif not in_window(event_time):
+                continue
         if event_time is not None and event_time != row.valid_at:
             row = dataclasses.replace(row, valid_at=event_time)
         out.append(row)

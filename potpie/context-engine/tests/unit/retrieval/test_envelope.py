@@ -66,6 +66,12 @@ def test_derive_overall_confidence_one_empty_caps_to_low() -> None:
     assert derive_overall_confidence(coverage=coverage) == "low"
 
 
+def test_derive_overall_confidence_reads_zero_relevance_as_measured() -> None:
+    """0.0 is a measured miss, not a missing measurement."""
+    report = CoverageReport(include="decisions", status="complete", best_relevance=0.0)
+    assert derive_overall_confidence(coverage=[report]) == "low"
+
+
 def test_derive_overall_confidence_empty_input_returns_unknown() -> None:
     assert derive_overall_confidence(coverage=[]) == "unknown"
 
@@ -330,12 +336,24 @@ def test_exact_passage_survives_cross_family_demotion_without_promoting_weak_hit
             _ranked_item(
                 key="exact-token",
                 score=0.55,
-                payload={"retrieval": {"lexical_rank": 1, "term_coverage": 1.0}},
+                payload={
+                    "retrieval": {
+                        "lexical_rank": 1,
+                        "term_coverage": 1.0,
+                        "query_terms": 3,
+                    }
+                },
             ),
             _ranked_item(
                 key="one-word-overlap",
                 score=0.7,
-                payload={"retrieval": {"lexical_rank": 2, "term_coverage": 0.2}},
+                payload={
+                    "retrieval": {
+                        "lexical_rank": 2,
+                        "term_coverage": 0.2,
+                        "query_terms": 3,
+                    }
+                },
             ),
             _ranked_item(
                 key="no-lexical-match",
@@ -359,9 +377,89 @@ def test_exact_passage_survives_cross_family_demotion_without_promoting_weak_hit
         ],
     )
     assert [item.candidate_key for item in env.items] == [
-        "exact-token",
         "recent-but-unrelated",
+        "exact-token",
         "one-word-overlap",
         "no-lexical-match",
     ]
-    assert env.items[0].breakdown["lexical_coverage_floor"] == 1.0
+    # The floor lifts the passage level with the best memory item, not past it.
+    assert env.items[0].score == env.items[1].score
+
+
+@pytest.mark.parametrize("query_terms", (1, None))
+def test_one_word_query_does_not_lift_every_matching_passage(query_terms):
+    # An index that did not count its terms (None) gets no floor either.
+    builder = EnvelopeBuilder()
+    resources = _resp(
+        family="resources",
+        coverage_status="complete",
+        items=[
+            _ranked_item(
+                key="mentions-the-word",
+                score=0.5,
+                payload={
+                    "retrieval": {
+                        "lexical_rank": 1,
+                        "term_coverage": 1.0,
+                        "query_terms": query_terms,
+                    }
+                },
+            )
+        ],
+    )
+    bugs = _resp(
+        family="prior_bugs",
+        coverage_status="complete",
+        items=[_ranked_item(key="the-bug", score=0.6, payload={})],
+    )
+    env = builder.build(
+        pot_id="p",
+        intent="unknown",
+        requested_includes=["resources", "prior_bugs"],
+        results=[
+            IncludeResult("resources", resources),
+            IncludeResult("prior_bugs", bugs),
+        ],
+    )
+    assert [item.candidate_key for item in env.items] == [
+        "the-bug",
+        "mentions-the-word",
+    ]
+    assert env.items[1].breakdown["lexical_coverage_floor"] == 0.0
+
+
+def test_memory_item_wins_a_tie_with_a_floor_lifted_passage():
+    builder = EnvelopeBuilder()
+    resources = _resp(
+        family="resources",
+        coverage_status="complete",
+        items=[
+            _ranked_item(
+                key="passage",
+                score=0.1,
+                payload={
+                    "retrieval": {
+                        "lexical_rank": 1,
+                        "term_coverage": 1.0,
+                        "query_terms": 3,
+                    }
+                },
+            )
+        ],
+    )
+    bugs = _resp(
+        family="prior_bugs",
+        coverage_status="complete",
+        items=[_ranked_item(key="the-bug", score=0.6, payload={})],
+    )
+    env = builder.build(
+        pot_id="p",
+        intent="unknown",
+        requested_includes=["resources", "prior_bugs"],
+        results=[
+            IncludeResult("resources", resources),
+            IncludeResult("prior_bugs", bugs),
+        ],
+    )
+    assert env.items[0].score == env.items[1].score
+    assert [item.candidate_key for item in env.items] == ["the-bug", "passage"]

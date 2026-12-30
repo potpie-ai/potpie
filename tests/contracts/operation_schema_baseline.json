@@ -1691,6 +1691,21 @@
        }
       ]
      }
+    },
+    {
+     "default": null,
+     "name": "page_status",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "string"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
     }
    ],
    "kind": "object",

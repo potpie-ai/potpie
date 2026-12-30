@@ -315,6 +315,11 @@ class IndexSearchResult:
     a reader that ignores this field behaves exactly as it did before the field
     existed. See :data:`SIMILARITY_BLEND` for what turns on it."""
 
+    query_terms: int | None = None
+    """How many distinct content terms ``ChunkHit.term_coverage`` is a fraction
+    of, or ``None`` when the index did not say. Full coverage of a one-term
+    query proves far less than full coverage of five."""
+
 
 @dataclass(frozen=True, slots=True)
 class IndexReport:
