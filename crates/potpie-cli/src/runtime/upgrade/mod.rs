@@ -667,13 +667,19 @@ impl<'a> Attempt<'a> {
         }
         let seen = std::cell::RefCell::new(BTreeMap::new());
         let recorded = |name: &str| {
-            let value = env(name);
+            let mut value = env(name);
+            if let Some(path) = value.as_mut().filter(|_| name.ends_with("_PATH")) {
+                // A later command can run in another folder.
+                if let Ok(whole) = std::path::absolute(path.trim()) {
+                    *path = whole.to_string_lossy().into_owned();
+                }
+            }
             if let Some(value) = value.as_ref().filter(|_| !name.ends_with("_URL")) {
                 seen.borrow_mut().insert(name.to_owned(), value.clone());
             }
             value
         };
-        let graph = Graph::of(source, &recorded)?;
+        let graph = Graph::of(source, &recorded)?.moved(home, source);
         let others = other_graphs(source, &graph);
         if !graph.exists() && graph != Graph::Nothing && !others.is_empty() {
             let message = format!(

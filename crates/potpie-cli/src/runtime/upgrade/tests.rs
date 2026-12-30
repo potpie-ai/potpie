@@ -12,6 +12,8 @@ use crate::runtime::local::open_stores;
 
 mod leftovers;
 mod native;
+#[cfg(unix)]
+mod paths;
 
 const POT_1: &str = "pot_e558ed18112f";
 const POT_3: &str = "pot_a42832706d8a";

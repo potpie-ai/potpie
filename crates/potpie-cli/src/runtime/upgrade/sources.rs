@@ -16,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::convert::{Document, Records};
-use super::{io, read_json, UpgradeError};
+use super::{io, read_json, UpgradeError, OLD};
 use crate::runtime::config::ConfigStore;
 
 const READER: &str = include_str!("read_old_graph.py");
@@ -106,6 +106,28 @@ impl Graph {
             "ladybug.db" => Some(Self::Ladybug(file.to_owned())),
             _ => None,
         }
+    }
+
+    /// This graph as the old stores in `source` have it: `home`, or its backup
+    /// once they moved there (`UPG-5`). A variable names the place in the home,
+    /// and can spell the home in another way, such as through a link.
+    pub fn moved(mut self, home: &Path, source: &Path) -> Self {
+        let (Self::Embedded(file) | Self::FalkorLite { file, .. } | Self::Ladybug(file)) =
+            &mut self
+        else {
+            return self;
+        };
+        let is_home = |folder: &&Path| fs::canonicalize(folder).is_ok_and(|one| one == home);
+        let inside = file.ancestors().find(is_home);
+        let inside = inside.and_then(|folder| file.strip_prefix(folder).ok());
+        if let Some(inside) = inside.map(Path::to_owned) {
+            // Another file of the home does not move.
+            *file = match OLD.iter().any(|(name, ..)| inside.starts_with(name)) {
+                true => source.join(inside),
+                false => home.join(inside),
+            };
+        }
+        self
     }
 
     /// The files of the graph. Not each of them has to exist.
