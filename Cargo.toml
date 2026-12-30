@@ -15,14 +15,21 @@ members = [
 [workspace.package]
 version = "2.2.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.92"
 license = "Apache-2.0"
-publish = false
+repository = "https://github.com/potpie-ai/potpie"
+homepage = "https://potpie.ai"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.dependencies]
+# The crates of this workspace, at exactly its version, for crates.io.
+potpie-core = { path = "crates/potpie-core", version = "=2.2.0" }
+potpie-engine = { path = "crates/potpie-engine", version = "=2.2.0" }
+potpie-parsing = { path = "crates/potpie-parsing", version = "=2.2.0" }
+potpie-store = { path = "crates/potpie-store", version = "=2.2.0" }
+potpie-store-local = { path = "crates/potpie-store-local", version = "=2.2.0" }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 fs4 = { version = "0.13", default-features = false, features = ["sync"] }

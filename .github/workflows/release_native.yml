@@ -28,6 +28,8 @@ jobs:
           CLIENT_ID: ${{ vars.POTPIE_GITHUB_CLIENT_ID }}
           UI_URL: ${{ vars.POTPIE_UI_URL }}
           API_URL: ${{ vars.POTPIE_API_URL }}
+          SENTRY_DSN: ${{ vars.POTPIE_SENTRY_DSN }}
+          POSTHOG_API_KEY: ${{ vars.POTPIE_POSTHOG_API_KEY }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
@@ -36,13 +38,18 @@ jobs:
           if [ -z "$CLIENT_ID" ]; then
             echo "::error::set the variable POTPIE_GITHUB_CLIENT_ID, or 'potpie github login' cannot work"; exit 1
           fi
+          for name in SENTRY_DSN POSTHOG_API_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::set the variable POTPIE_$name, or the release sends no telemetry"; exit 1
+            fi
+          done
           for name in UI_URL API_URL; do
             if ! [[ "${!name}" =~ ^https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(/[^?#[:space:]]*)?$ ]]; then
               echo "::error::set the variable POTPIE_$name to a public https:// address, or 'potpie login' cannot work"; exit 1
             fi
           done
           version="$(cargo metadata --no-deps --format-version 1 --locked |
-            jq -er '.packages[] | select(.name == "potpie-cli") | .version')"
+            jq -er '.packages[] | select(.name == "potpie") | .version')"
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/potpie-v$version" >/dev/null 2>&1; then
             echo "::error::potpie-v$version exists"; exit 1
           fi

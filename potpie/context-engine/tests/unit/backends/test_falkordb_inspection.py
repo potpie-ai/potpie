@@ -295,8 +295,9 @@ def test_in_memory_neighborhood_matches_falkordb_rules() -> None:
         pot_id=POT, entity_key="n1", depth=9, direction="out"
     )
     assert len(chain.edges) == 4 and chain.truncated is False
-    # A path follows only current claims too.
-    assert inspection.path(pot_id=POT, from_key="hub", to_key="later").edges == ()
+    # A path follows only current claims between live entities too.
+    for key in ("later", "gone"):
+        assert inspection.path(pot_id=POT, from_key="hub", to_key=key).edges == ()
     assert len(inspection.path(pot_id=POT, from_key="hub", to_key="c1").edges) == 2
 
 

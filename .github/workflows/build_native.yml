@@ -58,6 +58,13 @@ jobs:
       LINEAR_CLIENT_ID: ${{ vars.LINEAR_CLIENT_ID }}
       POTPIE_UI_URL: ${{ vars.POTPIE_UI_URL }}
       POTPIE_API_URL: ${{ vars.POTPIE_API_URL }}
+      # Where telemetry goes, as the Python wheel baked it. Only these give the
+      # programs sinks; a build from source, such as `cargo install`, has none.
+      POTPIE_ENVIRONMENT: ${{ vars.POTPIE_ENVIRONMENT || 'prod_oss' }}
+      POTPIE_SENTRY_DSN: ${{ vars.POTPIE_SENTRY_DSN }}
+      POTPIE_POSTHOG_API_KEY: ${{ vars.POTPIE_POSTHOG_API_KEY }}
+      POTPIE_POSTHOG_HOST: ${{ vars.POTPIE_POSTHOG_HOST }}
+      POTPIE_GIT_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
@@ -68,8 +75,7 @@ jobs:
           key: native-${{ matrix.target }}
       - name: Build
         run: >-
-          cargo build --release --locked -p potpie-cli
-          --features potpie-cli/onnx-runtime
+          cargo build --release --locked -p potpie
       - uses: actions/download-artifact@v4
         with:
           name: native-ui

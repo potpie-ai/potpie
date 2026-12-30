@@ -1,10 +1,14 @@
 [package]
-name = "potpie-cli"
+# `cargo install potpie` installs both programs.
+name = "potpie"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+default-run = "potpie"
+description = "The Potpie CLI and local daemon for a context graph of your engineering work"
 
 [lib]
 name = "potpie_cli"
@@ -19,12 +23,15 @@ name = "potpie-daemon"
 path = "src/bin/potpie-daemon.rs"
 
 [features]
-default = []
+# The default embedder of `potpie setup` needs it. It loads ONNX Runtime when it
+# runs, so a build needs nothing more.
+default = ["onnx-runtime"]
 onnx-runtime = ["potpie-engine/onnx-runtime"]
 
 [dependencies]
 axum.workspace = true
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
 flate2 = "1"
 fs4.workspace = true
@@ -33,14 +40,18 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 indexmap.workspace = true
-potpie-core = { path = "../potpie-core" }
-potpie-engine = { path = "../potpie-engine" }
-potpie-parsing = { path = "../potpie-parsing" }
-potpie-store = { path = "../potpie-store" }
-potpie-store-local = { path = "../potpie-store-local" }
+potpie-core.workspace = true
+potpie-engine.workspace = true
+potpie-parsing.workspace = true
+potpie-store.workspace = true
+potpie-store-local.workspace = true
 reqwest.workspace = true
 rpassword = "7"
 rusqlite.workspace = true
+# Sentry sends through ureq with the `ring` provider that reqwest already
+# uses, so no second TLS library is built.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "metrics", "panic", "ureq"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -49,6 +60,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url.workspace = true
 uuid.workspace = true
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
@@ -64,7 +76,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-potpie-store = { path = "../potpie-store", features = ["test-support"] }
+potpie-store = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
