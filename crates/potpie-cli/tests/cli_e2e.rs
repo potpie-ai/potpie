@@ -32,6 +32,67 @@ fn run_cli(home: &Path, args: &[&str]) -> (i32, serde_json::Value) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_prints_a_fresh_handoff_url_when_the_browser_launch_fails() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let daemon = RunningDaemon::start(DaemonConfig::for_home(home))
+        .await
+        .unwrap();
+    let launcher = home.join("xdg-open");
+    let attempted_url = home.join("attempted-url");
+    let run = |args: &[&str]| {
+        let out = Command::new(potpie_bin())
+            .arg("--home")
+            .arg(home)
+            .args(args)
+            .env("PATH", home)
+            .env("POTPIE_TEST_BROWSER_URL", &attempted_url)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let warning = "Failed to open browser. Open the printed URL manually.";
+
+    // The launcher is missing.
+    let missing: serde_json::Value = serde_json::from_str(&run(&["--json", "ui"])).unwrap();
+    assert_eq!(missing["warning"], warning);
+    assert!(missing["url"].as_str().unwrap().contains("&k="));
+
+    fs::write(
+        &launcher,
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$POTPIE_TEST_BROWSER_URL\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let no_open: serde_json::Value =
+        serde_json::from_str(&run(&["--json", "ui", "--no-open"])).unwrap();
+    assert!(no_open["warning"].is_null());
+    assert!(!attempted_url.exists());
+
+    let failed: serde_json::Value = serde_json::from_str(&run(&["--json", "ui"])).unwrap();
+    assert_eq!(failed["warning"], warning);
+    let fresh_url = failed["url"].as_str().unwrap();
+    assert!(fresh_url.contains("&k="));
+    assert_ne!(fresh_url, fs::read_to_string(&attempted_url).unwrap());
+
+    let printed = run(&["ui"]);
+    assert!(printed.contains(warning), "{printed}");
+    assert!(printed.contains("&k="), "{printed}");
+    assert!(!printed.contains(&fs::read_to_string(&attempted_url).unwrap()));
+    daemon.shutdown().await;
+}
+
 /// Checks the envelope of a `graph` command (CLI-3), and takes out its result
 /// or the detail of its error.
 fn open_envelope(mut envelope: serde_json::Value) -> serde_json::Value {

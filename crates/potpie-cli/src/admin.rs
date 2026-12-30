@@ -112,18 +112,32 @@ pub async fn open_ui(session: &Session, open: bool) -> Result<Value, ClientError
     };
     let daemon = Daemon::connect(&session.home, true).await?;
     let ui_url = daemon.status().await?.ui_url;
-    let (code, expires_in) = daemon.mint_ui_handoff(&ui_url).await?;
-    let mut query = url::form_urlencoded::Serializer::new(String::new());
-    query.append_pair("host", "local");
-    if let Some(pot) = &pot {
-        query.append_pair("pot", pot);
-    }
-    query.append_pair("k", &code);
-    let url = format!("{ui_url}?{}", query.finish());
-    let warning = match open && !open_browser(&url) {
-        true => Some("no browser opened; open the address yourself"),
-        false => None,
+    let handoff_url = |code: &str| {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("host", "local");
+        if let Some(pot) = &pot {
+            query.append_pair("pot", pot);
+        }
+        query.append_pair("k", code);
+        format!("{ui_url}?{}", query.finish())
     };
+    let (code, mut expires_in) = daemon.mint_ui_handoff(&ui_url).await?;
+    let mut url = handoff_url(&code);
+    let mut warning = None;
+    if open && !try_open_ui_browser(&url).await {
+        // A launcher can redeem the code before reporting failure.
+        warning = Some(match daemon.mint_ui_handoff(&ui_url).await {
+            Ok((code, lifetime)) => {
+                url = handoff_url(&code);
+                expires_in = lifetime;
+                "Failed to open browser. Open the printed URL manually.".to_owned()
+            }
+            Err(error) => format!(
+                "Failed to open browser. Could not refresh the link: {}. Run 'potpie ui --no-open' for a fresh URL.",
+                error.message.trim_end_matches('.')
+            ),
+        });
+    }
     Ok(json!({
         "url": url,
         "pot_id": pot,
@@ -135,6 +149,20 @@ pub async fn open_ui(session: &Session, open: bool) -> Result<Value, ClientError
 
 /// Hands an address to the system. It never waits for the browser.
 pub fn open_browser(url: &str) -> bool {
+    browser_command(url).spawn().is_ok()
+}
+
+async fn try_open_ui_browser(url: &str) -> bool {
+    let mut command = tokio::process::Command::from(browser_command(url));
+    // Some launchers stay alive with the browser; only wait for early failures.
+    match tokio::time::timeout(Duration::from_secs(1), command.status()).await {
+        Ok(Ok(status)) => status.success(),
+        Ok(Err(_)) => false,
+        Err(_) => true,
+    }
+}
+
+fn browser_command(url: &str) -> std::process::Command {
     let mut command = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else if cfg!(windows) {
@@ -150,7 +178,7 @@ pub fn open_browser(url: &str) -> bool {
         .stdin(quiet())
         .stdout(quiet())
         .stderr(quiet());
-    command.spawn().is_ok()
+    command
 }
 
 async fn is_up(home: &Path) -> bool {
