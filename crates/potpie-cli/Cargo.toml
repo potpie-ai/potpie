@@ -25,6 +25,7 @@ onnx-runtime = ["potpie-engine/onnx-runtime"]
 [dependencies]
 axum.workspace = true
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
 flate2 = "1"
 fs4.workspace = true
@@ -41,6 +42,10 @@ potpie-store-local = { path = "../potpie-store-local" }
 reqwest.workspace = true
 rpassword = "7"
 rusqlite.workspace = true
+# Sentry sends through ureq with the `ring` provider that reqwest already
+# uses, so no second TLS library is built.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "metrics", "panic", "ureq"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -49,6 +54,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url.workspace = true
 uuid.workspace = true
 zip = { version = "9.5", default-features = false, features = ["deflate"] }

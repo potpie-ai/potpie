@@ -15,12 +15,7 @@ use crate::client::ClientError;
 const METADATA_FILE: &str = "credentials.json";
 const SECRETS_FILE: &str = "integration_secrets.json";
 
-/// `$XDG_CONFIG_HOME/potpie`, or `~/.config/potpie`.
-pub fn config_dir() -> PathBuf {
-    let set = std::env::var_os("XDG_CONFIG_HOME").filter(|folder| !folder.is_empty());
-    let home = || std::env::home_dir().unwrap_or_default().join(".config");
-    set.map_or_else(home, PathBuf::from).join("potpie")
-}
+pub use potpie_cli::runtime::config::config_dir;
 
 pub struct Store {
     folder: PathBuf,

@@ -2,6 +2,7 @@
 
 use clap::Subcommand;
 use potpie_cli::runtime::directory::{source_not_found, RepositoryLinks};
+use potpie_cli::runtime::telemetry::events;
 use potpie_core::protocol::requests::{
     GrantListRequest, GrantRevokeRequest, GrantSetRequest, PotCreateRequest, PotListRequest,
     PotStatusRequest, PotUseRequest, RepoDefaultClearRequest, RepoDefaultSetRequest,
@@ -863,30 +864,38 @@ pub async fn run_source(session: &Session, action: SourceCmd) -> Result<Value, C
                 None => Selector::Active,
             };
             let pot_id = pot_id(session, target).await?;
-            let mut answer = match kind {
-                "repo" => {
-                    let location = repository(session, &location).await?;
-                    register(session, &pot_id, location, name, !no_default).await?
-                }
-                _ => {
-                    let request = Payload::HostSourceAdd(SourceAddRequest {
-                        kind: kind.to_owned(),
-                        location: location.clone(),
-                        name,
-                    });
-                    let selector = Selector::Explicit(pot_id.clone());
-                    let source = expect!(session.ask(selector, request).await?, HostSourceAdd);
-                    json!({
-                        "source_id": source.source_id,
-                        "kind": source.kind,
-                        "name": source.name,
-                        "location": location,
-                        "pot_id": pot_id,
-                        "repo_default_set": false,
-                        "registration_only": true,
-                    })
-                }
-            };
+            let started = std::time::Instant::now();
+            events::source_add_started(kind);
+            let added = async {
+                Ok::<_, ClientError>(match kind {
+                    "repo" => {
+                        let location = repository(session, &location).await?;
+                        register(session, &pot_id, location, name, !no_default).await?
+                    }
+                    _ => {
+                        let request = Payload::HostSourceAdd(SourceAddRequest {
+                            kind: kind.to_owned(),
+                            location: location.clone(),
+                            name,
+                        });
+                        let selector = Selector::Explicit(pot_id.clone());
+                        let source = expect!(session.ask(selector, request).await?, HostSourceAdd);
+                        json!({
+                            "source_id": source.source_id,
+                            "kind": source.kind,
+                            "name": source.name,
+                            "location": location,
+                            "pot_id": pot_id,
+                            "repo_default_set": false,
+                            "registration_only": true,
+                        })
+                    }
+                })
+            }
+            .await;
+            let error = added.as_ref().err().map(|error| error.code.as_str());
+            events::source_add_finished(kind, started, error);
+            let mut answer = added?;
             let typed = typed.trim().to_lowercase();
             if typed != kind {
                 answer["requested_kind"] = typed.into();

@@ -857,7 +857,11 @@ async fn ui_rollback_preview(
     }
 }
 
-async fn ui_telemetry_session() -> Json<serde_json::Value> {
+/// The explorer finished its first load in a browser. `potpie ui` alone does
+/// not count, because it only checks that the page answers.
+async fn ui_telemetry_session(body: axum::body::Bytes) -> Json<serde_json::Value> {
+    let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    crate::runtime::telemetry::events::explorer_session(sent["had_graph"].as_bool());
     Json(serde_json::json!({ "ok": true }))
 }
 

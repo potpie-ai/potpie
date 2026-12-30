@@ -34,6 +34,13 @@ pub const AUTHENTICATION_SCHEME: &str = "bearer";
 #[cfg(unix)]
 const CONSERVATIVE_UDS_PATH_LIMIT: usize = 90;
 
+/// `$XDG_CONFIG_HOME/potpie`, or `~/.config/potpie`.
+pub fn config_dir() -> PathBuf {
+    let set = std::env::var_os("XDG_CONFIG_HOME").filter(|folder| !folder.is_empty());
+    let home = || std::env::home_dir().unwrap_or_default().join(".config");
+    set.map_or_else(home, PathBuf::from).join("potpie")
+}
+
 /// A failure reading, validating, or updating the local home.
 #[derive(Debug, Error)]
 pub enum LocalStateError {
