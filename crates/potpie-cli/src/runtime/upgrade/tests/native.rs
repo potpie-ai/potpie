@@ -138,6 +138,38 @@ fn an_upgrade_from_format_4_keeps_everything() {
     assert_eq!(status["counts"]["claims"], 4, "{status}");
 }
 
+/// UPG-15: a file of somebody else is copied by its bytes, wherever it is and
+/// whether its name comes before those of the pots or after them.
+#[test]
+fn the_step_keeps_files_that_belong_to_no_store() {
+    let folders = [
+        "stores",
+        "stores/graphs",
+        "stores/documents",
+        "stores/documents/_resource_vectors",
+    ];
+    for has_pots in [true, false] {
+        for name in [".DS_Store", "Notes.txt", "zzz.txt"] {
+            let dir = home("2.2.0");
+            if !has_pots {
+                fs::remove_dir_all(dir.path().join(STORES)).unwrap();
+            }
+            for folder in folders {
+                let folder = dir.path().join(folder);
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join(name), folder.to_str().unwrap()).unwrap();
+            }
+            let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+            assert_eq!(report.claims, if has_pots { 4 } else { 0 });
+            for folder in folders {
+                let folder = dir.path().join(folder);
+                let kept = fs::read_to_string(folder.join(name)).unwrap();
+                assert_eq!(kept, folder.to_str().unwrap());
+            }
+        }
+    }
+}
+
 /// UPG-15: the old stores are deleted only after the new ones gave everything
 /// back. The damage comes when they are complete and synced.
 #[test]

@@ -88,6 +88,8 @@ pub fn convert(home: &Path) -> Result<Report, UpgradeError> {
         match &*name {
             UNUSED => {}
             "graphs" => {
+                // A file can come before the first pot, or be there without one.
+                fs::create_dir_all(&to).map_err(|error| io(&to, error))?;
                 for pot in sources::names(&from)? {
                     let (from, to) = (from.join(&pot), to.join(&pot));
                     copy_beside(&from, &to)?;
