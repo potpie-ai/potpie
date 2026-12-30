@@ -258,13 +258,7 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
         old_pid = _recorded_pid(case.home)
         case.check("old: daemon still running", _alive(old_pid), f"({old_pid})")
         refused("setup with the old daemon", "potpie daemon stop", *setup)
-        stopped = case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
-        if stopped.returncode and _is_old_daemon(old_pid):
-            # 2.0.0 speaks another protocol. A person ends it.
-            _end_process(old_pid)
-        deadline = time.monotonic() + 30
-        while _alive(old_pid) and time.monotonic() < deadline:
-            time.sleep(0.2)
+        _stop_daemon(new, case)
         case.check("new: old daemon stopped", not _alive(old_pid), f"({old_pid})")
     else:
         case.run_quietly(old, "old: daemon stop", "daemon", "stop", stdin="")
@@ -308,8 +302,19 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
         refused("setup without the marker", "is lost or older than its data", *setup)
     found = case.search(new, "new: search after the refusals")
     case.check("new: still has both", "alpha" in found and "beta" in found, "(lost)")
-    case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
     return case.failures
+
+
+def _stop_daemon(new: Path, case: Upgrade) -> None:
+    """Stop the daemon of the home that ``case`` uses, and wait for it to go."""
+    pid = _recorded_pid(Path(case.env["CONTEXT_ENGINE_HOME"]))
+    stopped = case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
+    if stopped.returncode and _is_old_daemon(pid):
+        # 2.0.0 speaks another protocol. A person ends it.
+        _end_process(pid)
+    deadline = time.monotonic() + 30
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.2)
 
 
 def _refused(new: Path, case: Upgrade, step: str, code: str, *args: str) -> None:
@@ -353,6 +358,7 @@ def upgrade_copy(new: Path, case: Upgrade, setup: list[str]) -> list[str]:
             done = case.run(new, "new: setup of a graph with a node of its own", *setup)
             case.check("new: setup names that node", "(OwnNote)" in done.stdout)
             case.check("new: its backup stays", (copy / "backups").exists())
+            _stop_daemon(new, case)
             _copy_home(case.home, copy)
         if case.run(new, "new: setup of a copy", *setup).returncode:
             return case.failures
@@ -366,6 +372,7 @@ def upgrade_copy(new: Path, case: Upgrade, setup: list[str]) -> list[str]:
         case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
         _refused(new, case, "a restore without a backup", "no_backup", *_RESTORE)
     finally:
+        _stop_daemon(new, case)
         case.env = env
         shutil.rmtree(copy, ignore_errors=True)
     return case.failures
@@ -608,7 +615,10 @@ def main() -> int:
             args.backend,
             old_daemon_running=args.old_daemon_running,
         )
-        failures = upgrade(old, new, case)
+        try:
+            failures = upgrade(old, new, case)
+        finally:
+            _stop_daemon(new, case)
         if failures:
             failed[label] = failures
     for label, failures in failed.items():
