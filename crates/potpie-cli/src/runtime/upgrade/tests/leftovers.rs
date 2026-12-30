@@ -119,6 +119,66 @@ fn a_backup_stays_while_another_graph_has_something() {
     }
 }
 
+/// The revision counters of documents. Some belong to no document or pot that
+/// is there, and the new stores have those too.
+#[test]
+fn a_backup_stays_while_a_revision_counter_was_not_read() {
+    let own = pot_dir_name(POT_3);
+    let cases: [(&str, bool, &[u8]); 12] = [
+        // A counter of a document that was deleted, and of a pot that is gone.
+        ("{own}/gone.txt", false, b"7"),
+        ("lost-pot-0123456789abcdef/gone.txt", false, b" 7\n"),
+        // An import that stopped before the counter got its name.
+        (
+            "{own}/gone.tmp.0123456789abcdef0123456789abcdef",
+            false,
+            b"7",
+        ),
+        ("{own}/gone.txt.lock", false, b""),
+        ("{own}/gone.txt", true, b"seven"),
+        ("{own}/gone.txt", true, b"4294967296"),
+        ("{own}/gone.txt", true, b"\xff\xfe7"),
+        ("{own}/notes.json", true, b"{}"),
+        ("{own}/notes.tmp.json", true, b"{}"),
+        ("{own}/more.txt/deep", true, b"7"),
+        (".hidden/gone.txt", true, b"7"),
+        ("stray.txt", true, b"7"),
+    ];
+    for (name, kept, text) in cases {
+        let name = format!(
+            "resources/.revision-counters/{}",
+            name.replace("{own}", &own)
+        );
+        let dir = home("2.1.0");
+        let home = dir.path();
+        fs::create_dir_all(home.join(&name).parent().unwrap()).unwrap();
+        fs::write(home.join(&name), text).unwrap();
+        let report = upgrade(home, None, &no_env).unwrap().unwrap();
+        let only = &report.only_in_backup;
+        if kept {
+            assert_eq!(only.len(), 1, "{name}: {only:?}");
+            let named = only[0]
+                .strip_suffix(", which the upgrade did not read")
+                .unwrap();
+            assert!(name.starts_with(named), "{name}: {only:?}");
+            assert_eq!(fs::read(report.backup.unwrap().join(&name)).unwrap(), text);
+            continue;
+        }
+        assert_eq!(*only, Vec::<String>::new(), "{name}");
+        assert_no_backup(home);
+        if name.ends_with("gone.txt") {
+            let pot = match name.contains(&own) {
+                true => POT_3,
+                false => "lost-pot-0123456789abcdef",
+            };
+            let root = home.join("stores/documents");
+            let texts = SqliteResourceStore::open(root, LocalStoreOptions::default()).unwrap();
+            let highest = texts.highest(&PotId(pot.to_owned())).unwrap();
+            assert!(highest.contains(&("gone".to_owned(), 7)), "{name}");
+        }
+    }
+}
+
 #[test]
 fn a_backup_stays_while_something_is_only_there() {
     let resources = format!("resources/{}", pot_dir_name(POT_3));

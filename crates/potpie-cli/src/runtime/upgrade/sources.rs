@@ -556,8 +556,12 @@ pub fn documents(home: &Path, folder: &str) -> Result<PotDocuments, UpgradeError
     let mut highest = Vec::new();
     for name in names(&counters)? {
         let path = counters.join(&name);
-        let text = fs::read_to_string(&path).map_err(|error| io(&path, error))?;
-        if let (Some(slug), Ok(count)) = (name.strip_suffix(".txt"), text.trim().parse()) {
+        let Some(slug) = name.strip_suffix(".txt").filter(|_| path.is_file()) else {
+            continue;
+        };
+        // One that is not a number counts as not read (`UPG-17`).
+        let text = fs::read(&path).map_err(|error| io(&path, error))?;
+        if let Ok(count) = String::from_utf8_lossy(&text).trim().parse() {
             highest.push((slug.to_owned(), count));
         }
     }

@@ -39,11 +39,15 @@ pub fn find(
     }
     found.extend(graphs(home, old.others, reader, env, scratch)?);
     found.extend(files(home, old.graph, scratch)?);
-    for name in sources::names(&home.join("resources"))? {
-        let is_known = [".revision-counters", ".locks"].contains(&&*name) || is_service_file(&name);
-        let path = home.join("resources").join(&name);
-        if !is_known && (name.starts_with('.') || !path.is_dir()) {
-            found.push(format!("resources/{name}, which the upgrade did not read"));
+    // Each other folder in these two belongs to one of the pots.
+    for folder in ["resources", COUNTERS] {
+        for name in sources::names(&home.join(folder))? {
+            let name_here = format!("{folder}/{name}");
+            let is_known = [COUNTERS, "resources/.locks"].contains(&&*name_here);
+            let is_pot = !name.starts_with('.') && home.join(&name_here).is_dir();
+            if !is_known && !is_pot && !is_service_file(&name) {
+                found.push(format!("{name_here}, which the upgrade did not read"));
+            }
         }
     }
     for (id, (_, read)) in old.pots {
@@ -52,6 +56,9 @@ pub fn find(
     remove(scratch)?;
     Ok(found)
 }
+
+/// The highest revision that each document ever had, also a deleted one.
+const COUNTERS: &str = "resources/.revision-counters";
 
 /// Databases of an old release that the conversion does not read.
 const DATABASES: [&str; 2] = ["graph_commits.sqlite", "rollback_previews.sqlite"];
@@ -170,10 +177,24 @@ fn has_no_rows(home: &Path, name: &str, scratch: &Path) -> Result<bool, UpgradeE
     Ok(count().is_ok_and(|rows| rows == 0))
 }
 
-/// The files of the documents of a pot that are not in what the upgrade read.
+/// The files of the documents of a pot, and of their counters, that are not in
+/// what the upgrade read.
 fn documents(home: &Path, folder: &str, read: &PotDocuments) -> Result<Vec<String>, UpgradeError> {
+    let counters = home.join(COUNTERS).join(folder);
     let folder = home.join("resources").join(folder);
     let mut there = BTreeSet::new();
+    for name in sources::names(&counters)? {
+        // An import that stopped left `<slug>.tmp.<id>`. No release read it.
+        let is_read = match name.strip_suffix(".txt") {
+            Some(slug) => read.highest.iter().any(|(one, _)| one == slug),
+            None => name.rsplit_once(".tmp.").is_some_and(|(_, id)| {
+                id.len() == 32 && id.bytes().all(|one| one.is_ascii_hexdigit())
+            }),
+        };
+        if !is_read && !is_service_file(&name) {
+            there.insert(counters.join(name));
+        }
+    }
     let live = sources::live_documents(&folder)?;
     for name in sources::names(&folder)? {
         // Beside its document, what an import left is no data. Each release
