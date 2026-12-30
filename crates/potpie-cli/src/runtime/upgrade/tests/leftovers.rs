@@ -197,11 +197,13 @@ fn a_backup_stays_while_something_is_only_there() {
     let no_revision = format!("{resources}/runbook/.versions/notes.txt");
     // An import leaves folders with such names, and no file.
     let not_left = format!("{resources}/.runbook.trash.txt");
+    let counters = format!("resources/.revision-counters/{}", pot_dir_name(POT_3));
+    let in_counters = format!("{counters}/old.lock");
     let own_locks = format!("resources/.locks/{}", pot_dir_name(POT_3));
     let among_locks = format!("{own_locks}/notes.txt");
     let below_locks = format!("{own_locks}/.versions/notes.txt");
     type Change<'a> = &'a dyn Fn(&Path);
-    let cases: [(&str, Change<'_>); 19] = [
+    let cases: [(&str, Change<'_>); 24] = [
         // A log without its database, which can be all that is left of it.
         ("ladybug.db.wal", &|home| write(home, "ladybug.db.wal")),
         ("graph_plans.sqlite-wal", &|home| {
@@ -213,7 +215,22 @@ fn a_backup_stays_while_something_is_only_there() {
         ("resources/.locks/notes.txt", &|home| {
             write(home, "resources/.locks/notes.txt")
         }),
-        // A folder is no lock, whatever its name is.
+        // A folder is no lock and no settings, whatever its name is.
+        ("context_graph/old.settings", &|home| {
+            write(home, "context_graph/old.settings/notes.txt")
+        }),
+        ("index/old.lock", &|home| {
+            write(home, "index/old.lock/notes.txt")
+        }),
+        (&in_counters, &|home| {
+            write(home, &format!("{in_counters}/notes.txt"))
+        }),
+        ("resources/.old.pid", &|home| {
+            write(home, "resources/.old.pid/notes.txt")
+        }),
+        ("resources/.revision-counters/.old.sock", &|home| {
+            write(home, "resources/.revision-counters/.old.sock/notes.txt")
+        }),
         ("resources/.locks/old.lock/notes.txt", &|home| {
             write(home, "resources/.locks/old.lock/notes.txt")
         }),

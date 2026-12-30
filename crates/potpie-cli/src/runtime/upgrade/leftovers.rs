@@ -45,7 +45,7 @@ pub fn find(
             let name_here = format!("{folder}/{name}");
             let is_known = [COUNTERS, LOCKS].contains(&&*name_here) || !name.starts_with('.');
             let is_read = is_known && home.join(&name_here).is_dir();
-            if !is_read && !is_service_file(&name) {
+            if !is_read && !is_service_file(&home.join(&name_here)) {
                 found.push(not_read(&name_here));
             }
         }
@@ -82,11 +82,12 @@ const DATABASES: [&str; 2] = ["graph_commits.sqlite", "rollback_previews.sqlite"
 const GRAPHS: [&str; 3] = ["context_graph", "ladybug.db", "ladybug.db.wal"];
 
 /// Files that hold no data of an old release: locks, sockets, what its graph
-/// server writes for itself, and what the Finder leaves.
-fn is_service_file(name: &str) -> bool {
-    [".lock", ".sock", ".pid", ".settings", ".DS_Store"]
-        .iter()
-        .any(|end| name.ends_with(end))
+/// server writes for itself, and what the Finder leaves. A folder with such a
+/// name can hold anything.
+fn is_service_file(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut ends = [".lock", ".sock", ".pid", ".settings", ".DS_Store"].iter();
+    ends.any(|end| name.ends_with(end)) && !path.is_dir()
 }
 
 /// The old graphs that the settings do not name, by the name in the home, but
@@ -128,7 +129,7 @@ pub fn unread(
     for name in DATABASES.into_iter().chain(GRAPHS) {
         sources::hash(&folder.join(name), name, &mut found)?;
     }
-    found.retain(|name, _| !read.contains_key(name) && !is_service_file(name));
+    found.retain(|name, _| !read.contains_key(name) && !is_service_file(&folder.join(name)));
     Ok(found)
 }
 
@@ -163,7 +164,7 @@ fn files(home: &Path, graph: &Graph, scratch: &Path) -> Result<Vec<String>, Upgr
             _ => "",
         };
         let is_known = used.contains(&file)
-            || is_service_file(&name)
+            || is_service_file(&file)
             || (!belongs_to.is_empty() && folder.join(belongs_to).exists());
         if !is_known && sources::size(&file) > 0 {
             found.push(not_read(&format!("context_graph/{name}")));
@@ -174,7 +175,7 @@ fn files(home: &Path, graph: &Graph, scratch: &Path) -> Result<Vec<String>, Upgr
     for name in sources::names(&index)? {
         let is_known = name == "qdrant"
             || name.starts_with("resources.sqlite3")
-            || is_service_file(&name)
+            || is_service_file(&index.join(&name))
             || used.contains(&index.join(&name));
         if !is_known {
             found.push(not_read(&format!("index/{name}")));
@@ -215,8 +216,9 @@ fn documents(home: &Path, folder: &str, read: &PotDocuments) -> Result<Vec<Strin
                 id.len() == 32 && id.bytes().all(|one| one.is_ascii_hexdigit())
             }),
         };
-        if !is_read && !is_service_file(&name) {
-            there.insert(counters.join(name));
+        let path = counters.join(&name);
+        if !is_read && !is_service_file(&path) {
+            there.insert(path);
         }
     }
     let live = sources::live_documents(&folder)?;
@@ -274,8 +276,7 @@ fn documents(home: &Path, folder: &str, read: &PotDocuments) -> Result<Vec<Strin
 /// The files under `folder`, or `folder` itself if it is a file.
 fn list(folder: &Path, files: &mut BTreeSet<PathBuf>) -> Result<(), UpgradeError> {
     if !folder.is_dir() {
-        let name = folder.file_name().unwrap_or_default().to_string_lossy();
-        if !is_service_file(&name) {
+        if !is_service_file(folder) {
             files.insert(folder.to_owned());
         }
         return Ok(());
