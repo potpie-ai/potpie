@@ -183,7 +183,12 @@ class ContextGraphReconciliationTools(ReconciliationToolsPort):
         pot_id = request.pot_id
         repo_name = request.repo_name
         query = str(args.get("query") or "").strip()
-        limit = max(1, min(int(args.get("limit") or 12), 50))
+        # The arguments come from the model: a value that isn't an integer is
+        # returned as a tool error it can correct, rather than raised.
+        try:
+            limit = max(1, min(int(args.get("limit") or 12), 50))
+        except (TypeError, ValueError):
+            return {"error": "invalid_argument:limit", "kind": "error"}
         include = READ_TOOL_INCLUDE[tool_name]
 
         if include is None:  # generic, intent-routed search
@@ -197,6 +202,10 @@ class ContextGraphReconciliationTools(ReconciliationToolsPort):
             )
         else:  # targeted single-reader lookup
             pr_number = args.get("pr_number")
+            try:
+                pr_number = int(pr_number) if pr_number else None
+            except (TypeError, ValueError):
+                return {"error": "invalid_argument:pr_number", "kind": "error"}
             resolve_request = ResolveRequest(
                 pot_id=pot_id,
                 task=query or None,
@@ -205,7 +214,7 @@ class ContextGraphReconciliationTools(ReconciliationToolsPort):
                     repo_name=repo_name,
                     file_path=args.get("file_path"),
                     function_name=args.get("function_name"),
-                    pr_number=int(pr_number) if pr_number else None,
+                    pr_number=pr_number,
                 ),
                 max_items=limit,
             )
