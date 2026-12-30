@@ -1,5 +1,7 @@
 //! UPG-17: the backup of a Python release stays while anything is only there.
 
+use potpie_core::claims::ClaimRow;
+
 use super::*;
 
 fn write(home: &Path, name: &str) {
@@ -475,6 +477,42 @@ fn a_backup_stays_while_a_record_is_not_whole_in_the_new_stores() {
             assert!(kept_backup(home).unwrap().contains(&only[0]), "{at}");
         }
     }
+}
+
+/// UPG-14: names that this release does not know, and an ID that two claims
+/// share, are in the new stores, so nothing keeps the backup.
+#[test]
+fn unknown_names_and_shared_claim_ids_are_kept() {
+    let dir = home("2.1.0");
+    let path = dir.path().join("graph.json");
+    let mut graph: Value = read_json(&path).unwrap().unwrap();
+    let shared = graph["rows"][0]["record_id"].clone();
+    graph["rows"][1]["record_id"] = shared.clone();
+    // Each has something of its own that its new row cannot hold.
+    graph["rows"][0]["uuid"] = "first".into();
+    graph["rows"][1]["uuid"] = "second".into();
+    graph["rows"][1]["truth"] = "hearsay".into();
+    graph["labels"][0][2] = serde_json::json!(["Gadget", "Fix"]);
+    let fact = graph["rows"][1]["fact"].as_str().unwrap().to_owned();
+    fs::write(&path, graph.to_string()).unwrap();
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    assert_eq!(report.only_in_backup, Vec::<String>::new());
+
+    let graphs = dir.path().join("stores/graphs");
+    let graphs = LmdbStore::open(graphs, LocalStoreOptions::default()).unwrap();
+    let whole = graphs.whole(&PotId(POT_3.to_owned())).unwrap();
+    let is_second = |one: &&ClaimRow| one.properties.contains_key("legacy_record_id");
+    let second = whole.claims.iter().find(is_second).unwrap();
+    assert_eq!(second.properties["legacy_record_id"], shared);
+    assert_eq!(second.properties["legacy_truth"], "hearsay");
+    assert_eq!(second.fact.as_deref(), Some(&*fact));
+    let uuid = |id: &str| whole.legacy[&format!("claim/{id}")]["uuid"].clone();
+    assert_eq!(uuid(shared.as_str().unwrap()), "first");
+    assert_eq!(uuid(&second.record_id), "second");
+    let key = graph["labels"][0][1].as_str().unwrap();
+    let entity = whole.entities.iter().find(|one| one.key.as_str() == key);
+    let labels = &entity.unwrap().properties["legacy_labels"];
+    assert_eq!(*labels, serde_json::json!(["Gadget"]));
 }
 
 /// A record that the conversion cannot read stops it. None is skipped.
