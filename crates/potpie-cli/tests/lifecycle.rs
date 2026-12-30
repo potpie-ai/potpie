@@ -16,6 +16,9 @@ fn command(folder: &Path, home: &str, args: &[&str]) -> Command {
             command.env_remove(name);
         }
     }
+    // The sinks of an optimized build are Potpie's own.
+    command.env("POTPIE_SENTRY_ENABLED", "0");
+    command.env("POTPIE_PRODUCT_ANALYTICS_ENABLED", "0");
     command.current_dir(folder).args(["--json", "--home", home]);
     command.args(args).stdout(Stdio::piped());
     command
