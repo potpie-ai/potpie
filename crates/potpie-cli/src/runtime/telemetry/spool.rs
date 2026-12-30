@@ -83,8 +83,9 @@ pub fn append(mut record: Map<String, Value>) -> bool {
     // `potpie telemetry disable` saves the refusal, then deletes the queue.
     // Asking again while the lock still keeps that deletion out means either
     // this append sees the refusal and deletes the queue itself, or it wrote
-    // before the refusal and the deletion removes the record.
-    if written && super::Settings::load().state != super::State::Enabled {
+    // before the refusal and the deletion removes the record. A failed write
+    // can leave part of a line, so it asks too.
+    if super::Settings::load().state != super::State::Enabled {
         let _ = fs::remove_file(&path);
         return false;
     }

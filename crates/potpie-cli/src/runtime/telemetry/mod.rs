@@ -177,9 +177,10 @@ fn install_id() -> Option<String> {
     if let Some(install_id) = saved() {
         return Some(install_id);
     }
-    // A file that holds no ID is replaced, as the Python release did.
+    // A file that holds no ID is replaced, as the Python release did. An ID
+    // that later runs could not read back would count one machine as many.
     let install_id = id("install");
-    let _ = atomic_write_file(&path, &fresh(&install_id), true);
+    atomic_write_file(&path, &fresh(&install_id), true).ok()?;
     Some(install_id)
 }
 
