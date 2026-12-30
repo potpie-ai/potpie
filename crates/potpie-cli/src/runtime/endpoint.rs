@@ -533,7 +533,10 @@ impl OperationEndpoint {
         answer
             .map(ResponseValue::Operation)
             .map_err(|error| match error.category {
-                ErrorCategory::DaemonInternal => failed(internal(request_id)),
+                ErrorCategory::DaemonInternal => {
+                    crate::runtime::telemetry::report_unexpected(&error.code);
+                    failed(internal(request_id))
+                }
                 _ => failed(error),
             })
     }

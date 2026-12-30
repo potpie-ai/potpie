@@ -46,6 +46,7 @@ from .mutation_state import (
     _hidden_from_writer,
     _lookup_mutation_execution,
     _provenance_for_commit,
+    _shown_to_writer,
     _subgraph_versions,
     _version_conflict,
 )
@@ -121,6 +122,7 @@ def commit_mutation(
         return _fail_unsafe_recovery(self, record, lookup=lookup)
 
     if record.status in TERMINAL_PLAN_STATUSES:
+        record = _shown_to_writer(self, record)
         return GraphMutationCommitResult(
             ok=False,
             plan_id=record.plan_id,
@@ -717,6 +719,7 @@ def commit_status(self, plan_id: str, *, pot_id: str) -> GraphMutationCommitResu
         next_action = "Create a fresh proposal if a write is still needed."
     else:
         next_action = _commit_next_action(plan_id, approved=record.approval is not None)
+    record = _shown_to_writer(self, record)
     return replace(
         _committed_plan_result(record),
         ok=False,

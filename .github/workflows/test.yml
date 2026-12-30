@@ -292,6 +292,9 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Test runs must not count as users.
+    env:
+      POTPIE_TELEMETRY_DISABLED: "1"
     strategy:
       fail-fast: false
       matrix:

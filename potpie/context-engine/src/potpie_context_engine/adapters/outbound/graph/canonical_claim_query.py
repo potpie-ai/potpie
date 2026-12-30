@@ -361,11 +361,16 @@ def visible_cypher(element: str) -> str:
             f" AND all(prov_repo IN {names} WHERE prov_repo IN $allowed_repos))"
         )
     authors = _stored_list_cypher(f"{element}.prov_authors", ids=False)
+    missed = _stored_list_cypher(f"{element}.prov_note_partial", ids=False)
+    partial = (
+        f"CASE WHEN {element}.prov_note_values IS NULL"
+        f" THEN coalesce({element}.prov_partial, false) ELSE $viewer IN {missed} END"
+    )
     return (
         f"(NOT ({unreadable}) AND ((size({ids}) = 0 AND size({names}) = 0"
         f" AND ($viewer IS NULL OR ($viewer IN {authors}"
         f" AND NOT '{NO_REPOSITORY}' IN {stored_names}"
-        f" AND NOT ($complete_notes_only AND coalesce({element}.prov_partial, false)))))"
+        f" AND NOT ($complete_notes_only AND {partial}))))"
         f" OR ((size({ids}) > 0 OR size({names}) > 0)"
         f" AND NOT ($require_ids AND size({ids}) = 0)"
         f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids"

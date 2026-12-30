@@ -199,6 +199,8 @@ class GraphMutationPlanRecord:
     """The source id the host tied this plan's write to."""
     note_author: str | None = None
     """The verified author of a plan tied to no source, as the host named them."""
+    note_complete: bool = False
+    """Whether the run that made such a plan recorded every source it used."""
 
     def validate_prepared(self) -> None:
         prepared = self.prepared
@@ -273,6 +275,7 @@ class GraphMutationPlanRecord:
             "source_repository": self.source_repository,
             "source_id": self.source_id,
             "note_author": self.note_author,
+            "note_complete": self.note_complete,
         }
         return out
 
@@ -335,6 +338,7 @@ class GraphMutationPlanRecord:
             source_repository=str(raw.get("source_repository") or "") or None,
             source_id=raw.get("source_id"),
             note_author=raw.get("note_author"),
+            note_complete=raw.get("note_complete") is True,
         )
         record.validate_prepared()
         return record

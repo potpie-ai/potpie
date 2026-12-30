@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use potpie_cli::runtime::config::atomic_write_file;
+use potpie_cli::runtime::telemetry::events;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -883,6 +884,45 @@ pub fn nudge(home: &Path, agent: &str) -> Value {
         "outdated": state.outdated,
         "install_command": stale.then(|| format!("potpie skills install --agent {agent}")),
     })
+}
+
+/// Runs a `potpie skills` command that a person typed, and reports it as the
+/// Python release did. Setup installs skills through [`run`], unreported.
+pub fn run_reported(home: &Path, action: SkillsCmd) -> Result<Value, ClientError> {
+    let started = std::time::Instant::now();
+    let (verb, place) = match &action {
+        SkillsCmd::Install { place, .. } => ("install", place),
+        SkillsCmd::Update { place, .. } => ("update", place),
+        SkillsCmd::Remove { place, .. } => ("remove", place),
+        _ => return run(home, action),
+    };
+    let agent = place.agent.clone();
+    let scope = match place.path {
+        Some(_) => "project".to_owned(),
+        None => place.scope.clone(),
+    };
+    let answer = run(home, action);
+    let changed = answer.as_ref().ok().map(|answer| {
+        let rows = answer.get("changed").or(answer.get("removed"));
+        rows.and_then(Value::as_array).map_or(0, Vec::len)
+    });
+    if verb == "install" {
+        let (outcome, failure) = match (&answer, changed) {
+            (Ok(_), Some(0)) => ("already_installed", None),
+            (Ok(_), _) => ("installed", None),
+            (Err(error), _) if error.code == "skills_target_unwritable" => {
+                ("failed", Some("permission_denied"))
+            }
+            (Err(error), _) if error.code == "validation_error" => ("failed", Some("filesystem")),
+            (Err(_), _) => ("failed", Some("unexpected")),
+        };
+        events::skills_installed(&agent, &scope, outcome, started, failure);
+    }
+    if let Some(count) = changed {
+        let command = format!("skills {verb}");
+        events::usage(&command, "skills_result", Some(count), None, Map::new());
+    }
+    answer
 }
 
 #[cfg(test)]

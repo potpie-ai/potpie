@@ -66,6 +66,7 @@ from potpie_context_engine.core.repository_visibility import (
     documents_hidden,
     is_hidden,
     note_shown,
+    own_values,
     opened_only,
     sources_of,
 )
@@ -366,7 +367,7 @@ class _ClaimQueryPortBridge:
             }
         for key, props in found.items():
             _note_entity(props, key)
-        return found
+        return {key: own_values(props, allowed) for key, props in found.items()}
 
     def entity_properties(self, *, pot_id: str, entity_key: str) -> Any:
         allowed = allowed_for_read(self._allowed, pot_id)
@@ -378,7 +379,7 @@ class _ClaimQueryPortBridge:
             return {}
         if allowed is not None:
             _note_entity(props, entity_key)
-        return props
+        return own_values(props, allowed)
 
     async def entity_properties_async(self, *, pot_id: str, entity_key: str) -> Any:
         allowed = allowed_for_read(self._allowed, pot_id)
@@ -390,7 +391,7 @@ class _ClaimQueryPortBridge:
             return {}
         if allowed is not None:
             _note_entity(props, entity_key)
-        return props
+        return own_values(props, allowed)
 
 
 def _wider(filter_: ClaimQueryFilter) -> ClaimQueryFilter:
@@ -608,6 +609,13 @@ def _shown_slice(graph_slice: Any, allowed: AllowedSources | None) -> Any:
                 edge.predicate,
                 edge.to_key,
             )
+        graph_slice = replace(
+            graph_slice,
+            nodes=tuple(
+                replace(node, properties=own_values(node.properties, allowed))
+                for node in graph_slice.nodes
+            ),
+        )
     if allowed is None or not (allowed.opened_ids or allowed.opened_repositories):
         return graph_slice
     edges: list = []
@@ -1620,7 +1628,10 @@ def build_graph_runtime_with_sources(
       when notes are their authors' own, or ``None``. A note, and a plan tied
       to no source, is then shown only to a verified author it records; what
       has no verified author (stored before authors were recorded) is shown
-      to no one.
+      to no one. An entity several people's notes touch is shown to each of
+      them with only the values a source or their own note gave it. A note
+      that gives it another value than it has from someone else changes it for
+      its author alone, until a source gives a new one.
     * ``whole_pot``: a callable taking a pot id and answering whether the
       reader may read every source the pot's imports can have come from.
       Documents record no source, so a read that filters finds no document
