@@ -185,13 +185,19 @@ fn a_backup_stays_while_something_is_only_there() {
     let stray = format!("{resources}/runbook/scale/0009.txt");
     let loose = format!("{resources}/notes.txt");
     let old_graph = "context_graph/falkordb.db.before";
+    // Only the folder of a document has revisions in `.versions`.
+    let in_section = format!("{resources}/runbook/scale/.versions/notes.txt");
+    // An import leaves folders with such names, and no file.
+    let not_left = format!("{resources}/.runbook.trash.txt");
     type Change<'a> = &'a dyn Fn(&Path);
-    let cases: [(&str, Change<'_>); 10] = [
+    let cases: [(&str, Change<'_>); 12] = [
         ("context_graph/custom.db", &|home| {
             write(home, "context_graph/custom.db")
         }),
         ("index/custom.db", &|home| write(home, "index/custom.db")),
         ("0009.txt", &|home| write(home, &stray)),
+        (&in_section, &|home| write(home, &in_section)),
+        (&not_left, &|home| write(home, &not_left)),
         (&loose, &|home| write(home, &loose)),
         ("resources/loose.txt", &|home| {
             write(home, "resources/loose.txt")

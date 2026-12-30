@@ -203,8 +203,9 @@ fn documents(home: &Path, folder: &str, read: &PotDocuments) -> Result<Vec<Strin
         // deletes it. It never showed a `.staging.` copy, and deletes that too.
         let is_left = name.contains(".staging.") || name.contains(".trash.");
         let path = folder.join(&name);
+        let is_left = is_left && name.starts_with('.') && path.is_dir();
         let is_live = live.iter().any(|(_, one)| *one == path);
-        if !is_live && !(name.starts_with('.') && is_left) {
+        if !is_live && !is_left {
             list(&path, &mut there)?;
         }
     }
@@ -222,7 +223,13 @@ fn documents(home: &Path, folder: &str, read: &PotDocuments) -> Result<Vec<Strin
                 there.insert(root);
                 continue;
             }
-            list(&root, &mut there)?;
+            for name in sources::names(&root)? {
+                let path = root.join(name);
+                // The older revisions are roots of their own.
+                if path != versions || !path.is_dir() {
+                    list(&path, &mut there)?;
+                }
+            }
             there.remove(&root.join("meta.json"));
             for (section, seq) in revision.texts.keys() {
                 there.remove(&sources::text_file(&root, section, *seq));
@@ -236,7 +243,7 @@ fn documents(home: &Path, folder: &str, read: &PotDocuments) -> Result<Vec<Strin
     Ok(names.collect())
 }
 
-/// The files under `folder`, but not those of older revisions.
+/// The files under `folder`, or `folder` itself if it is a file.
 fn list(folder: &Path, files: &mut BTreeSet<PathBuf>) -> Result<(), UpgradeError> {
     if !folder.is_dir() {
         let name = folder.file_name().unwrap_or_default().to_string_lossy();
@@ -246,9 +253,7 @@ fn list(folder: &Path, files: &mut BTreeSet<PathBuf>) -> Result<(), UpgradeError
         return Ok(());
     }
     for name in sources::names(folder)? {
-        if name != ".versions" {
-            list(&folder.join(name), files)?;
-        }
+        list(&folder.join(name), files)?;
     }
     Ok(())
 }
