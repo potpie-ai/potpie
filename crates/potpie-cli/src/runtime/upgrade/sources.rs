@@ -289,6 +289,14 @@ pub fn hash(
             sum.update(&buffer[..read]);
         }
         hashes.insert(name.to_owned(), format!("{:x}", sum.finalize()));
+    } else if fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink()) {
+        // Its data can be on a disk that is not there now.
+        let message = format!(
+            "{} is a link to something that is not there",
+            path.display()
+        );
+        return Err(UpgradeError::new("old_home_unreadable", message)
+            .next("make its target available, or delete the link, and try again"));
     }
     Ok(())
 }

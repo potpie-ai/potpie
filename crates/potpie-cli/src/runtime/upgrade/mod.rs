@@ -1206,7 +1206,36 @@ fn move_away(from: &Path, to: &Path) -> Result<(), UpgradeError> {
             .and_then(|()| fs::remove_file(from))
             .map_err(|error| io(from, error));
     }
+    #[cfg(unix)]
+    keep_targets(from, from)?;
     fs::rename(from, to).map_err(|error| io(from, error))
+}
+
+/// Makes each relative link in `folder` that leaves `moving` an absolute one,
+/// so that it has the same target after `moving` moved.
+#[cfg(unix)]
+fn keep_targets(moving: &Path, folder: &Path) -> Result<(), UpgradeError> {
+    if !folder.is_dir() {
+        return Ok(());
+    }
+    for name in sources::names(folder)? {
+        let path = folder.join(name);
+        let Ok(target) = fs::read_link(&path) else {
+            keep_targets(moving, &path)?;
+            continue;
+        };
+        let stays = fs::canonicalize(moving).map_err(|error| io(moving, error))?;
+        let whole = fs::canonicalize(&path).ok();
+        let whole = whole.filter(|whole| target.is_relative() && !whole.starts_with(stays));
+        if let Some(whole) = whole {
+            let new = sources::beside(&path, ".relinked");
+            remove(&new)?;
+            let made =
+                std::os::unix::fs::symlink(whole, &new).and_then(|()| fs::rename(&new, &path));
+            made.map_err(|error| io(&path, error))?;
+        }
+    }
+    Ok(())
 }
 
 /// Gives the settings the values that this release knows.
