@@ -130,8 +130,10 @@ fn id(prefix: &str) -> String {
 
 /// The anonymous ID of this installation, in the file that the Python release
 /// shares. Each run records when it last saw it. When two commands start on a
-/// new machine at once, both keep the ID that was saved first.
-fn install_id() -> String {
+/// new machine at once, both keep the ID that was saved first. `None` when
+/// there is no ID and another process is making one, so this run sends
+/// nothing rather than invent a second ID.
+fn install_id() -> Option<String> {
     let path = config_dir().join("telemetry").join("identity.json");
     let now = now();
     let encode = |identity: Value| {
@@ -161,7 +163,7 @@ fn install_id() -> String {
         Some(install_id)
     };
     if let Some(install_id) = saved() {
-        return install_id;
+        return Some(install_id);
     }
     // Commands that start together create the ID one at a time, so the later
     // ones find the first one's ID.
@@ -169,33 +171,32 @@ fn install_id() -> String {
     let locked = lock
         .as_ref()
         .is_some_and(|file| spool::acquire(|| file.try_lock()));
-    if locked {
-        if let Some(install_id) = saved() {
-            return install_id;
-        }
+    if !locked {
+        return None;
+    }
+    if let Some(install_id) = saved() {
+        return Some(install_id);
     }
     // A file that holds no ID is replaced, as the Python release did.
     let install_id = id("install");
     let _ = atomic_write_file(&path, &fresh(&install_id), true);
-    install_id
+    Some(install_id)
 }
 
 fn start(command: Option<String>, output_mode: &'static str, is_daemon: bool) {
     let settings = Settings::load();
     if !settings.sends() {
-        // A command that queued while `telemetry disable` ran can leave a
-        // queue behind; the next command after the refusal deletes it.
-        if settings.state == State::Disabled && spool::has_records() {
-            discard();
-        }
         return;
     }
+    let Some(install_id) = install_id() else {
+        return;
+    };
     let (service, unexpected_code) = match is_daemon {
         true => ("potpie-daemon", "unexpected_daemon_error"),
         false => ("potpie-cli", "unexpected_cli_error"),
     };
     let context = Context {
-        install_id: install_id(),
+        install_id,
         invocation_id: id("invoke"),
         session_id: id("daemon"),
         environment: settings.environment.clone(),

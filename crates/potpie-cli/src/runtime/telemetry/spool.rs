@@ -64,7 +64,7 @@ pub fn append(mut record: Map<String, Value>) -> bool {
     // One write of a short line with O_APPEND never interleaves with another.
     let write = |mut file: File| file.write_all(line.as_bytes()).is_ok();
     let open = || OpenOptions::new().append(true).open(&path);
-    match open() {
+    let written = match open() {
         Ok(file) => write(file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Only this user may read the queue, on Windows too, so only a
@@ -79,7 +79,16 @@ pub fn append(mut record: Map<String, Value>) -> bool {
             open().is_ok_and(write)
         }
         Err(_) => false,
+    };
+    // `potpie telemetry disable` saves the refusal, then deletes the queue.
+    // Asking again while the lock still keeps that deletion out means either
+    // this append sees the refusal and deletes the queue itself, or it wrote
+    // before the refusal and the deletion removes the record.
+    if written && super::Settings::load().state != super::State::Enabled {
+        let _ = fs::remove_file(&path);
+        return false;
     }
+    written
 }
 
 /// Tries a lock until `LOCK_WAIT` passes, so a process stopped while it holds
@@ -149,8 +158,8 @@ pub fn take() -> Vec<Map<String, Value>> {
 
 /// Drops whatever waits. `potpie telemetry disable` calls it.
 pub fn discard() {
-    // The queue goes even when an appender holds the lock too long. If that
-    // appender then recreates it, the next command deletes it.
+    // The queue goes even when an appender holds the lock too long; that
+    // appender deletes what it writes once it sees the refusal.
     let rotation = lock_file("spool.rotate.lock");
     let _ = rotation.as_ref().map(|file| acquire(|| file.try_lock()));
     let _ = fs::remove_file(path());
