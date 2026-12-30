@@ -17,44 +17,78 @@ use uuid::Uuid;
 
 use potpie_core::protocol::{JsonMap, PROTOCOL_RANGE};
 
+/// Supported format of the local connection record.
 pub const DISCOVERY_SCHEMA_VERSION: u32 = 1;
+/// File clients read to locate a daemon.
 pub const DISCOVERY_FILENAME: &str = "discovery.json";
+/// Private file containing this boot's bearer token.
 pub const CREDENTIAL_FILENAME: &str = "daemon.credential";
+/// File containing the daemon process ID.
 pub const PID_FILENAME: &str = "daemon.pid";
+/// File containing global and pot-specific settings.
 pub const CONFIG_FILENAME: &str = "config.json";
+/// Local catalog of pots and source registrations.
 pub const POTS_FILENAME: &str = "pots.json";
+/// Credential scheme used by the operations endpoint.
 pub const AUTHENTICATION_SCHEME: &str = "bearer";
 #[cfg(unix)]
 const CONSERVATIVE_UDS_PATH_LIMIT: usize = 90;
 
+/// A failure reading, validating, or updating the local home.
 #[derive(Debug, Error)]
 pub enum LocalStateError {
+    /// A filesystem operation failed.
     #[error("local state I/O error at {path}: {source}")]
     Io {
+        /// File or directory involved.
         path: PathBuf,
+        /// Underlying operating system error.
         #[source]
         source: std::io::Error,
     },
+    /// The file does not decode as the expected JSON record.
     #[error("corrupt or unreadable local JSON at {path}: {message}")]
-    CorruptJson { path: PathBuf, message: String },
+    CorruptJson {
+        /// File that failed to decode.
+        path: PathBuf,
+        /// Reason decoding failed.
+        message: String,
+    },
     /// Someone else can have written or read it.
     #[error("{path} is not safe to use: {message}")]
-    Unsafe { path: PathBuf, message: String },
+    Unsafe {
+        /// File that failed the safety check.
+        path: PathBuf,
+        /// Ownership or permission problem.
+        message: String,
+    },
+    /// The registry rejects this setting.
     #[error("invalid setting {key:?}: {message}")]
-    InvalidSetting { key: String, message: String },
+    InvalidSetting {
+        /// Requested setting name.
+        key: String,
+        /// Value or scope constraint that failed.
+        message: String,
+    },
+    /// No pot matches the supplied name or ID.
     #[error("pot not found: {0}")]
     PotNotFound(String),
+    /// The selected pot has been retired.
     #[error("pot is archived and cannot accept writes or selection: {0}")]
     PotArchived(String),
+    /// A proposed name would shadow a pot ID.
     #[error(
         "'{0}' is another pot's id; a name that shadows an id makes every reference to that \
          pot ambiguous."
     )]
     PotNameIsId(String),
+    /// No pot was named and the home has no active pot.
     #[error("no active pot selected; run `potpie pot use <name>` or `potpie setup`")]
     NoActivePot,
+    /// The home needs conversion or recovery.
     #[error("{0}")]
     Home(crate::runtime::upgrade::UpgradeError),
+    /// The connection record or credential is unusable.
     #[error("invalid daemon discovery or credential: {0}")]
     Discovery(String),
 }
@@ -234,16 +268,24 @@ fn close_to_others(path: &Path) -> io::Result<()> {
 // Settings Registry (all 17 keys of the Python releases)
 // ---------------------------------------------------------------------------
 
+/// Validation and lookup rules for one configuration key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingSpec {
+    /// Name accepted by `potpie config`.
     pub key: &'static str,
+    /// What the setting controls.
     pub description: &'static str,
+    /// Fallback when no layer supplies a value.
     pub default_value: Option<&'static str>,
+    /// Environment override, if supported.
     pub env_var: Option<&'static str>,
+    /// Allowed spellings, or an empty slice for free text.
     pub choices: &'static [&'static str],
+    /// Whether this key accepts a local pot override.
     pub pot_scoped: bool,
 }
 
+/// Registry shared by configuration validation and help.
 pub const SETTINGS: [SettingSpec; 18] = [
     SettingSpec {
         key: "profile",
@@ -392,22 +434,30 @@ pub const SETTINGS: [SettingSpec; 18] = [
     },
 ];
 
+/// Looks up an exact key without reading the home.
 pub fn find_setting(key: &str) -> Option<&'static SettingSpec> {
     SETTINGS.iter().find(|s| s.key == key)
 }
 
+/// Settings persisted in one home.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalConfigFile {
+    /// Settings shared across the home.
     #[serde(default)]
     pub global: BTreeMap<String, String>,
+    /// Overrides grouped by pot ID.
     #[serde(default)]
     pub pots: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+/// One effective setting and its provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSetting {
+    /// Registry name.
     pub key: String,
+    /// Winning value, absent when no layer sets it.
     pub value: Option<String>,
+    /// Layer that supplied the value.
     pub source: String,
 }
 
@@ -418,14 +468,17 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
+    /// Selects a home without creating its settings file.
     pub fn new(home: impl Into<PathBuf>) -> Self {
         Self { home: home.into() }
     }
 
+    /// Returns the settings file in this home.
     pub fn path(&self) -> PathBuf {
         self.home.join(CONFIG_FILENAME)
     }
 
+    /// Reads saved settings, returning defaults for an absent file.
     pub fn load(&self) -> Result<LocalConfigFile, LocalStateError> {
         let p = self.path();
         if !p.exists() {
@@ -471,6 +524,7 @@ impl ConfigStore {
         atomic_write_file(&self.path(), &bytes, true)
     }
 
+    /// Validates the key and scope before saving a global or pot override.
     pub fn set(&self, key: &str, value: &str, pot_id: Option<&str>) -> Result<(), LocalStateError> {
         let spec = find_setting(key).ok_or_else(|| LocalStateError::InvalidSetting {
             key: key.to_string(),
@@ -560,6 +614,7 @@ impl ConfigStore {
         })
     }
 
+    /// Removes the selected override and reports whether it existed.
     pub fn unset(&self, key: &str, pot_id: Option<&str>) -> Result<bool, LocalStateError> {
         if let Some(pot_id) = pot_id {
             return self.change_pot_settings(pot_id, |settings| settings.remove(key).is_some());
@@ -621,6 +676,7 @@ impl ConfigStore {
         })
     }
 
+    /// Resolves every registered key for the selected scope.
     pub fn list_resolved(
         &self,
         pot_id: Option<&str>,
@@ -637,10 +693,14 @@ impl ConfigStore {
 // Local Pot Catalog (<home>/pots.json)
 // ---------------------------------------------------------------------------
 
+/// Persistent identity and lifecycle state of one pot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PotRecord {
+    /// Stable ID used to address the pot's stores.
     pub pot_id: String,
+    /// User-facing name, which can change.
     pub name: String,
+    /// Whether normal selection must refuse the pot.
     #[serde(default)]
     pub archived: bool,
     /// Fields this build does not use, such as `settings`. A save keeps them.
@@ -652,56 +712,76 @@ pub struct PotRecord {
 /// order in which they were created.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PotsFile {
+    /// Records indexed by stable pot ID.
     #[serde(default)]
     pub pots: IndexMap<String, PotRecord>,
+    /// ID selected outside repository routing.
     #[serde(default)]
     pub active: Option<String>,
+    /// Registrations grouped by pot ID.
     #[serde(default)]
     pub sources: IndexMap<String, Vec<SourceRecord>>,
+    /// Default pot ID for each repository identity.
     #[serde(default)]
     pub repo_defaults: IndexMap<String, String>,
+    /// Unrecognized catalog fields preserved across edits.
     #[serde(flatten)]
     pub other: JsonMap,
 }
 
+/// A location registered with a pot, without its contents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceRecord {
+    /// ID used to inspect or remove the registration.
     pub source_id: String,
+    /// Provider or source category.
     #[serde(default)]
     pub kind: String,
+    /// Display name within the pot.
     #[serde(default)]
     pub name: String,
+    /// Path, remote, or provider reference when available.
     #[serde(default)]
     pub location: Option<String>,
+    /// Provider metadata preserved on save.
     #[serde(flatten)]
     pub other: JsonMap,
 }
 
+/// Catalog entry annotated with the current selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PotSummary {
+    /// Stable ID suitable for subsequent calls.
     pub pot_id: String,
+    /// Current display name.
     pub name: String,
+    /// Whether the pot is retired.
     pub archived: bool,
+    /// Whether this is the home's active pot.
     pub active: bool,
 }
 
 /// A field of an archived pot until its data is gone.
 const CLEARING: &str = "clearing";
 
+/// File-backed directory of local pots and repository defaults.
 #[derive(Debug, Clone)]
 pub struct LocalPotCatalog {
     home: PathBuf,
 }
 
 impl LocalPotCatalog {
+    /// Selects the catalog under a home without reading it.
     pub fn new(home: impl Into<PathBuf>) -> Self {
         Self { home: home.into() }
     }
 
+    /// Returns the path to the pot catalog.
     pub fn path(&self) -> PathBuf {
         self.home.join(POTS_FILENAME)
     }
 
+    /// Reads and validates the catalog before exposing its records.
     pub fn load(&self) -> Result<PotsFile, LocalStateError> {
         let path = self.path();
         let raw = match fs::read(&path) {
@@ -748,6 +828,7 @@ impl LocalPotCatalog {
         Ok(changed)
     }
 
+    /// Summarizes the catalog in stored order.
     pub fn list_pots(&self) -> Result<Vec<PotSummary>, LocalStateError> {
         let state = self.load()?;
         let active = state.active.as_deref();
@@ -763,6 +844,7 @@ impl LocalPotCatalog {
             .collect())
     }
 
+    /// Returns the current selection if one exists.
     pub fn active_pot(&self) -> Result<Option<PotSummary>, LocalStateError> {
         let state = self.load()?;
         let Some(active_id) = state.active else {
@@ -819,6 +901,7 @@ impl LocalPotCatalog {
         })
     }
 
+    /// Resolves a live name or ID and saves it as the active pot.
     pub fn use_pot(&self, pot_ref: &str) -> Result<PotSummary, LocalStateError> {
         self.update(|state| {
             let found = find_pot_in_state(state, pot_ref)?;
@@ -926,36 +1009,54 @@ pub(crate) fn find_pot_in_state<'a>(
 // Daemon Discovery, Credential, and PID files (schema_version: 1)
 // ---------------------------------------------------------------------------
 
+/// How a local client reaches the operations listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryTransport {
+    /// Socket type, `uds` or `tcp`.
     pub kind: String, // "uds" | "tcp"
+    /// Unix socket path or loopback IP address.
     pub address: String,
+    /// TCP port, absent for a Unix socket.
     pub port: Option<u16>,
 }
 
+/// Protocol versions accepted by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryProtocol {
+    /// Lowest supported version, inclusive.
     pub min: i64,
+    /// Highest supported version, inclusive.
     pub max: i64,
 }
 
+/// How to obtain credentials for this boot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryAuthentication {
+    /// Authentication mechanism advertised to clients.
     pub scheme: String,
+    /// Path to the private token, not the token itself.
     pub credential_file: String,
 }
 
+/// Published identity and connection parameters of a local daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonDiscovery {
+    /// Version of the discovery file layout.
     pub schema_version: u32,
+    /// Boot ID clients check during handshake.
     pub instance_id: String,
+    /// Process that owns the listener.
     pub pid: u32,
+    /// Address of the operations endpoint.
     pub transport: DiscoveryTransport,
+    /// Supported operation protocol range.
     pub protocol: DiscoveryProtocol,
+    /// Credential scheme and location.
     pub authentication: DiscoveryAuthentication,
 }
 
 impl DaemonDiscovery {
+    /// Builds a discovery record for a bound listener.
     pub fn new(home: &Path, instance_id: String, pid: u32, transport: DiscoveryTransport) -> Self {
         let cred = home.join(CREDENTIAL_FILENAME);
         Self {
@@ -1037,6 +1138,7 @@ pub fn private_folder(folder: &Path, home: &Path) -> io::Result<()> {
     fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
 }
 
+/// Publishes the credential, process ID, and discovery record for a running daemon.
 pub fn write_daemon_records(
     home: &Path,
     discovery: &DaemonDiscovery,
@@ -1105,6 +1207,7 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>, LocalStateError> {
     Ok(Some(bytes))
 }
 
+/// Reads and checks the local connection files before returning the bearer token.
 pub fn read_daemon_connection(home: &Path) -> Result<(DaemonDiscovery, String), LocalStateError> {
     let disc_path = home.join(DISCOVERY_FILENAME);
     let Some(raw) = read_private(&disc_path)? else {
@@ -1141,6 +1244,7 @@ pub fn read_daemon_connection(home: &Path) -> Result<(DaemonDiscovery, String), 
     Ok((discovery, token))
 }
 
+/// Removes connection files only for the expected daemon instance.
 pub fn remove_daemon_records(home: &Path, expected_instance_id: &str) {
     let Ok((disc, _)) = read_daemon_connection(home) else {
         return;

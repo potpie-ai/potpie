@@ -17,21 +17,30 @@ use potpie_core::journal::{JournalLimits, JournalState};
 use potpie_store::{ClaimFacts, DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
 use roaring::RoaringBitmap;
 
+/// Named database capacity for one LMDB environment.
 pub const MAX_NAMED_DBS: u32 = 22;
 /// How many reads all processes together can have open on one pot. LMDB allows
 /// 126 by default, and the engine runs two for each core. The process that opens
 /// a pot first sets the size for all that join it.
 const MAX_READERS: u32 = 1024;
+/// Bound on retries after map size changes.
 pub const MAX_MAP_RESIZE_ATTEMPTS: usize = 8;
 const MAX_CACHED_BITMAPS_PER_BUCKET: usize = 4096;
 
+/// Secondary index used to cache sets of claim ordinals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitmapBucket {
+    /// Claims grouped by relation.
     Predicate,
+    /// Claims grouped by originating entity.
     Subject,
+    /// Claims grouped by destination entity.
     Object,
+    /// Claims grouped by graph partition.
     Subgraph,
+    /// Claims grouped by deployment context.
     Environment,
+    /// Special sets such as retired claims.
     Minority,
 }
 
@@ -81,28 +90,43 @@ impl HotBitmapCache {
 
 /// All named LMDB databases inside one per-pot environment.
 pub struct PotDb {
+    /// Pot assigned to this environment.
     pub pot_id: String,
+    /// Shared LMDB environment for transactions.
     pub env: Env<WithoutTls>,
+    /// Metadata such as revision and allocation counters.
     pub meta: Database<Str, Bytes>,
+    /// Serialized entities by canonical key.
     pub entities: Database<Str, Bytes>,
+    /// Serialized claims by local ordinal.
     pub claims: Database<U32<BE>, Bytes>,
+    /// Maps a stable incarnation ID to its local ordinal.
     pub claim_by_record_id: Database<Str, U32<BE>>,
+    /// Ordinals by predicate.
     pub idx_predicate: Database<Str, Bytes>,
+    /// Ordinals by subject key.
     pub idx_subject: Database<Str, Bytes>,
+    /// Ordinals by object key.
     pub idx_object: Database<Str, Bytes>,
+    /// Ordinals by graph partition.
     pub idx_subgraph: Database<Str, Bytes>,
+    /// Ordinals by deployment environment.
     pub idx_environment: Database<Str, Bytes>,
     /// Minority-set RoaringBitmaps (`"_invalidated"`, `"_retired"`).
     pub idx_minority: Database<Str, Bytes>,
+    /// Execution receipts for replay checks.
     pub receipts: Database<Str, Bytes>,
     /// The header of each commit, under its sequence number.
     pub commits: Database<U64<BE>, Bytes>,
     /// What each commit changed, under the sequence number of the commit.
     pub commit_deltas: Database<U64<BE>, Bytes>,
+    /// Restore proposals by preview ID.
     pub previews: Database<Str, Bytes>,
+    /// Persisted plan metadata.
     pub plans: Database<Str, Bytes>,
     /// The frozen change of each plan. It is written once.
     pub plan_changes: Database<Str, Bytes>,
+    /// Idempotency key to owning plan.
     pub plan_reservations: Database<Str, Str>,
     /// Co-located Graph V2 staging inbox items (`item_id -> JSON`).
     pub inbox: Database<Str, Bytes>,
@@ -127,6 +151,7 @@ pub struct PotDb {
 }
 
 impl PotDb {
+    /// Opens the pot environment and initializes its named databases.
     pub fn open(pot_id: &str, dir: &Path, options: LocalStoreOptions) -> Result<Self, StoreError> {
         fs::create_dir_all(dir)
             .map_err(|e| StoreError::Internal(format!("create pot dir {}: {e}", dir.display())))?;
@@ -284,6 +309,7 @@ impl PotDb {
         Ok(marked == Some(&self.read_revision(txn)?.0.to_le_bytes()))
     }
 
+    /// Marks the claim end index complete in this transaction.
     pub fn mark_every_end(&self, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
         let revision = self.read_revision(wtxn)?.0.to_le_bytes();
         self.meta
@@ -445,10 +471,12 @@ impl PotDb {
         unsafe { self.env.resize(0) }.map_err(map_heed_err)
     }
 
+    /// Flushes pending LMDB changes to disk.
     pub fn force_sync(&self) -> Result<(), StoreError> {
         self.env.force_sync().map_err(map_heed_err)
     }
 
+    /// Reads the graph version visible to the transaction.
     pub fn read_revision(&self, txn: &RoTxn<'_>) -> Result<Revision, StoreError> {
         match self.meta.get(txn, "revision").map_err(map_heed_err)? {
             Some(bytes) if bytes.len() == 8 => {
@@ -460,6 +488,7 @@ impl PotDb {
         }
     }
 
+    /// Sets the graph version in the current write.
     pub fn write_revision(&self, wtxn: &mut RwTxn<'_>, rev: Revision) -> Result<(), TxnErr> {
         let had_every_end = self.has_every_end(wtxn)?;
         self.meta
@@ -471,6 +500,7 @@ impl PotDb {
         }
     }
 
+    /// Allocates a prefixed identifier within this transaction.
     pub fn alloc_id(&self, wtxn: &mut RwTxn<'_>, prefix: &str) -> Result<String, TxnErr> {
         let next = match self.meta.get(wtxn, "next_id").map_err(TxnErr::from_heed)? {
             Some(bytes) if bytes.len() == 8 => {
@@ -486,6 +516,7 @@ impl PotDb {
         Ok(format!("{prefix}-{next}"))
     }
 
+    /// Allocates the next numeric claim key.
     pub fn alloc_ordinal(&self, wtxn: &mut RwTxn<'_>) -> Result<u32, TxnErr> {
         let next = match self
             .meta
@@ -505,6 +536,7 @@ impl PotDb {
         Ok(next)
     }
 
+    /// Reads the journal metadata visible to this transaction.
     pub fn read_journal_state(&self, txn: &RoTxn<'_>) -> Result<JournalState, StoreError> {
         match self.meta.get(txn, "journal_state").map_err(map_heed_err)? {
             Some(bytes) => serde_json::from_slice(bytes)
@@ -523,6 +555,7 @@ impl PotDb {
         }
     }
 
+    /// Replaces journal metadata in the current write.
     pub fn write_journal_state(
         &self,
         wtxn: &mut RwTxn<'_>,
@@ -538,12 +571,16 @@ impl PotDb {
 
 /// Why a write did not land. The first two are tried again.
 pub enum TxnErr {
+    /// The transaction needs a larger map.
     MapFull,
+    /// Another opener changed the map size.
     MapResized,
+    /// A store failure that resizing cannot resolve.
     Store(StoreError),
 }
 
 impl TxnErr {
+    /// Distinguishes retryable map errors from other LMDB failures.
     pub fn from_heed(err: heed::Error) -> Self {
         match err {
             heed::Error::Mdb(MdbError::MapFull) => Self::MapFull,
@@ -559,6 +596,7 @@ impl From<StoreError> for TxnErr {
     }
 }
 
+/// Converts an LMDB error into a backend failure.
 pub fn map_heed_err(err: heed::Error) -> StoreError {
     StoreError::Internal(format!("LMDB error: {err}"))
 }
@@ -603,6 +641,7 @@ pub fn read_interval(ordinal: u32, bytes: &[u8]) -> Result<ClaimInterval, StoreE
 /// LMDB refuses an empty key and a longer one, so none is stored.
 const MAX_KEY_BYTES: usize = potpie_core::identity::MAX_NAME_BYTES;
 
+/// Checks that a key is nonempty and fits the byte limit.
 pub fn is_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_BYTES
 }
@@ -619,6 +658,7 @@ pub fn lookup<'txn>(
     db.get(txn, key).map_err(map_heed_err)
 }
 
+/// Reads the claim ordinals for an index key.
 pub fn read_bitmap(
     db: &Database<Str, Bytes>,
     txn: &RoTxn<'_>,
@@ -631,6 +671,7 @@ pub fn read_bitmap(
     }
 }
 
+/// Stores a set of ordinals or removes the key for an empty set.
 pub fn write_bitmap(
     db: &Database<Str, Bytes>,
     wtxn: &mut RwTxn<'_>,
@@ -659,6 +700,7 @@ pub struct PotPool {
 }
 
 impl PotPool {
+    /// Creates a pool rooted at the supplied directory with one policy for all pots.
     pub fn new(root: PathBuf, options: LocalStoreOptions) -> Result<Self, StoreError> {
         fs::create_dir_all(&root)
             .map_err(|e| StoreError::Internal(format!("create store root: {e}")))?;
@@ -701,6 +743,7 @@ impl PotPool {
         Ok(slot)
     }
 
+    /// Reuses the pot's shared environment or opens it on first access.
     pub fn get_or_open(&self, pot_id: &PotId) -> Result<Arc<PotDb>, StoreError> {
         // Opening can wait for another process, grow the map and backfill
         // claim_ends. None of those should block a different pot.

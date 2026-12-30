@@ -30,7 +30,7 @@ Use these commands to inspect and change repository routing:
 ```bash
 potpie pot linked
 potpie pot default show
-potpie pot default set payments
+potpie pot default set billing
 potpie pot default clear
 ```
 

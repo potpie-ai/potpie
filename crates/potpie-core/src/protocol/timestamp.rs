@@ -24,6 +24,7 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
+    /// Reads the current UTC time for a protocol message.
     pub fn now() -> Self {
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)

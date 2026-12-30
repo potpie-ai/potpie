@@ -12,7 +12,9 @@ use crate::claims::UtcMicros;
 use crate::identity::sha256_hex;
 use crate::mutations::canonical_json_bytes;
 
+/// Storage format of journal entries.
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
+/// Version of the field names tracked in deltas.
 pub const JOURNAL_FIELD_REGISTRY_VERSION: u32 = 1;
 
 /// The code of a refusal that has no code of its own.
@@ -22,11 +24,14 @@ pub const INVALID_JOURNAL: &str = "invalid_journal";
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("{message}")]
 pub struct JournalError {
+    /// Stable refusal identifier.
     pub code: &'static str,
+    /// Reason the journal rejected the operation.
     pub message: String,
 }
 
 impl JournalError {
+    /// Builds a refusal with a code and explanation.
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -35,15 +40,20 @@ impl JournalError {
     }
 }
 
+/// Minimum permission for a journal operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessLevel {
+    /// Inspect state.
     Read,
+    /// Change graph records.
     Write,
+    /// Perform privileged changes.
     Admin,
 }
 
 impl AccessLevel {
+    /// Orders permissions from least to most privileged.
     pub const fn rank(self) -> u8 {
         match self {
             Self::Read => 0,
@@ -53,6 +63,7 @@ impl AccessLevel {
     }
 }
 
+/// Returns the highest permission or write access for an empty list.
 pub fn strongest_access(levels: &[AccessLevel]) -> AccessLevel {
     levels
         .iter()
@@ -61,36 +72,52 @@ pub fn strongest_access(levels: &[AccessLevel]) -> AccessLevel {
         .unwrap_or(AccessLevel::Write)
 }
 
+/// Which changes to undo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestoreMode {
+    /// Undo a particular commit.
     Revert,
+    /// Undo changes after a target commit.
     Rollback,
 }
 
+/// Kind of row represented by a journal entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalRecordKind {
+    /// An entity row.
     Entity,
+    /// One incarnation of a claim.
     Claim,
 }
 
+/// Image of one graph row at a journal boundary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalRecord {
+    /// Physical identity of the row.
     pub record_id: String,
+    /// Owning pot.
     pub pot_id: String,
+    /// Entity or claim key across revisions.
     pub logical_key: String,
+    /// Which record schema applies.
     pub kind: JournalRecordKind,
+    /// Values indexed by journal field name.
     pub fields: BTreeMap<String, serde_json::Value>,
 }
 
+/// A field that distinguishes a missing value from JSON null.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldValue {
+    /// Whether the field exists.
     pub present: bool,
+    /// JSON content when the field exists.
     pub value: Option<serde_json::Value>,
 }
 
 impl FieldValue {
+    /// Represents a missing field.
     pub fn absent() -> Self {
         Self {
             present: false,
@@ -98,6 +125,7 @@ impl FieldValue {
         }
     }
 
+    /// Preserves a supplied JSON value, including null.
     pub fn present(value: serde_json::Value) -> Self {
         Self {
             present: true,
@@ -105,6 +133,7 @@ impl FieldValue {
         }
     }
 
+    /// Rejects a value attached to an absent field.
     pub fn validate(&self) -> Result<(), JournalError> {
         if !self.present && self.value.is_some() {
             return Err(JournalError::new(
@@ -116,21 +145,33 @@ impl FieldValue {
     }
 }
 
+/// One difference between two record images.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldChange {
+    /// Name of the changed field.
     pub path: Vec<String>,
+    /// Field state before the write.
     pub before: FieldValue,
+    /// Field state after the write.
     pub after: FieldValue,
 }
 
+/// Changes to a single graph record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordChange {
+    /// Physical row affected by the write.
     pub record_id: String,
+    /// Logical identity across versions.
     pub logical_key: String,
+    /// Schema for interpreting the fields.
     pub kind: JournalRecordKind,
+    /// Kind of change made to the row.
     pub action: String,
+    /// Individual field differences.
     pub fields: Vec<FieldChange>,
+    /// Original row image when available.
     pub before_record: Option<JournalRecord>,
+    /// Resulting row image when available.
     pub after_record: Option<JournalRecord>,
 }
 
@@ -178,11 +219,16 @@ fn collect_changes(
     });
 }
 
+/// Bounds on retained changes and query results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalLimits {
+    /// Record budget for one change set.
     pub max_records: usize,
+    /// Byte budget for one change set.
     pub max_bytes: usize,
+    /// Record limit for a detailed response.
     pub max_detail_records: usize,
+    /// Largest journal page.
     pub max_page_size: usize,
 }
 
@@ -197,24 +243,39 @@ impl Default for JournalLimits {
     }
 }
 
+/// Marks a resource operation that prevents a restore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceGuard {
+    /// Identifier used to correlate the resource write.
     pub operation_id: String,
+    /// Holder of the guard.
     pub owner: String,
+    /// Resource generation for this operation.
     pub generation: u64,
+    /// Progress of the guarded operation.
     pub status: String,
 }
 
+/// Pot state used to validate writes and restores.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalState {
+    /// Pot whose changes the journal records.
     pub pot_id: String,
+    /// Epoch that invalidates earlier previews.
     pub generation: String,
+    /// Position of the latest change.
     pub sequence: u64,
+    /// Most recent commit, if any.
     pub head: Option<String>,
+    /// Beginning of the available history.
     pub coverage_start: u64,
+    /// Epoch for changes to document resources.
     pub resource_generation: u64,
+    /// Operation blocking a restore, if any.
     pub resource_guard: Option<ResourceGuard>,
+    /// Whether this pot permits restores.
     pub rollback_enabled: bool,
+    /// Size and pagination bounds.
     pub limits: JournalLimits,
 }
 
@@ -222,21 +283,35 @@ pub struct JournalState {
 /// apart from it, so that a page of commits does not read them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitHeader {
+    /// Pot that received the write.
     pub pot_id: String,
+    /// Identity of this change set.
     pub commit_id: String,
+    /// Epoch in which the commit landed.
     pub journal_generation: String,
+    /// Commit position within its generation.
     pub sequence: u64,
+    /// Previous head, if any.
     pub parent_commit_id: Option<String>,
+    /// Principal responsible for the write.
     pub actor: String,
+    /// How the write entered the system.
     pub origin: String,
+    /// Description supplied with the write.
     pub message: String,
+    /// Time the write took effect.
     pub committed_at: UtcMicros,
+    /// Permission needed to undo the write.
     pub required_access: AccessLevel,
+    /// Whether the operation supports reversal.
     pub rollback_supported: bool,
+    /// Why this operation cannot be reversed.
     pub unsupported_reason: Option<String>,
     /// Whether `touched_keys` names every record that the commit changed.
     pub diff_complete: bool,
+    /// Number of rows touched.
     pub affected_record_count: usize,
+    /// Related document operation, if any.
     pub resource_operation_id: Option<String>,
     /// Sorted, and at most [`JournalLimits::max_records`].
     pub touched_keys: Vec<String>,
@@ -245,6 +320,7 @@ pub struct CommitHeader {
 }
 
 impl CommitHeader {
+    /// Checks that reversal is supported and the diff is complete.
     pub const fn can_undo(&self) -> bool {
         self.rollback_supported && self.diff_complete
     }
@@ -259,20 +335,31 @@ pub const PREVIEW_TTL_MICROS: i64 = 10 * 60 * UtcMicros::MICROS_PER_SEC;
 /// applied (JRN-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePreview {
+    /// Token used to apply this preview.
     pub preview_id: String,
+    /// Principal allowed to apply it.
     pub actor: String,
+    /// Host that issued the preview.
     pub host: String,
+    /// Pot to restore.
     pub pot_id: String,
+    /// Journal epoch at preview time.
     pub journal_generation: String,
+    /// Resource epoch at preview time.
     pub resource_generation: u64,
+    /// Commit that must still be current.
     pub expected_head: String,
+    /// Digest of the proposed inverse changes.
     pub inverse_hash: String,
     /// The commits that it undoes, oldest first.
     pub target_commit_ids: Vec<String>,
+    /// Minimum permission to apply the preview.
     pub required_access: AccessLevel,
+    /// Exclusive deadline for a new application.
     pub expires_at: UtcMicros,
     /// The commit that the caller named.
     pub target_commit_id: String,
+    /// Which history to undo.
     pub mode: RestoreMode,
     /// The commit that applied it (JRN-6).
     pub commit_id: Option<String>,
@@ -282,21 +369,28 @@ pub struct RestorePreview {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct PreviewCheck {
+    /// Whether actor, host, and pot all match.
     pub owned: bool,
+    /// Whether an earlier application already committed.
     pub applied: bool,
+    /// Whether the pot allows restores.
     pub rollback_enabled: bool,
+    /// Whether a resource operation blocks new restores.
     pub guarded: bool,
+    /// Whether the deadline has yet to pass.
     pub live: bool,
     /// The head and both generations are the ones shown.
     pub fresh: bool,
 }
 
+/// Decision for an attempt to apply a preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
     /// Work the restore out again and write it.
     Write,
     /// Answer with the commit that is already there.
     Replay,
+    /// Reject the attempt with a code and explanation.
     Refuse(&'static str, &'static str),
 }
 
@@ -331,14 +425,17 @@ impl PreviewCheck {
     }
 }
 
+/// Refusal when the pot disallows restore.
 pub const ROLLBACK_DISABLED: (&str, &str) =
     ("rollback_disabled", "rollback capability is disabled");
+/// Refusal while a resource write remains unresolved.
 pub const RESOURCE_INCOMPLETE: (&str, &str) = (
     "resource_incomplete",
     "resource operation is active or incomplete",
 );
 
 impl RestorePreview {
+    /// Compares the caller, time, and current journal with the preview.
     pub fn check(
         &self,
         actor: &str,
@@ -363,7 +460,9 @@ impl RestorePreview {
 /// so untrusted wire requests can never inject arbitrary restore records.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RestoreRecord {
+    /// Record expected before restoration.
     pub before: JournalRecord,
+    /// Replacement record after restoration.
     pub after: JournalRecord,
 }
 
@@ -371,10 +470,13 @@ pub struct RestoreRecord {
 /// Deliberately does NOT implement `serde::Deserialize`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RestorePlan {
+    /// Server-computed replacements in the restore.
     pub patches: Vec<RestoreRecord>,
     /// The commits that it undoes, oldest first.
     pub selected_commit_ids: Vec<String>,
+    /// Highest permission required by the replacements.
     pub required_access: AccessLevel,
+    /// Digest used to detect changes to the proposed replacements.
     pub inverse_hash: String,
 }
 

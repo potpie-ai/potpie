@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{Embedder, StoreError};
 
+/// Deterministic token vectors for local use without model files.
 #[derive(Debug, Clone)]
 pub struct HashEmbedder {
     dims: usize,
@@ -11,6 +12,7 @@ pub struct HashEmbedder {
 }
 
 impl HashEmbedder {
+    /// Chooses the vector width, with a minimum of eight dimensions.
     pub fn new(dims: usize) -> Self {
         let d = dims.max(8);
         Self {

@@ -60,6 +60,7 @@ const EMBED_ON_WRITE: usize = 256;
 pub trait ResourceBackend: ResourceStore + ResourceIndex + Send + Sync {}
 impl<T: ResourceStore + ResourceIndex + Send + Sync> ResourceBackend for T {}
 
+/// Returns the system time in microseconds since the Unix epoch.
 pub fn now_utc_micros() -> UtcMicros {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -69,11 +70,15 @@ pub fn now_utc_micros() -> UtcMicros {
 
 /// The stores of an engine, and what it needs to compare texts.
 pub struct Stores {
+    /// Authoritative graph, mutation receipts, and journal.
     pub graph: Arc<dyn GraphStore>,
+    /// Durable proposals and idempotency reservations for the same pots.
     pub plans: Arc<dyn PlanStore>,
     /// Without one, a query is compared by its words.
     pub embedder: Option<Arc<dyn Embedder>>,
+    /// Optional queue for work that requires review.
     pub inbox: Option<Arc<dyn InboxStore>>,
+    /// Optional document store and its retrieval index.
     pub resources: Option<Arc<dyn ResourceBackend>>,
     /// The name of the storage in a status.
     pub profile: &'static str,
@@ -115,10 +120,12 @@ impl Engine {
         }
     }
 
+    /// Borrows the backends shared by all clones.
     pub fn stores(&self) -> &Stores {
         &self.shared.stores
     }
 
+    /// Returns the coordinator used for admission and shutdown.
     pub fn coordinator(&self) -> &OperationCoordinator {
         &self.shared.coordinator
     }
@@ -144,6 +151,7 @@ pub type Admission = Arc<dyn Fn(Operation) -> Result<(), BoundaryError> + Send +
 /// Who asks, and which source they write from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Actor {
+    /// Identity supplied by the authenticating host for attribution.
     pub id: String,
     /// Nothing if the host keeps no sources (`VIS-1`).
     pub origin: Option<Origin>,
@@ -188,6 +196,7 @@ impl ScopedPot {
         self
     }
 
+    /// Returns the fixed target of this handle.
     pub fn pot_id(&self) -> &PotId {
         &self.reader.pot_id
     }
@@ -216,6 +225,7 @@ impl ScopedPot {
         }
     }
 
+    /// Reports backend readiness and graph statistics for this pot.
     pub async fn status(&self) -> Result<DataPlaneStatus, BoundaryError> {
         let request = DataPlaneStatusRequest::default();
         match self.call(Payload::DataPlaneStatus(request)).await? {
@@ -245,6 +255,7 @@ impl ScopedPot {
         self.turn(Operation::Neighborhood, read).await
     }
 
+    /// Counts graph records visible to this reader.
     pub async fn counts(&self) -> Result<GraphCounts, BoundaryError> {
         let read = |pot: &Self| {
             let counts = pot.graph().counts(&pot.reader, now_utc_micros());
@@ -1049,6 +1060,7 @@ pub(crate) fn outcome_unknown(error: BoundaryError) -> BoundaryError {
     .retry(RetryPosture::Unknown)
 }
 
+/// Maps a store failure to a protocol error with the corresponding retry guidance.
 pub fn store_to_proto(err: StoreError) -> BoundaryError {
     match err {
         StoreError::VersionConflict { expected, actual } => BoundaryError::domain(

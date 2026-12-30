@@ -14,6 +14,22 @@
 //!
 //! The library holds what both programs and the tests link: `runtime` and
 //! `daemon`. The commands live in the `potpie` program.
+//!
+//! # Inspect local settings without starting the daemon
+//!
+//! ```
+//! use potpie_cli::daemon::DaemonConfig;
+//! use potpie_cli::runtime::config::{find_setting, ConfigStore};
+//!
+//! let config = DaemonConfig::for_home("example-home");
+//! let settings = ConfigStore::new(&config.home);
+//! assert_eq!(settings.path(), config.home.join("config.json"));
+//! assert!(find_setting("embedder").is_some());
+//! assert!(config.ui_addr.ip().is_loopback());
+//! ```
+//!
+//! To serve requests, pass the configuration to [`daemon::RunningDaemon::start`].
+//! Call [`daemon::RunningDaemon::shutdown`] before removing the home.
 
 // Windows needs one call that is not in the standard library.
 #![cfg_attr(not(windows), forbid(unsafe_code))]

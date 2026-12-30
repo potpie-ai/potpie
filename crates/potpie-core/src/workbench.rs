@@ -50,18 +50,24 @@ struct Subgraph {
 pub struct View {
     /// `<subgraph>.<view>`.
     pub name: String,
+    /// Graph partition containing this view.
     pub subgraph: String,
     /// The name inside its subgraph.
     pub view: String,
     /// The context family that `search` and `resolve` read it by.
     #[serde(rename = "v1_include")]
     include: String,
+    /// Whether the view has a backing implementation.
     pub backed: bool,
+    /// Structure of the returned data.
     pub result_shape: String,
+    /// Relationships included with each result.
     pub inline_relations: Vec<String>,
     /// In the order of their names.
     pub supported_filters: Vec<String>,
+    /// Selectors that must all be present.
     pub required_scope: Vec<String>,
+    /// Selectors of which at least one must be present.
     pub required_any_scope: Vec<String>,
     #[serde(skip)]
     contract: JsonMap,
@@ -75,6 +81,7 @@ impl View {
         Self { contract, ..view }
     }
 
+    /// Returns the context family behind this view.
     pub fn family(&self) -> Include {
         Include::from_name(&self.include).expect("a test compares the families with the views")
     }
@@ -87,13 +94,21 @@ impl View {
 
 /// What `catalog` lists.
 pub struct Catalog {
+    /// Available workbench commands.
     pub commands: Vec<String>,
+    /// Accepted origins of assertions.
     pub truth_classes: Vec<String>,
+    /// Names of semantic changes.
     pub mutation_operations: Vec<String>,
+    /// Changes that require explicit review.
     pub review_required_operations: Vec<String>,
+    /// Changes reserved for later support.
     pub deferred_operations: Vec<String>,
+    /// Accepted categories of supporting sources.
     pub source_authorities: Vec<String>,
+    /// Entity names and identity rules.
     pub entity_types: Vec<JsonMap>,
+    /// Relationships and endpoint rules.
     pub predicates: Vec<JsonMap>,
     views: Vec<JsonMap>,
 }
@@ -261,9 +276,11 @@ impl Guess {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error("{message}")]
 pub struct UnknownView {
+    /// Explanation of the failed lookup.
     pub message: String,
     /// The view that the caller may have meant.
     pub did_you_mean: Option<Value>,
+    /// Suggested way to find a valid view.
     pub next_action: Option<String>,
 }
 

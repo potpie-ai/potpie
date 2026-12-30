@@ -13,7 +13,7 @@ From your repository, run:
 potpie ui
 ```
 
-The command opens the graph explorer in your browser. Without `--pot`, the command does not name a pot, and the explorer shows the active pot. It does not use the repository's default pot, so if lookups in this repository use a different pot, open it with `--pot` as shown in [Inspect a different pot](#inspect-a-different-pot). The local daemon serves the explorer, even when the pot is on a managed host. The explorer shows the entities in the context graph and the relationships between them.
+The explorer shows the active local pot in your browser. If the repository has a different default pot, [name it explicitly](#inspect-a-different-pot). When a managed host is active, use `potpie --host local ui` for local pots. For a managed pot, open the managed host's website.
 
 Right after setup, the graph can be empty, because registering a repository does not add facts. Ask your coding agent to use Potpie to learn the repository, and then open the explorer again.
 
