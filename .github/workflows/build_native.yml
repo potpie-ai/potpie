@@ -58,9 +58,9 @@ jobs:
       LINEAR_CLIENT_ID: ${{ vars.LINEAR_CLIENT_ID }}
       POTPIE_UI_URL: ${{ vars.POTPIE_UI_URL }}
       POTPIE_API_URL: ${{ vars.POTPIE_API_URL }}
-      # Where telemetry goes, as the Python wheel baked it. Only these give the
-      # programs sinks; a build from source, such as `cargo install`, has none.
-      POTPIE_ENVIRONMENT: ${{ vars.POTPIE_ENVIRONMENT || 'prod_oss' }}
+      # Where telemetry goes, as the Python wheel baked it. A release build has
+      # the values of 2.1.0 in the source, and these replace them when set.
+      POTPIE_ENVIRONMENT: ${{ vars.POTPIE_ENVIRONMENT }}
       POTPIE_SENTRY_DSN: ${{ vars.POTPIE_SENTRY_DSN }}
       POTPIE_POSTHOG_API_KEY: ${{ vars.POTPIE_POSTHOG_API_KEY }}
       POTPIE_POSTHOG_HOST: ${{ vars.POTPIE_POSTHOG_HOST }}
