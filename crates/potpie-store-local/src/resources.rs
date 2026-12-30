@@ -1,6 +1,6 @@
 //! The texts of documents in one SQLite file per pot, with their hybrid index.
 //!
-//! The rules are `DOC-1` to `DOC-9` in `spec/rust-port/core-invariants.md`.
+//! The rules are `DOC-1` to `DOC-10` in `spec/rust-port/core-invariants.md`.
 //! Each text is stored once, from the revision on that it is new in. FTS5 reads
 //! it through a view, and the vectors of its windows are in a separate
 //! `VectorFiles`, so that window and claim IDs never meet.
@@ -651,7 +651,11 @@ impl SqliteResourceStore {
     ) -> Result<T, StoreError> {
         let handle = self.get_or_open(pot_id)?;
         let pot = lock(&handle);
-        read(&pot.conn)
+        // An answer takes several statements. Between two of them, another
+        // process can delete a text, and SQLite gives its ID to a new one. A
+        // transaction sees one state of the file (`DOC-10`).
+        let snapshot = pot.conn.unchecked_transaction().map_err(map_sql_err)?;
+        read(&snapshot)
     }
 
     /// Makes the writes of a document store in bulk mode safe against a power
@@ -2082,6 +2086,37 @@ mod tests {
             ("body/0000.txt".to_owned(), text.to_owned()),
         ];
         Source::read(&files.into(), false).unwrap()
+    }
+
+    /// SQLite can give the ID of a deleted text to the next one.
+    #[test]
+    fn a_read_does_not_see_the_write_of_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pot = PotId::from("shared");
+        let open = || SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        let (here, other) = (open(), open());
+        let import = |doc: &str, text: &str| {
+            let imported = other.import(&pot, doc, sample_source(text), Revision(1));
+            imported.unwrap();
+        };
+        let text_id = |conn: &Connection, doc: &str| {
+            let sql = "SELECT text_id FROM texts WHERE slug = ?1";
+            rows(conn, sql, [doc], |row| row.get::<_, i64>(0)).map(|found| found[0])
+        };
+        import("guide", "text of the guide");
+        let (id, read) = here
+            .read(&pot, |conn| {
+                let id = text_id(conn, "guide")?;
+                assert!(other.remove(&pot, "guide", Revision(2)).unwrap());
+                import("notes", "text of the notes");
+                Ok((id, decode_text_chain(conn, id)?))
+            })
+            .unwrap();
+        assert_eq!(read, "text of the guide");
+        // The next read sees the write, and the new text has the old ID.
+        let next = here.read(&pot, |conn| text_id(conn, "notes")).unwrap();
+        assert_eq!(next, id);
+        assert_eq!(here.documents(&pot).unwrap(), ["notes"]);
     }
 
     #[test]
