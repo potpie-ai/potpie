@@ -113,7 +113,7 @@ potpie daemon stop
 potpie setup
 ```
 
-Setup needs free disk space for a second copy of `~/.potpie/stores`. It deletes the old copy when the conversion is over. If setup stops early, run it again and it finishes.
+Setup needs free disk space for a second copy of `~/.potpie/stores`, a third copy of `~/.potpie/stores/documents`, and 50 MB more. It deletes the old copy when the conversion is over. If setup stops early, run it again and it finishes.
 
 An older `potpie` refuses the new format, and `potpie setup --restore-backup` cannot bring the old one back. If you may want to go back to the older release, copy `~/.potpie` before you run `potpie setup`.
 
