@@ -138,6 +138,17 @@ fn files(home: &Path, graph: &Graph, scratch: &Path) -> Result<Vec<String>, Upgr
             ));
         }
     }
+    // The index of the documents is made again. Another file there is not.
+    let index = home.join("index");
+    for name in sources::names(&index)? {
+        let is_known = name == "qdrant"
+            || name.starts_with("resources.sqlite3")
+            || is_service_file(&name)
+            || used.contains(&index.join(&name));
+        if !is_known {
+            found.push(format!("index/{name}, which the upgrade did not read"));
+        }
+    }
     Ok(found)
 }
 

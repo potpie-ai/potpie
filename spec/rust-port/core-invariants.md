@@ -473,7 +473,7 @@ Python releases wrote homes in format 1, 2 and 3. The first native releases wrot
 
   - a graph with records that the settings do not name: that of another backend, or one with another name in the same FalkorDB Lite file. A graph that nobody can read counts as one with records.
   - rows in `graph_commits.sqlite` or `rollback_previews.sqlite`, which the upgrade does not convert
-  - a file in `context_graph/` or `resources/` that the upgrade did not read, and a revision of a document whose number another one has too
+  - a file in `context_graph/` or `resources/`, also behind a link, that the upgrade did not read, a file in `index/` that is not part of the index, and a revision of a document whose number another one has too
   - a record that the new stores do not have in full: one of two different versions of a plan or an entity, what each of two entities with the same record ID had besides it, an old property whose name the upgrade uses for its own, and an integer that does not fit in 64 bits, of which the new stores have the nearest float
   - nodes and relations of a kind that no release writes in the graph of the settings, and a second revision node of a pot. They do not count if the graph is on a server, because they stay there, and `setup` names them.
   - a committed plan while the graph that the settings name is not there. A variable of the old daemon can name another place, and only the old home can be upgraded again with it.

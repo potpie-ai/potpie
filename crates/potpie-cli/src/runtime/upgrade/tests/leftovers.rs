@@ -39,7 +39,8 @@ fn a_backup_goes_when_the_new_stores_have_everything() {
     // These hold no record: an empty database, locks, and what is made again.
     database(home, "graph_commits.sqlite", 0);
     write(home, "context_graph/falkordb.db.settings");
-    write(home, "index/words.db");
+    write(home, "index/resources.sqlite3");
+    write(home, "index/qdrant/meta.json");
     let report = upgrade(home, None, &no_env).unwrap().unwrap();
     assert_eq!((report.claims, report.documents), (9, 1));
     assert_eq!((&report.backup, report.only_in_backup.len()), (&None, 0));
@@ -58,7 +59,11 @@ fn a_backup_stays_while_something_is_only_there() {
     let loose = format!("{resources}/notes.txt");
     let old_graph = "context_graph/falkordb.db.before";
     type Change<'a> = &'a dyn Fn(&Path);
-    let cases: [(&str, Change<'_>); 8] = [
+    let cases: [(&str, Change<'_>); 10] = [
+        ("context_graph/custom.db", &|home| {
+            write(home, "context_graph/custom.db")
+        }),
+        ("index/custom.db", &|home| write(home, "index/custom.db")),
         ("0009.txt", &|home| write(home, &stray)),
         (&loose, &|home| write(home, &loose)),
         ("resources/loose.txt", &|home| {
