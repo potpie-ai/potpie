@@ -277,6 +277,7 @@ fn imported_answer(json: serde_json::Value) -> Answer {
         let names = manifest[field].as_array().into_iter().flatten();
         names.filter_map(|one| one.as_str()).collect::<Vec<_>>()
     };
+    let index = &json["index"];
     let doc = manifest["doc"].as_str().unwrap_or_default();
     let revision = &manifest["revision"];
     let sections = manifest["sections"].as_array().map_or(0, Vec::len);
@@ -295,7 +296,13 @@ fn imported_answer(json: serde_json::Value) -> Answer {
             "  sections: {sections} ({})",
             changed.collect::<Vec<_>>().join(", ")
         ),
-        format!("  chunks: {}", json["index"]["chunks"]),
+        match index["pending_embeddings"].as_i64().unwrap_or(0) {
+            0 => format!("  chunks: {}", index["chunks"]),
+            pending => format!(
+                "  chunks: {} ({pending} embedding(s) pending)",
+                index["chunks"]
+            ),
+        },
         format!(
             "  graph: {}",
             json["graph"]["status"].as_str().unwrap_or("not written")
@@ -326,6 +333,18 @@ fn imported_answer(json: serde_json::Value) -> Answer {
             pending.split(", ").count()
         ));
     }
+    // The import stands, but search reads only the passages with a vector.
+    if let Some(detail) = index["detail"].as_str().filter(|one| !one.is_empty()) {
+        notes.push(format!(
+            "! {detail}; run 'potpie resource index build --wait' to embed the rest"
+        ));
+    }
+    let warnings = manifest["warnings"].as_array().into_iter().flatten();
+    notes.extend(
+        warnings
+            .filter_map(|one| one.as_str())
+            .map(|one| format!("! {one}")),
+    );
     // Every section cites only its own document, which the check calls weak
     // evidence. Nobody who imports can do anything about that.
     let issues = json["graph"]["issues"].as_array().into_iter().flatten();
@@ -403,4 +422,41 @@ fn read_import_files(root: &Path) -> Result<BTreeMap<String, String>, ClientErro
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_import_summary_keeps_what_went_wrong() {
+        let answer = imported_answer(json!({
+            "manifest": {
+                "doc": "guide", "revision": 2,
+                "sections": [{ "slug": "a", "summary_pending": false }, { "slug": "b" }],
+                "sections_added": ["a", "b"],
+                "warnings": ["section 'b' has no chunks"],
+            },
+            "index": { "chunks": 1, "pending_embeddings": 3, "detail": "embedding stopped: no model" },
+            "graph": { "status": "applied", "issues": [
+                { "code": "weak_evidence", "message": "weak" },
+                { "code": "other", "message": "check this" },
+            ] },
+            "parsing": { "status": "partial", "skipped_pages": [2, 5] },
+        }));
+        let shown = "imported guide revision 2\n  sections: 2 (2 added)\n  \
+                     chunks: 1 (3 embedding(s) pending)\n  graph: applied";
+        assert_eq!(answer.shown, Some(shown.into()));
+        assert_eq!(
+            answer.notes,
+            [
+                "! pages left out because they could not be read: 2, 5",
+                "! embedding stopped: no model; run 'potpie resource index build --wait' to embed the rest",
+                "! section 'b' has no chunks",
+                "! check this",
+            ]
+        );
+        assert_eq!(answer.exit, 0);
+    }
 }
