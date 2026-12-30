@@ -20,8 +20,11 @@ use std::sync::Mutex;
 use potpie_store::HashEmbedder;
 use potpie_store::{Embedder, StoreError};
 
+/// Canonical model identifier used for local semantic search.
 pub const DEFAULT_ONNX_MODEL_ID: &str = "sentence-transformers/all-MiniLM-L6-v2";
+/// Number of components produced by the default model.
 pub const DEFAULT_ONNX_DIMS: usize = 384;
+/// Default token limit per inference input.
 pub const DEFAULT_MAX_SEQ_LEN: usize = 256;
 
 /// Configured embedding mode (`embedder` setting in `~/.potpie/config.json`).
@@ -40,6 +43,7 @@ pub enum EmbedderMode {
 }
 
 impl EmbedderMode {
+    /// Parses a configured embedding mode, returning `None` for unknown input.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
@@ -50,6 +54,7 @@ impl EmbedderMode {
         }
     }
 
+    /// Returns the configuration spelling of this mode.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -92,8 +97,11 @@ pub fn runtime_library(cache_dir: &Path) -> PathBuf {
 /// Discovered local ONNX model artifacts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnnxModelFiles {
+    /// Model identity used to bind an index.
     pub model_id: String,
+    /// Path to the ONNX weights.
     pub model_path: PathBuf,
+    /// Path to the matching tokenizer definition.
     pub tokenizer_path: PathBuf,
 }
 
@@ -225,15 +233,21 @@ pub fn mean_pool_and_l2_normalize(
     Ok(sum.into_iter().map(|v| (v * inv_norm) as f32).collect())
 }
 
+/// Local model files and CPU inference limits.
 #[derive(Debug, Clone)]
 pub struct OnnxEmbedderConfig {
+    /// Model to resolve under the cache.
     pub model_id: String,
+    /// Root directory to search for model files.
     pub cache_dir: PathBuf,
+    /// Maximum tokens retained per input.
     pub max_seq_len: usize,
+    /// CPU threads available within each inference operation.
     pub intra_threads: usize,
 }
 
 impl OnnxEmbedderConfig {
+    /// Selects a model and cache with the default inference limits.
     pub fn new(model_id: &str, cache_dir: &Path) -> Self {
         Self {
             model_id: canonical_model_id(model_id),
@@ -273,6 +287,7 @@ impl OnnxEmbedder {
         cfg!(feature = "onnx-runtime")
     }
 
+    /// Loads a local model and tokenizer or reports a configuration or runtime error.
     #[cfg(feature = "onnx-runtime")]
     pub fn load(config: OnnxEmbedderConfig) -> Result<Self, StoreError> {
         let cache_dir = config.cache_dir;
@@ -333,6 +348,7 @@ impl OnnxEmbedder {
         })
     }
 
+    /// Returns a validation error because this build lacks `onnx-runtime`.
     #[cfg(not(feature = "onnx-runtime"))]
     pub fn load(config: OnnxEmbedderConfig) -> Result<Self, StoreError> {
         let canonical = canonical_model_id(&config.model_id);
@@ -498,11 +514,14 @@ impl Embedder for OnnxEmbedder {
 /// Runtime-selectable embedder backed by either [`OnnxEmbedder`] or [`HashEmbedder`].
 #[derive(Debug)]
 pub enum ConfigurableEmbedder {
+    /// Deterministic features without model files.
     Hash(HashEmbedder),
+    /// Local inference with a loaded model.
     Onnx(OnnxEmbedder),
 }
 
 impl ConfigurableEmbedder {
+    /// Creates a hashing embedder without loading ONNX Runtime.
     pub fn local_hash() -> Self {
         Self::Hash(HashEmbedder::new(DEFAULT_ONNX_DIMS))
     }

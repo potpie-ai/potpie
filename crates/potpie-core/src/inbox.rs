@@ -7,14 +7,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::claims::UtcMicros;
 
+/// Stage of an inbox item in the review queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 #[serde(rename_all = "snake_case")]
 pub enum InboxStatus {
+    /// A reviewer applied the proposed change.
     Applied,
+    /// An actor holds a review lease.
     Claimed,
+    /// Review ended without an application.
     Closed,
+    /// The item awaits a reviewer.
     Pending,
+    /// A reviewer declined the item.
     Rejected,
 }
 
@@ -28,6 +34,7 @@ impl InboxStatus {
         Self::Rejected,
     ];
 
+    /// Returns the stored status name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Applied => "applied",
@@ -38,10 +45,12 @@ impl InboxStatus {
         }
     }
 
+    /// Looks up an exact status name.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|status| status.as_str() == name)
     }
 
+    /// Returns whether further transitions are forbidden.
     pub const fn is_final(self) -> bool {
         matches!(self, Self::Applied | Self::Closed | Self::Rejected)
     }

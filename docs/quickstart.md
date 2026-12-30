@@ -5,7 +5,7 @@ sidebar:
   order: 3
 ---
 
-In this tutorial, you set up Potpie for one repository and one coding agent. You then record a decision and read it back from the context graph.
+Record a decision in a repository and read it back from the context graph. You can do this without a coding agent or a Potpie account.
 
 ## Before you start
 
@@ -15,19 +15,27 @@ Open a terminal in the repository that you want your coding agent to work on.
 
 ## 1. Run setup
 
-Run setup, and name the coding agent that you use: `claude`, `codex`, `cursor`, or `opencode`:
+For a first run without a model download or agent skills, use:
 
 ```bash
-potpie setup --agent claude
+potpie setup --repo . --agent default --embeddings local
 ```
+
+To install skills and download the model on a build with ONNX support, choose `claude`, `codex`, `cursor`, or `opencode`:
+
+```bash
+potpie setup --agent claude --embeddings onnx
+```
+
+If you already ran setup with `--embeddings local`, run `potpie daemon restart` after switching to ONNX. Changing the agent alone keeps the saved embedding mode.
 
 Setup asks no questions. It prints one line for each step, with `done`, `skipped`, or `failed`:
 
 - It creates the Potpie home directory (`~/.potpie`) and its `config.json` file.
-- It downloads the embedding model, about 110 MB, the first time.
+- With `--embeddings local`, it skips the model download. Otherwise, the first download is about 110 MB.
 - It creates a pot named `default`, makes it the active pot, and starts the daemon.
 - It registers the current repository as a source of that pot.
-- It installs the Potpie skills for your coding agent.
+- It installs the Potpie skills unless you chose `--agent default`.
 
 You can run `potpie setup` again at any time, for example to repair a step that failed. It does not register a repository twice, and it keeps the default pot of a repository that has one.
 
@@ -53,7 +61,9 @@ The `counts` lines show what the graph holds. The `skills` lines list missing sk
 
 `potpie status` checks the skills for Claude Code. If you chose another coding agent, pass its name, for example `potpie status --harness codex`. If a check fails, run `potpie doctor` for details.
 
-## 3. Ask your coding agent to learn the repository
+## 3. Ask your coding agent to learn the repository (optional)
+
+If you chose `--agent default`, skip to step 4. Missing skills are expected in this case.
 
 Open the coding agent that you chose in step 1, in the same repository. Paste this prompt:
 
@@ -99,7 +109,7 @@ The output has the same format as `potpie resolve`.
 
 ## 5. Explore the graph
 
-Open the graph explorer:
+If your installation includes the explorer pages, open the graph explorer:
 
 ```bash
 potpie ui

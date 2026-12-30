@@ -21,12 +21,15 @@ use crate::ontology::{EdgeType, EvidenceStrength, TruthClass};
 pub struct UtcMicros(pub i64);
 
 impl UtcMicros {
+    /// Microseconds in one second.
     pub const MICROS_PER_SEC: i64 = 1_000_000;
 
+    /// Converts Unix seconds to microseconds, saturating at the integer bounds.
     pub const fn from_secs(secs: i64) -> Self {
         Self(secs.saturating_mul(Self::MICROS_PER_SEC))
     }
 
+    /// Subtracts `other` from this instant in signed microseconds.
     pub const fn checked_diff_micros(self, other: Self) -> Option<i128> {
         Some((self.0 as i128) - (other.0 as i128))
     }
@@ -206,52 +209,76 @@ const fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+/// Reason a claim cannot enter or leave its validity interval.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ClaimLifecycleError {
+    /// The assertion lacks an incarnation ID.
     #[error("claim incarnation identity is required")]
     MissingRecordId,
+    /// A predecessor has a blank ID.
     #[error("invalid predecessor incarnation identity")]
     EmptyPredecessorId,
+    /// The same predecessor appears twice.
     #[error("duplicate predecessor incarnation identity: {0}")]
     DuplicatePredecessor(String),
+    /// An incarnation cannot replace itself.
     #[error("assertion cannot supersede itself: {0}")]
     SelfSupersession(String),
+    /// The end must follow the start.
     #[error("resolved interval must have positive duration")]
     NonPositiveDuration,
+    /// The proposed interval starts outside the assertion instant.
     #[error("new incarnation must start at its assertion time")]
     NewIncarnationStartMismatch,
+    /// Use an explicit correction to edit a closed interval.
     #[error("changing a closed interval requires explicit correction")]
     AlreadyClosedRequiresCorrection,
+    /// The proposed closure is at or before the start.
     #[error("closure must be after the incarnation start")]
     ClosureBeforeStart,
+    /// Two incarnations of one claim overlap.
     #[error("overlapping logical claim history for scope")]
     OverlappingLogicalHistory,
+    /// One source supplies competing values for a singleton.
     #[error("overlapping same-source singleton history")]
     OverlappingSingletonHistory,
+    /// Retirement requires a separate operation.
     #[error("assertion cannot retire a claim incarnation")]
     CannotRetireInAssertion,
+    /// The saved resolution expects a different number of matching rows.
     #[error("frozen incarnation is missing, duplicated, or already exists")]
     FrozenIncarnationMismatch,
+    /// The saved resolution belongs to a different scope.
     #[error("frozen incarnation does not match assertion scope")]
     FrozenScopeMismatch,
+    /// The interval changed after validation.
     #[error("frozen incarnation lifecycle changed")]
     FrozenLifecycleChanged,
+    /// The predecessor no longer identifies exactly one row.
     #[error("frozen predecessor is missing or ambiguous: {0}")]
     FrozenPredecessorMissing(String),
+    /// The predecessor belongs to another singleton scope.
     #[error("frozen predecessor does not match singleton scope: {0}")]
     FrozenPredecessorInvalid(String),
+    /// The resolved interval intersects another incarnation.
     #[error("frozen assertion overlaps another logical incarnation")]
     FrozenOverlap,
+    /// The predecessor list changed after validation.
     #[error("frozen singleton predecessor set is incomplete or changed")]
     FrozenSingletonSetMismatch,
+    /// More than one incarnation matches.
     #[error("ambiguous claim incarnation")]
     AmbiguousIncarnation,
+    /// Use a correction to change a closed period.
     #[error("assertion overlaps closed history; explicit correction required")]
     OverlapsClosedHistory,
+    /// The assertion predates an existing incarnation.
     #[error("assertion precedes existing incarnation; explicit correction required")]
     PrecedesExistingIncarnation,
+    /// A singleton already has a simultaneous or later value.
     #[error("singleton assertion overlaps a simultaneous or future claim")]
     SingletonSimultaneousOrFuture,
+    /// Use a correction to replace the assertion content.
     #[error("changing claim {0} requires explicit correction")]
     ContentChangeRequiresCorrection(&'static str),
 }
@@ -259,8 +286,11 @@ pub enum ClaimLifecycleError {
 /// Half-open temporal validity interval `[valid_at, min(invalid_at, valid_until))`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimInterval {
+    /// Inclusive start of validity.
     pub valid_at: Option<UtcMicros>,
+    /// Time the assertion was invalidated.
     pub invalid_at: Option<UtcMicros>,
+    /// Scheduled end of validity.
     pub valid_until: Option<UtcMicros>,
 }
 
@@ -333,40 +363,70 @@ impl ClaimInterval {
 /// Canonical claim row shared across core lifecycle checks, storage traits, and ranker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClaimRow {
+    /// Unique ID for this period of the claim.
     pub record_id: String,
+    /// Logical identity shared across incarnations.
     pub claim_key: String,
+    /// Pot that owns the assertion.
     pub pot_id: String,
+    /// Graph partition for this assertion.
     pub subgraph: Option<String>,
+    /// Entity the assertion describes.
     pub subject_key: String,
+    /// Relationship or property asserted.
     pub predicate: String,
+    /// Target entity for a relationship.
     pub object_key: String,
+    /// Deployment context, when scoped.
     pub environment: Option<String>,
+    /// Originating system.
     pub source_system: Option<String>,
+    /// Reference within that system.
     pub source_ref: Option<String>,
+    /// Text used to retrieve the assertion.
     pub fact: Option<String>,
+    /// Additional explanation of the assertion.
     pub description: Option<String>,
+    /// How the assertion became known.
     pub truth: Option<TruthClass>,
+    /// How directly the evidence supports the assertion.
     pub evidence_strength: EvidenceStrength,
+    /// Estimated certainty of the assertion.
     pub confidence: Option<f64>,
+    /// Write that produced this row.
     pub mutation_id: Option<String>,
+    /// Period during which the fact holds.
     pub interval: ClaimInterval,
+    /// Time the source reported the fact.
     pub observed_at: Option<UtcMicros>,
+    /// Whether normal reads should omit the row.
     pub retired: bool,
+    /// References that support the assertion.
     pub source_refs: Vec<String>,
+    /// Supporting records and their provenance.
     pub evidence: Vec<serde_json::Value>,
+    /// Vector representation of the fact text.
     pub fact_embedding: Option<Vec<f32>>,
+    /// Additional attributes, including provenance.
     pub properties: BTreeMap<String, serde_json::Value>,
 }
 
 /// Normalized scope tuple grouping incarnations of a logical claim or same-source singleton.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClaimScope {
+    /// Owning pot.
     pub pot_id: String,
+    /// Graph partition used to compare claims.
     pub subgraph: Option<String>,
+    /// Entity whose values compete.
     pub subject_key: String,
+    /// Property whose values compete.
     pub predicate: String,
+    /// Deployment context for comparison.
     pub environment: Option<String>,
+    /// System that identifies the source.
     pub source_system: Option<String>,
+    /// Identity within the source system.
     pub source_ref: Option<String>,
 }
 
@@ -383,6 +443,7 @@ fn scope_value(value: Option<&str>, lower: bool) -> Option<String> {
 }
 
 impl ClaimRow {
+    /// Returns the dimensions used to compare competing claims.
     pub fn scope(&self) -> ClaimScope {
         ClaimScope {
             pot_id: self.pot_id.clone(),
@@ -395,6 +456,7 @@ impl ClaimRow {
         }
     }
 
+    /// Checks the stable identity flag and both source identifiers.
     pub fn has_stable_source(&self) -> bool {
         self.properties
             .get("source_identity_stable")
@@ -404,6 +466,7 @@ impl ClaimRow {
             && scope_value(self.source_ref.as_deref(), false).is_some()
     }
 
+    /// Compares scope and object, requiring equal claim keys when both are present.
     pub fn same_logical_claim(&self, other: &Self) -> bool {
         self.scope() == other.scope()
             && self.object_key == other.object_key
@@ -417,11 +480,17 @@ impl ClaimRow {
 /// verbatim at commit time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimWriteResolution {
+    /// Incarnation selected for the write.
     pub record_id: String,
+    /// Whether to reuse a stored incarnation.
     pub existing: bool,
+    /// Time at which the assertion takes effect.
     pub effective_at: UtcMicros,
+    /// Validity fixed during planning.
     pub interval: ClaimInterval,
+    /// Predecessors to close at the effective time.
     pub superseded_record_ids: Vec<String>,
+    /// Whether the write requires metadata review.
     pub metadata_review: bool,
 }
 

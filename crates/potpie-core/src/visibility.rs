@@ -12,7 +12,9 @@ use thiserror::Error;
 
 use crate::repository::RepositoryIdentity;
 
+/// Property that lists repositories contributing to a row.
 pub const REPOSITORIES: &str = "prov_repositories";
+/// Property that lists numeric sources contributing to a row.
 pub const SOURCES: &str = "prov_sources";
 /// Marks what is known outside of all sources, such as a person's own note.
 /// No repository is written in upper case.
@@ -22,12 +24,16 @@ pub const MAX_ALLOWED: usize = 10_000;
 
 type Properties = BTreeMap<String, Value>;
 
+/// Invalid source attribution or reader restriction.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VisibilityError {
+    /// Numeric source IDs must be positive.
     #[error("a source ID must be a positive integer")]
     SourceId,
+    /// The value does not identify a repository.
     #[error("{0:?} does not name a repository")]
     Repository(String),
+    /// The list exceeds the per-kind allowance.
     #[error("a reader can be allowed at most {MAX_ALLOWED} sources of one kind")]
     TooMany,
 }
@@ -220,13 +226,16 @@ fn known_by(properties: &Properties) -> Option<Known<'_>> {
 /// Where a write comes from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Origin {
+    /// Host-assigned identity for the contributing source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<i64>,
+    /// Repository responsible for this contribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
 }
 
 impl Origin {
+    /// Validates a positive source ID and normalizes the repository, when supplied.
     pub fn new(source_id: Option<i64>, repository: Option<&str>) -> Result<Self, VisibilityError> {
         if source_id.is_some_and(|id| id <= 0) {
             return Err(VisibilityError::SourceId);

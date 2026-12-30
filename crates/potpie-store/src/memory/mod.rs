@@ -93,6 +93,7 @@ pub struct MemoryGraphStore {
 }
 
 impl MemoryGraphStore {
+    /// Creates an empty graph store with independent state for each pot.
     pub fn new() -> Self {
         Self::default()
     }
@@ -874,6 +875,7 @@ impl GraphJournal for MemoryGraphStore {
 // MemoryPlanStore (IdempotencyKeyV2.tla reference oracle)
 // ---------------------------------------------------------------------------
 
+/// In-process proposals and idempotency reservations.
 #[derive(Debug, Default)]
 pub struct MemoryPlanStore {
     /// Keyed by `(pot_id, plan_id)`.
@@ -881,6 +883,7 @@ pub struct MemoryPlanStore {
 }
 
 impl MemoryPlanStore {
+    /// Creates an empty proposal store.
     pub fn new() -> Self {
         Self::default()
     }
@@ -1163,6 +1166,7 @@ impl ClaimIndex for MemoryGraphStore {
 // MemoryInboxStore (Graph V2 inbox staging oracle)
 // ---------------------------------------------------------------------------
 
+/// In-process review queues with lease checks.
 #[derive(Debug, Default)]
 pub struct MemoryInboxStore {
     /// Items by pot and item ID.
@@ -1170,6 +1174,7 @@ pub struct MemoryInboxStore {
 }
 
 impl MemoryInboxStore {
+    /// Creates an empty review queue store.
     pub fn new() -> Self {
         Self::default()
     }

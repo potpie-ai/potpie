@@ -144,6 +144,7 @@ impl<T: WireType> WireType for BTreeMap<String, T> {
 pub struct NonBlank(String);
 
 impl NonBlank {
+    /// Borrows the validated text without allocating.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -232,9 +233,14 @@ macro_rules! messages {
         )*}
     )*})*) => {$($(
         $(#[$meta])*
+        #[doc = concat!("Wire schema for `", $python, ".", stringify!($name), "`.")]
         #[derive(Debug, Clone, PartialEq, ::serde::Serialize)]
         pub struct $name {
-            $($(#[$field_meta])* pub $field: $type,)*
+            $(
+                $(#[$field_meta])*
+                #[doc = messages!(@doc $($default)?)]
+                pub $field: $type,
+            )*
         }
 
         impl<'de> ::serde::Deserialize<'de> for $name {
@@ -336,6 +342,8 @@ macro_rules! messages {
         }
     )*)*};
 
+    (@doc) => { "Required on the wire, even when the value can be null." };
+    (@doc $default:expr) => { concat!("If omitted, the decoder uses `", stringify!($default), "`.") };
     (@missing $field:ident) => {
         return Err(::serde::de::Error::missing_field(
             const { $crate::protocol::wire::field_name(stringify!($field)) },
@@ -388,11 +396,17 @@ macro_rules! literals {
             Debug, Clone, Copy, PartialEq, Eq, Hash, ::serde::Serialize, ::serde::Deserialize,
         )]
         #[cfg_attr(kani, derive(kani::Arbitrary))]
-        pub enum $name { $(#[serde(rename = $text)] $variant),* }
+        #[doc = concat!("Accepted wire strings for `", stringify!($name), "`.")]
+        pub enum $name { $(
+            #[doc = concat!("Serializes as `", $text, "`.")]
+            #[serde(rename = $text)] $variant
+        ),* }
 
         impl $name {
+            /// Values accepted by this wire field.
             pub const ALL: &'static [Self] = &[$(Self::$variant),*];
 
+            /// Returns the exact serialized spelling.
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),* }
             }

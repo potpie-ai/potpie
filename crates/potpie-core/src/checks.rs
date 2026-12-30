@@ -15,23 +15,31 @@ use crate::mutations::{op_risk, GraphEntityRef, MutationRisk, SemanticMutation};
 use crate::ontology::{EdgeType, EntityLabel, SemanticMutationOp, TruthClass};
 use crate::workbench::entity_type;
 
+/// Effect of a validation finding on a proposed write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
+    /// Reject the proposal.
     Error,
+    /// Report the finding without blocking the write.
     Warning,
 }
 
 /// One thing that is wrong with a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Issue {
+    /// Stable rule identifier.
     pub code: &'static str,
+    /// Explanation of the failed check.
     pub message: String,
+    /// Whether the finding blocks the write.
     pub severity: Severity,
+    /// Position of the offending operation, if known.
     pub op_index: Option<usize>,
 }
 
 impl Issue {
+    /// Builds a blocking finding.
     pub fn error(code: &'static str, message: impl Into<String>, op_index: Option<usize>) -> Self {
         Self {
             code,
@@ -41,6 +49,7 @@ impl Issue {
         }
     }
 
+    /// Returns whether this finding blocks the proposal.
     pub fn is_error(&self) -> bool {
         self.severity == Severity::Error
     }

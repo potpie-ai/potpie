@@ -8,8 +8,7 @@ sidebar:
 Sign in to a source-control provider so the Potpie CLI can read from it.
 Sign-in is separate from
 [installing skills for your coding agent](/products/potpie/integrations/coding-agents/)
-and from registering a repository in a pot. You can also sign in during
-[interactive setup in the quickstart](/products/potpie/quickstart/).
+and from registering a repository in a pot. Run the login command separately from `potpie setup`.
 
 ## GitHub
 

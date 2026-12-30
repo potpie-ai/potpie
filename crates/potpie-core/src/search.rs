@@ -12,22 +12,28 @@ const MIN_POOL: usize = 100;
 /// `ENG-123`.
 const TICKET_PREFIX: std::ops::RangeInclusive<usize> = 2..=16;
 
+/// Type of external record named by a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordKind {
+    /// Code review request identified by number.
     PullRequest,
+    /// Issue identified by number.
     Issue,
+    /// Work item with a ticket key.
     Ticket,
 }
 
 /// The one record that a query asks for (FND-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExactIdentity {
+    /// Record namespace to match.
     pub kind: RecordKind,
     /// A number, or a ticket key in lowercase.
     value: String,
 }
 
 impl ExactIdentity {
+    /// Extracts a recognizable record identity from query text.
     pub fn parse(query: &str) -> Option<Self> {
         let query = query.trim();
         let folded = query.to_ascii_lowercase();
@@ -244,6 +250,7 @@ pub fn word_similarity(query: &str, fact: &str) -> f64 {
 pub struct QueryWords(HashSet<String>);
 
 impl QueryWords {
+    /// Collects distinct lowercase whole words.
     pub fn new(query: &str) -> Self {
         Self(
             whole_words(&query.to_lowercase())
@@ -252,6 +259,7 @@ impl QueryWords {
         )
     }
 
+    /// Borrows the distinct words in unspecified order.
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(String::as_str)
     }

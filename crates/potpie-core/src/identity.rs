@@ -11,23 +11,34 @@ use thiserror::Error;
 
 use crate::ontology::{EntityLabel, IdentityClass};
 
+/// Maximum readable part of a pot directory name.
 pub const POT_DIR_BODY_MAX: usize = 48;
+/// Hex digits reserved for the pot directory digest.
 pub const POT_DIR_DIGEST_HEX_LEN: usize = 16;
+/// Hex digits used in content identities.
 pub const CONTENT_DIGEST_HEX_LEN: usize = 12;
 
+/// Reason an input cannot identify an entity.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum IdentityError {
+    /// The input contains no usable text.
     #[error("cannot slugify empty value")]
     EmptyInput,
+    /// The name cannot form a valid slug.
     #[error("slugified value is empty or invalid: {0:?}")]
     InvalidSlug(String),
+    /// The provider ID is blank.
     #[error("external_id is empty")]
     EmptyExternalId,
+    /// The content has nothing to hash.
     #[error("content is empty — cannot hash")]
     EmptyContent,
+    /// The label requires another form of identity.
     #[error("identity input does not match class {expected:?} for {label:?}")]
     MismatchedInputClass {
+        /// Entity type being identified.
         label: EntityLabel,
+        /// Identity rule for that type.
         expected: IdentityClass,
     },
 }
@@ -35,17 +46,24 @@ pub enum IdentityError {
 /// Input payload for deterministic entity key minting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntityKeyInput<'a> {
+    /// Human name normalized to a slug.
     Name(&'a str),
+    /// Stable identifier assigned by a provider.
     ExternalId(&'a str),
+    /// Body whose digest identifies the entity.
     Content(&'a str),
 }
 
 /// Normalized tuple identifying a logical edge / claim.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EdgeIdentityKey {
+    /// Entity making up the subject of the claim.
     pub subject_key: String,
+    /// Relation used in the claim identity.
     pub predicate: String,
+    /// Entity at the other end of the relation.
     pub object_key: String,
+    /// Deployment context that distinguishes otherwise equal claims.
     pub environment: Option<String>,
 }
 
@@ -508,11 +526,13 @@ pub fn make_claim_key(
     )
 }
 
+/// Encodes a SHA-256 digest in hexadecimal.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     encode_hex(&digest)
 }
 
+/// Returns the requested leading hex digits of a SHA-256 digest.
 pub fn sha256_hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
     let full = sha256_hex(bytes);
     full[..hex_chars.min(full.len())].to_string()

@@ -7,8 +7,7 @@ sidebar:
 
 Sign in to a project tool so the Potpie CLI can read issues or pages. Sign-in
 stores credentials on your computer. It doesn't register a source in a pot and
-doesn't read any issues or pages into the graph. You can also sign in during
-[interactive setup in the quickstart](/products/potpie/quickstart/).
+doesn't read any issues or pages into the graph. Run the login command separately from `potpie setup`.
 
 ## Linear
 

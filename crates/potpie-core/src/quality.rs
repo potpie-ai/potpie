@@ -10,16 +10,26 @@ const DEFAULT_FINDINGS: i64 = 50;
 const MIN_SCAN: usize = 100;
 const MAX_SCAN: usize = 5000;
 
+/// Graph checks available individually or through the summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Report {
+    /// Return aggregate quality information.
     Summary,
+    /// Check graph consistency.
     Integrity,
+    /// Find entities that may describe the same thing.
     DuplicateCandidates,
+    /// Flag assertions that need a freshness check.
     StaleFacts,
+    /// Find competing facts in the same scope.
     ConflictingClaims,
+    /// Find entities without relationships.
     OrphanEntities,
+    /// Find assertions with weak confidence.
     LowConfidence,
+    /// Compare projected state with stored facts.
     ProjectionDrift,
+    /// Check labels against the expected entity type.
     EntityLabelDrift,
 }
 
@@ -35,6 +45,7 @@ impl Report {
         Self::EntityLabelDrift,
     ];
 
+    /// Returns the name accepted by the quality interface.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Summary => "summary",
@@ -125,6 +136,7 @@ pub enum Conflict {
 }
 
 impl Conflict {
+    /// Classifies competing claims by comparing their start times.
     pub const fn between(a: Option<UtcMicros>, b: Option<UtcMicros>) -> Self {
         match (a, b) {
             (Some(a), Some(b)) if a.0 == b.0 => Self::Contradiction,
@@ -133,6 +145,7 @@ impl Conflict {
         }
     }
 
+    /// Returns the report spelling of the conflict class.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Contradiction => "contradiction",
