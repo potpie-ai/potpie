@@ -74,7 +74,7 @@ Install both programs from crates.io with Cargo. You need Rust 1.92 or newer and
 cargo install potpie --locked
 ```
 
-Keep `--locked`, so Cargo builds the dependency versions this release was tested with. The crate omits the graph explorer's web pages, so `potpie ui` shows a placeholder page. For the explorer, [build from source](#build-from-source).
+Keep `--locked`, so Cargo builds the dependency versions this release was tested with. The crate omits the graph explorer's web pages, so `potpie ui` shows a placeholder page. For the explorer, [build from source](#build-from-source), then run `potpie daemon restart` with the source-built `potpie`, so the daemon that serves the explorer is the one beside the `ui` folder.
 
 The [Python client](./reference/python-sdk.md), `potpie-sdk`, is not on PyPI yet.
 
@@ -131,6 +131,12 @@ Potpie 2.0.0 through 2.1.0 store data in a different format. The native `potpie 
 
    ```bash
    export PATH="$HOME/.local/share/potpie/bin:$PATH"
+   ```
+
+   For a Cargo installation, put Cargo's directory first in this shell. Cargo also leaves the Python command in place:
+
+   ```bash
+   export PATH="$HOME/.cargo/bin:$PATH"
    ```
 
    On Windows, open a new PowerShell session. For a source build, keep the `PATH` from the build step. Run `potpie --version` and check that it reports the native version before running `potpie setup`.
