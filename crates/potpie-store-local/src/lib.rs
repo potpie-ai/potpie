@@ -2478,6 +2478,29 @@ mod tests {
     }
 
     #[test]
+    fn adopt_outgrows_the_eighth_map_and_survives_reopen() {
+        let (dir, store) = temp_store();
+        let id = PotId::from("large");
+        let db = store.pool.get_or_open(&id).unwrap();
+        // Scale down the starting map, not the number of real MapFull retries.
+        // SAFETY: this test alone owns the store and no transaction is open.
+        unsafe { db.env.resize(64 * 1024) }.unwrap();
+        let eighth = db.env.info().map_size << 7;
+        drop(db);
+        let pot = adopt::WholePot {
+            revision: Revision(42),
+            legacy: (0..128)
+                .map(|i| (format!("record/{i}"), "x".repeat(eighth / 128).into()))
+                .collect(),
+            ..Default::default()
+        };
+        store.adopt(&id, &pot).unwrap();
+        drop(store);
+        let reopened = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        assert_eq!(reopened.whole(&id).unwrap(), pot);
+    }
+
+    #[test]
     fn lmdb_passes_mutation_door_conformance() {
         let (_dir, store) = temp_store();
         conformance::verify_mutation_door_contract(&store);
