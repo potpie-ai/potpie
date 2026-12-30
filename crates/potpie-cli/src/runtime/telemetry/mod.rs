@@ -183,6 +183,11 @@ fn install_id() -> String {
 fn start(command: Option<String>, output_mode: &'static str, is_daemon: bool) {
     let settings = Settings::load();
     if !settings.sends() {
+        // A command that queued while `telemetry disable` ran can leave a
+        // queue behind; the next command after the refusal deletes it.
+        if settings.state == State::Disabled && spool::has_records() {
+            discard();
+        }
         return;
     }
     let (service, unexpected_code) = match is_daemon {
@@ -230,8 +235,9 @@ pub fn stop() {
 
 fn session() -> Option<&'static Session> {
     let session = SESSION.get().filter(|_| !STOPPED.load(Ordering::Relaxed))?;
-    // The daemon outlives a `potpie telemetry disable`, so it asks each time.
-    let allowed = !session.is_daemon || Settings::load().state == State::Enabled;
+    // A running command or daemon can outlive `potpie telemetry disable`, so
+    // it asks each time.
+    let allowed = Settings::load().state == State::Enabled;
     allowed.then_some(session)
 }
 

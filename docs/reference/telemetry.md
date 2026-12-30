@@ -49,7 +49,7 @@ Metrics carry fewer fields than events, and no install, invocation or session ID
 - `ce.setup.runs_total`: `result`, `dry_run`, `backend`, `host_mode`, and `scan`.
 - `ce.setup.step_total`: `step`, `state`, and `hard`.
 
-They never carry a value that looks like a path.
+Sentry also adds its default attributes to each metric: `sentry.sdk.name`, `sentry.sdk.version`, `sentry.environment`, and `sentry.release`. Metrics never carry a value that looks like a path.
 
 Analytics events carry only the fields listed in [What is collected](#what-is-collected). They don't include source code, file contents, prompts, graph contents, command arguments, or repository names.
 

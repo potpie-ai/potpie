@@ -149,7 +149,8 @@ pub fn take() -> Vec<Map<String, Value>> {
 
 /// Drops whatever waits. `potpie telemetry disable` calls it.
 pub fn discard() {
-    // The queue goes even when an appender holds the lock too long.
+    // The queue goes even when an appender holds the lock too long. If that
+    // appender then recreates it, the next command deletes it.
     let rotation = lock_file("spool.rotate.lock");
     let _ = rotation.as_ref().map(|file| acquire(|| file.try_lock()));
     let _ = fs::remove_file(path());
