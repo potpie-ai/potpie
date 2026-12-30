@@ -2154,15 +2154,19 @@ def test_an_entity_shows_what_a_note_wrote_about_it_only_to_its_author():
 
 
 # Her words may equal the key, which a store also fills in by itself.
-@pytest.mark.parametrize("words", ["alices words", "service:b"])
-def test_an_authors_own_words_outlast_what_others_note(words):
+@pytest.mark.parametrize(
+    ("words", "imported"),
+    [("alices words", True), ("alices words", False), ("service:b", True)],
+)
+def test_an_authors_own_words_outlast_what_others_note(words, imported):
     host = _Host()
     host.author, host.viewer = NoteAuthor("alice", complete=True), "alice"
     host.write(None, "service:b", name=words)
     # Bob's run missed a source; hers did not.
     host.author, host.viewer = NoteAuthor("bob"), "bob"
     host.write(None, "service:b", subject="service:c", name="bobs words")
-    host.write(REPO_A, "service:b", subject="service:d", source_id=1)
+    if imported:
+        host.write(REPO_A, "service:b", subject="service:d", source_id=1)
     host.allowed, host.allowed_ids = [REPO_A], [1]
 
     def name(who: str, reuse: bool) -> str | None:

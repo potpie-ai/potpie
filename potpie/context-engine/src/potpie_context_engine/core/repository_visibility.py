@@ -240,6 +240,14 @@ def _note_values(properties: Mapping[str, Any] | None) -> dict[str, set[str]] | 
     return {name: set(authors) for name, authors in stored.items()}
 
 
+def _missed_a_source(properties: Mapping[str, Any] | None, author: str | None) -> bool:
+    """Whether a run that wrote one of ``author``'s notes on an element missed
+    a source. Where it is not known whose did, as on a claim, any one's does."""
+    if NOTE_VALUES_PROPERTY in (properties or {}):
+        return author in _stored_list(properties, NOTE_PARTIAL_PROPERTY)
+    return (properties or {}).get(PARTIAL_PROPERTY) is True
+
+
 def _note_versions(properties: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
     """Each author's own values for an entity, where they are not its own."""
     return json.loads((properties or {}).get(NOTE_VERSIONS_PROPERTY) or "{}")
@@ -275,13 +283,10 @@ def own_values(
     """
     if allowed is None or allowed.viewer is None or not properties:
         return properties
-    written = _note_values(properties)
-    partial = (
-        properties.get(PARTIAL_PROPERTY) is True
-        if written is None
-        else allowed.viewer in _stored_list(properties, NOTE_PARTIAL_PROPERTY)
+    reads_notes = not (
+        allowed.complete_notes_only and _missed_a_source(properties, allowed.viewer)
     )
-    reads_notes = not (allowed.complete_notes_only and partial)
+    written = _note_values(properties)
     if written is None:
         theirs = NO_REPOSITORY not in repositories_of(properties) and set(
             authors_of(properties)
@@ -489,7 +494,7 @@ def _written_values(
             known = ("",)
         written = {key: set(known) for key in stored if _is_authored(key)}
         if stored.get(PARTIAL_PROPERTY) is True:
-            partial.update(known)
+            partial.update(authors_of(stored))
     versions = _note_versions(stored)
     if author is None and not written and not versions:
         return {NOTE_VALUES_PROPERTY: "{}"} if NOTE_VALUES_PROPERTY in stored else {}
@@ -714,7 +719,7 @@ def is_hidden(
             and NO_REPOSITORY not in repositories_of(properties)
             and not (
                 allowed.complete_notes_only
-                and (properties or {}).get(PARTIAL_PROPERTY) is True
+                and _missed_a_source(properties, allowed.viewer)
             )
         )
     if allowed.require_source_ids and not ids:

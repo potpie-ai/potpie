@@ -174,6 +174,16 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         {"prov_authors": ["u1"], "prov_sources": [3], "prov_repositories": ["a/b/c"]},
         # An untagged import a write tied to no source touched later.
         {"prov_repositories": ["NONE", "a/b/c"]},
+        # Notes by two authors, where it is known whose run missed a source.
+        *(
+            {
+                "prov_authors": ["u1", "u2"],
+                "prov_partial": True,
+                "prov_note_values": "{}",
+                "prov_note_partial": [author],
+            }
+            for author in ("u1", "u2")
+        ),
     ]
     for index, props in enumerate(cases):
         graph.query(
@@ -199,23 +209,24 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
     # NONE marker no longer shows an element that records a source (8, 30).
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[0])
-    ] == [0, 1, 3, 5, 9, 10, 12, 14, 15, 16, 28, 30]
+    ] == [0, 1, 3, 5, 9, 10, 12, 14, 15, 16, 28, 30, 31, 32]
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[3])
-    ] == [0, 9, 14, 15, 28]
-    # With notes their authors' own, u1 sees its own note (28) and the imports
+    ] == [0, 9, 14, 15, 28, 31, 32]
+    # With notes their authors' own, u1 sees its own notes (28, 31, 32) and the imports
     # every source of which is allowed (1); records with no verified author
     # (0, 9, 14, 15) show to no one.
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[7])
-    ] == [1, 28]
+    ] == [1, 28, 31, 32]
+    # For new work, not those a run of its own missed a source for.
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[8])
-    ] == [1]
+    ] == [1, 32]
     # Naming sources by id hides the untagged imports among those (3, 10, 16, 30).
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[6])
-    ] == [0, 1, 5, 9, 12, 14, 15, 28]
+    ] == [0, 1, 5, 9, 12, 14, 15, 28, 31, 32]
 
 
 def test_reads_fill_their_page_from_the_one_allowed_source(graph):
