@@ -3,10 +3,11 @@
 //! The rules are `JRN-4` to `JRN-8` in `spec/rust-port/core-invariants.md`. A
 //! refusal is an answer with `ok: false`, a `status` and `reasons`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use potpie_core::claims::UtcMicros;
 use potpie_core::identity::{entity_record_id, sha256_hex};
+use potpie_core::inspection::Walk;
 use potpie_core::journal::{
     CommitHeader, JournalError, JournalState, RestoreMode, INVALID_JOURNAL,
 };
@@ -16,11 +17,11 @@ use potpie_core::protocol::results::GraphJournalResult;
 use potpie_core::protocol::BoundaryError;
 use potpie_store::delta::{record_change, Delta};
 use potpie_store::restore::{AppliedRestore, CommitFilter, RestoreRequest};
-use potpie_store::{GraphStore, PotId, StoreError};
+use potpie_store::{GraphEntity, GraphStore, PotId, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::engine::{store_to_proto, MAX_ANSWER_BYTES};
+use crate::engine::{now_utc_micros, store_to_proto, MAX_ANSWER_BYTES};
 use crate::graph::ScopedGraph;
 
 /// Names this runtime as the owner of its previews. They are stored with the pot.
@@ -225,7 +226,7 @@ fn detail(graph: &ScopedGraph<'_>, request: &CommitShowRequest) -> Result<Value,
         "header": header(&commit),
         "changes": changes,
         "next_offset": (end < delta.len()).then_some(end),
-        "display_context": claim_context(graph.pot_id(), &delta, offset, limit),
+        "display_context": claim_context(graph, &delta, offset, limit),
         "historical_view": "partial changed fields with recorded context",
     });
     if size(&shown) > MAX_ANSWER_BYTES {
@@ -238,17 +239,38 @@ fn detail(graph: &ScopedGraph<'_>, request: &CommitShowRequest) -> Result<Value,
 /// What the claims of a page say. A change to a claim names only its fields.
 ///
 /// The graph explorer draws a claim as an edge between the record IDs of its
-/// ends, and names those ends from this context.
-fn claim_context(pot_id: &PotId, delta: &Delta, offset: usize, limit: usize) -> Vec<Value> {
+/// ends, and names those ends from this context. An entity keeps the record ID
+/// that it was stored with, which an upgraded home does not derive from its key.
+fn claim_context(
+    graph: &ScopedGraph<'_>,
+    delta: &Delta,
+    offset: usize,
+    limit: usize,
+) -> Vec<Value> {
     let entities = delta.entities.len();
     let first = offset.saturating_sub(entities);
     let end = offset.saturating_add(limit).saturating_sub(entities);
-    let claims = delta.claims.iter().take(end).skip(first);
+    let claims: Vec<_> = delta
+        .claims
+        .iter()
+        .take(end)
+        .skip(first)
+        .filter_map(|change| change.shown())
+        .collect();
+    let keys: BTreeSet<&str> = claims
+        .iter()
+        .flat_map(|claim| [claim.subject_key.as_str(), claim.object_key.as_str()])
+        .collect();
+    let ends: BTreeMap<&str, Option<GraphEntity>> = keys
+        .into_iter()
+        .map(|key| (key, stored_entity(graph, delta, key)))
+        .collect();
+    let record_id = |key: &str| match ends.get(key) {
+        Some(Some(entity)) => entity.record_id.clone(),
+        _ => entity_record_id(graph.pot_id().as_str(), key),
+    };
     let mut context = Vec::new();
-    let mut ends = BTreeMap::new();
-    for claim in claims.filter_map(|change| change.shown()) {
-        let subject = entity_record_id(pot_id.as_str(), &claim.subject_key);
-        let object = entity_record_id(pot_id.as_str(), &claim.object_key);
+    for claim in &claims {
         context.push(json!({
             "record_id": claim.record_id,
             "logical_key": claim.claim_key,
@@ -256,25 +278,40 @@ fn claim_context(pot_id: &PotId, delta: &Delta, offset: usize, limit: usize) -> 
             "labels": [],
             "name": claim.fact.as_deref().unwrap_or_default(),
             "predicate": claim.predicate,
-            "endpoint_record_ids": [subject, object],
+            "endpoint_record_ids": [record_id(&claim.subject_key), record_id(&claim.object_key)],
         }));
-        ends.insert(subject, claim.subject_key.as_str());
-        ends.insert(object, claim.object_key.as_str());
     }
-    for (record_id, key) in ends {
-        let mut entities = delta.entities.iter().filter_map(|change| change.shown());
-        let found = entities.find(|one| one.key.as_str() == key);
-        let labels = found.map(|one| one.labels.clone()).unwrap_or_default();
-        let name = found.and_then(|one| one.properties.get("name"));
+    for (key, found) in &ends {
+        let labels = found
+            .as_ref()
+            .map(|one| one.labels.clone())
+            .unwrap_or_default();
+        let name = found.as_ref().and_then(|one| one.properties.get("name"));
         context.push(json!({
-            "record_id": record_id,
+            "record_id": record_id(key),
             "logical_key": key,
             "kind": "entity",
             "labels": labels,
             "name": name.and_then(Value::as_str).unwrap_or(key),
+            "endpoint_record_ids": [],
         }));
     }
     context
+}
+
+/// The entity with `key` as this commit changed it, or as the pot holds it.
+fn stored_entity(graph: &ScopedGraph<'_>, delta: &Delta, key: &str) -> Option<GraphEntity> {
+    let mut changed = delta.entities.iter().filter_map(|change| change.shown());
+    if let Some(found) = changed.find(|one| one.key.as_str() == key) {
+        return Some(found.clone());
+    }
+    // A walk that follows no claim reaches only the entity itself.
+    let walk = Walk::new(key, 1, "none", &[], 1, now_utc_micros());
+    let slice = graph.neighborhood(&walk).ok()?;
+    slice
+        .entities
+        .into_iter()
+        .find(|one| one.key.as_str() == key)
 }
 
 pub(crate) fn preview(

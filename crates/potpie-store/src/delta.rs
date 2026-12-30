@@ -763,7 +763,6 @@ fn entity_record(pot_id: &PotId, entity: &GraphEntity, active: bool) -> JournalR
 
 fn claim_record(claim: &ClaimRow, active: bool) -> JournalRecord {
     let time = |time: Option<UtcMicros>| json!(time.map(UtcMicros::to_iso8601));
-    let end = |key: &str| entity_record_id(&claim.pot_id, key);
     JournalRecord {
         record_id: claim.record_id.clone(),
         pot_id: claim.pot_id.clone(),
@@ -774,12 +773,6 @@ fn claim_record(claim: &ClaimRow, active: bool) -> JournalRecord {
             ("predicate".to_owned(), json!(claim.predicate)),
             ("subject_key".to_owned(), json!(claim.subject_key)),
             ("object_key".to_owned(), json!(claim.object_key)),
-            // The records of its ends, as the graph explorer draws a claim.
-            (
-                "subject_record_id".to_owned(),
-                json!(end(&claim.subject_key)),
-            ),
-            ("object_record_id".to_owned(), json!(end(&claim.object_key))),
             ("valid_at".to_owned(), time(claim.interval.valid_at)),
             ("invalid_at".to_owned(), time(claim.interval.invalid_at)),
             ("properties".to_owned(), json!(claim.properties)),

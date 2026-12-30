@@ -216,14 +216,34 @@ pub async fn run_resource(session: &Session, action: ResourceCmd) -> Result<Answ
             let removed = session
                 .call_confirmed(Operation::ResourceRm, payload)
                 .await?;
-            let said = match removed["removed"] == true {
-                true => format!("removed document '{doc}' (chunks and section claims)"),
-                false => format!("no document '{doc}' stored in this pot"),
+            let graph = &removed["graph"];
+            let (said, failed) = match (removed["removed"] == true, graph.is_null()) {
+                (true, _) => (
+                    format!("removed document '{doc}' (chunks and section claims)"),
+                    false,
+                ),
+                (false, true) => (format!("no document '{doc}' stored in this pot"), false),
+                // The graph write failed, so the document stays.
+                (false, false) => {
+                    let status = graph["status"].as_str().unwrap_or("unknown");
+                    let detail = graph["detail"].as_str().or(graph["message"].as_str());
+                    let detail = detail.map(|one| format!(": {one}")).unwrap_or_default();
+                    (
+                        format!(
+                            "document '{doc}' was not removed: the graph write failed ({status}){detail}"
+                        ),
+                        true,
+                    )
+                }
             };
-            return Ok(Answer {
+            let mut answer = Answer {
                 shown: Some(said.into()),
                 ..removed.into()
-            });
+            };
+            if failed {
+                answer.exit = crate::EXIT_VALIDATION;
+            }
+            return Ok(answer);
         }
         ResourceCmd::Status => (Operation::ResourceStatus, serde_json::json!({})),
         ResourceCmd::Index { action } => match action {
@@ -285,6 +305,17 @@ fn imported_answer(json: serde_json::Value) -> Answer {
     let pending = sections.filter(|one| one["summary_pending"] == true);
     let pending: Vec<_> = pending.filter_map(|one| one["slug"].as_str()).collect();
     let mut notes = Vec::new();
+    let skipped = json["parsing"]["skipped_pages"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    let skipped: Vec<_> = skipped.map(|page| page.to_string()).collect();
+    if !skipped.is_empty() {
+        notes.push(format!(
+            "! pages left out because they could not be read: {}",
+            skipped.join(", ")
+        ));
+    }
     if !pending.is_empty() {
         let pending = pending.join(", ");
         lines.push(format!("  summary pending: {pending}"));

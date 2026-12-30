@@ -271,13 +271,13 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
         .collect();
     let services = ["service:checkout-web", "service:payments-api"];
     assert_eq!(keys, services.map(|key| Some(key.into())), "{shown}");
-    let changes = shown["changes"].as_array().unwrap();
-    let change = changes
-        .iter()
-        .find(|one| one["record_id"] == call["record_id"]);
-    let fields = &change.unwrap()["after_record"]["fields"];
-    let named = [&fields["subject_record_id"], &fields["object_record_id"]];
-    assert_eq!(named, [&ends[0], &ends[1]], "{shown}");
+    // The explorer reads the list on every entry, also on an entity.
+    let mut entries = context.iter().filter(|one| one["kind"] == "entity");
+    assert!(entries.clone().count() >= 2, "{shown}");
+    assert!(
+        entries.all(|one| one["endpoint_record_ids"] == serde_json::json!([])),
+        "{shown}"
+    );
     let (code, unknown) = run_cli(home, &["graph", "commit-show", "nope"]);
     assert_eq!(code, 1, "{unknown}");
     assert_eq!(unknown["reasons"][0]["code"], "invalid_detail");
