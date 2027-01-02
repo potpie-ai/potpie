@@ -222,7 +222,7 @@ class ReadOrchestrator:
                 results=results,
                 requested_includes=include or None,
                 extra_unsupported=extra_unsupported,
-                as_of=as_of,
+                as_of=req.as_of,
                 metadata=metadata,
             )
             envelope = replace(

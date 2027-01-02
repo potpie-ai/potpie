@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
@@ -37,6 +39,15 @@ def test_resolve_routes_backed_include_to_reader() -> None:
     assert [i.include for i in env.items] == ["coding_preferences"]
     assert env.items[0].payload["fact"].startswith("use structlog")
     assert env.unsupported_includes == ()
+
+
+def test_naive_as_of_is_utc_in_the_envelope() -> None:
+    orch = ReadOrchestrator(claim_query=InMemoryClaimQueryStore())
+    env = orch.resolve(
+        pot_id="p1", include=["owners"], as_of=datetime(2026, 7, 1, 12, 0)
+    )
+    assert env.as_of == datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)
+    assert env.to_dict()["as_of"] == "2026-07-01T12:00:00+00:00"
 
 
 def test_owners_include_is_backed_and_empty_when_no_claims() -> None:
